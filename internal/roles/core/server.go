@@ -79,8 +79,9 @@ type Server struct {
 	previewMode    bool
 	staticDir      string
 
-	statePath   string
-	snapshotDEK []byte
+	statePath    string
+	stateKeyPath string
+	snapshotDEK  []byte
 
 	auditSvc     *audit.Service
 	authSvc      *auth.Service
@@ -152,7 +153,7 @@ func NewServer(cfg Config) (*Server, error) {
 		ledgerDir = cfg.LedgerDir
 	}
 
-	snapDEK, err := loadOrCreateKeyFile(keyPath)
+	snapDEK, err := loadOrCreateSnapshotKey(keyPath, statePath)
 	if err != nil {
 		return nil, fmt.Errorf("core: init state key: %w", err)
 	}
@@ -210,6 +211,7 @@ func NewServer(cfg Config) (*Server, error) {
 		previewMode:    !cfg.DisablePreview,
 		staticDir:      cfg.StaticDir,
 		statePath:      statePath,
+		stateKeyPath:   keyPath,
 		snapshotDEK:    snapDEK,
 		auditSvc:       auditSvc,
 		authSvc:        authSvc,
@@ -354,8 +356,11 @@ func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	hSrv := s.httpSrv
 	uSrv := s.udsSrv
-	_ = s.saveSnapshotLocked()
+	saveErr := s.saveSnapshotLocked()
 	s.mu.Unlock()
+	if errors.Is(saveErr, ErrSnapshotKeyChanged) && s.logger != nil {
+		s.logger.Warn("core.snapshot.skipped_on_close", map[string]any{"reason": "state_key_removed_or_rotated"})
+	}
 
 	var firstErr error
 	if hSrv != nil {

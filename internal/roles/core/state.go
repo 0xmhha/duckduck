@@ -3,6 +3,7 @@ package core
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -919,9 +920,32 @@ type persistedSnapshot struct {
 	Usage             UsageSnapshot                  `json:"usage,omitempty"`
 }
 
+var (
+	// ErrSnapshotKeyMissing is returned when an encrypted core_state.enc exists on disk
+	// without its corresponding core_state.key (fail-closed; never auto-generates a mismatched key).
+	ErrSnapshotKeyMissing = errors.New("core: state snapshot exists without matching key file")
+	// ErrSnapshotKeyInvalid is returned when core_state.key exists with a corrupted/invalid byte length.
+	ErrSnapshotKeyInvalid = errors.New("core: state key file is invalid or corrupted")
+	// ErrSnapshotKeyChanged is returned by saveSnapshotLocked when core_state.key was deleted or
+	// replaced on disk while the process was running, preventing orphaned or corrupted snapshots.
+	ErrSnapshotKeyChanged = errors.New("core: state key file removed or replaced on disk; skipping snapshot write")
+)
+
 func (s *Server) saveSnapshotLocked() error {
 	if s.statePath == "" {
 		return nil
+	}
+	if s.stateKeyPath != "" {
+		onDiskKey, err := os.ReadFile(s.stateKeyPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return ErrSnapshotKeyChanged
+			}
+			return err
+		}
+		if subtle.ConstantTimeCompare(onDiskKey, s.snapshotDEK) != 1 {
+			return ErrSnapshotKeyChanged
+		}
 	}
 	connSecrets := make(map[string]string, len(s.connections))
 	for id, c := range s.connections {
@@ -1038,21 +1062,42 @@ func (s *Server) loadSnapshotIfExists() error {
 	return nil
 }
 
-func loadOrCreateKeyFile(path string) ([]byte, error) {
-	if path == "" {
+func loadOrCreateSnapshotKey(keyPath, statePath string) ([]byte, error) {
+	if keyPath == "" {
 		return envelope.GenerateDEK()
 	}
-	if raw, err := os.ReadFile(path); err == nil && len(raw) == envelope.DEKSize {
+	raw, err := os.ReadFile(keyPath)
+	if err == nil {
+		if len(raw) != envelope.DEKSize {
+			return nil, fmt.Errorf("%w: %s (expected %d bytes, got %d)", ErrSnapshotKeyInvalid, keyPath, envelope.DEKSize, len(raw))
+		}
 		return raw, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// Fail-closed: if an encrypted snapshot already exists without its key file,
+	// refuse to generate a mismatched key and report a clear actionable error.
+	if statePath != "" {
+		if _, statErr := os.Stat(statePath); statErr == nil {
+			return nil, fmt.Errorf("%w: snapshot=%s key=%s (restore the key file or remove the stale data directory before restarting)", ErrSnapshotKeyMissing, statePath, keyPath)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 	}
 	dek, err := envelope.GenerateDEK()
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, dek, 0o600); err != nil {
+	tmp := keyPath + ".tmp"
+	if err := os.WriteFile(tmp, dek, 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, keyPath); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
 	return dek, nil
