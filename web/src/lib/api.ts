@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {
   Agent,
+  AgentTrigger,
   Approval,
+  ApprovalDecideResponse,
   ApprovalDecision,
   ApprovalScope,
   AuditStatus,
@@ -11,6 +13,7 @@ import type {
   BrainDiffLine,
   BrainDiffResponse,
   BrainVersion,
+  ChatMessage,
   CompareBatch,
   Connection,
   CustomMarket,
@@ -19,6 +22,7 @@ import type {
   MarketPlugin,
   MemoryItem,
   Notification,
+  PreviewRunResponse,
   Run,
   RuntimeBlock,
   UserSettings,
@@ -47,6 +51,13 @@ export class ReauthRequiredError extends ApiError {
   }
 }
 
+export class ReauthCancelledError extends Error {
+  constructor(message = "본인 확인을 취소했어요.") {
+    super(message);
+    this.name = "ReauthCancelledError";
+  }
+}
+
 export class BackendUnreachableError extends Error {
   constructor(message = "서버에 연결할 수 없어요.") {
     super(message);
@@ -54,12 +65,37 @@ export class BackendUnreachableError extends Error {
   }
 }
 
+// Deduplicated 15m access cookie refresh promise (P0-7)
+let inFlightRefresh: Promise<boolean> | null = null;
+
+async function tryRefreshAccessToken(): Promise<boolean> {
+  if (inFlightRefresh) return inFlightRefresh;
+  inFlightRefresh = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+  return inFlightRefresh;
+}
+
+const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/setup", "/setup", "/auth/refresh"]);
+
 async function request<T>(
   path: string,
   options?: {
     method?: string;
     body?: unknown;
     reauthToken?: string;
+    _retriedAfterRefresh?: boolean;
   }
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -84,12 +120,23 @@ async function request<T>(
     throw new BackendUnreachableError();
   }
 
-  if (res.status === 502 || res.status === 503 || res.status === 504) {
-    throw new BackendUnreachableError(`서버 응답 오류 (${res.status})`);
+  // P0-7: Automatic 15m access token refresh on 401
+  if (res.status === 401 && !options?._retriedAfterRefresh && !NO_REFRESH_PATHS.has(path)) {
+    const refreshed = await tryRefreshAccessToken();
+    if (refreshed) {
+      return request<T>(path, { ...options, _retriedAfterRefresh: true });
+    }
   }
 
   const contentType = res.headers.get("content-type") ?? "";
   const isJson = contentType.includes("application/json");
+
+  // P0-4: ONLY treat non-JSON 502/503/504 (proxy/gateway HTML) as BackendUnreachableError.
+  // Real Go backend JSON errors (e.g. engine_resume_failed 502) MUST throw ApiError!
+  if ((res.status === 502 || res.status === 503 || res.status === 504) && !isJson) {
+    throw new BackendUnreachableError(`서버 응답 오류 (${res.status})`);
+  }
+
   const payload = isJson ? await res.json().catch(() => ({})) : await res.text().catch(() => "");
 
   if (!res.ok) {
@@ -164,10 +211,21 @@ export const api = {
     return request<Record<string, unknown>>("/auth/logout", { method: "POST" });
   },
 
-  reauth(password: string): Promise<{ reauth_token: string; expires_at: string }> {
+  refresh(): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/auth/refresh", { method: "POST" });
+  },
+
+  reauth(
+    password: string,
+    boundKind?: string,
+    targetId?: string
+  ): Promise<{ reauth_token: string; expires_at: string }> {
+    const body: Record<string, unknown> = { password };
+    if (boundKind) body.bound_kind = boundKind;
+    if (targetId) body.target_id = targetId;
     return request<{ reauth_token: string; expires_at: string }>("/auth/reauth", {
       method: "POST",
-      body: { password },
+      body,
     });
   },
 
@@ -184,6 +242,16 @@ export const api = {
     return request<Agent>("/agents", { method: "POST", body: input });
   },
 
+  previewRun(input: {
+    template_id: string;
+    name: string;
+    description: string;
+    autonomy_level: AutonomyLevel;
+    message: string;
+  }): Promise<PreviewRunResponse> {
+    return request<PreviewRunResponse>("/agents/preview-run", { method: "POST", body: input });
+  },
+
   updateAgent(
     agentId: string,
     input: {
@@ -191,11 +259,13 @@ export const api = {
       description?: string;
       state?: string;
       autonomy_level?: AutonomyLevel;
+      reauth_token?: string;
     }
   ): Promise<Agent> {
     return request<Agent>(`/agents/${encodeURIComponent(agentId)}`, {
       method: "PATCH",
       body: input,
+      reauthToken: input.reauth_token,
     });
   },
 
@@ -216,18 +286,57 @@ export const api = {
     });
   },
 
-  promoteRevision(agentId: string, targetRevisionId?: string): Promise<Record<string, unknown>> {
+  promoteRevision(
+    agentId: string,
+    targetRevisionId?: string,
+    reauthToken?: string
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {};
+    if (targetRevisionId) body.target_revision_id = targetRevisionId;
+    if (reauthToken) body.reauth_token = reauthToken;
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/revisions/promote`, {
       method: "POST",
-      body: targetRevisionId ? { target_revision_id: targetRevisionId } : {},
+      body,
+      reauthToken,
     });
   },
 
-  rollbackRevision(agentId: string, targetRevisionId: string): Promise<Record<string, unknown>> {
+  rollbackRevision(
+    agentId: string,
+    targetRevisionId: string,
+    reauthToken?: string
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { target_revision_id: targetRevisionId };
+    if (reauthToken) body.reauth_token = reauthToken;
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/revisions/rollback`, {
       method: "POST",
-      body: { target_revision_id: targetRevisionId },
+      body,
+      reauthToken,
     });
+  },
+
+  async listTriggers(agentId: string): Promise<AgentTrigger[]> {
+    const raw = await request<AgentTrigger[] | { triggers?: AgentTrigger[] }>(
+      `/agents/${encodeURIComponent(agentId)}/triggers`
+    );
+    return Array.isArray(raw) ? raw : raw.triggers ?? [];
+  },
+
+  createTrigger(
+    agentId: string,
+    input: { kind: "schedule" | "webhook"; name?: string; cron_expr?: string; prompt?: string }
+  ): Promise<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }> {
+    return request<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }>(
+      `/agents/${encodeURIComponent(agentId)}/triggers`,
+      { method: "POST", body: input }
+    );
+  },
+
+  deleteTrigger(agentId: string, triggerId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/agents/${encodeURIComponent(agentId)}/triggers/${encodeURIComponent(triggerId)}`,
+      { method: "DELETE" }
+    );
   },
 
   async getBrain(agentId: string): Promise<{ current?: BrainVersion; versions: BrainVersion[] }> {
@@ -302,6 +411,10 @@ export const api = {
     return {
       from_version: String(raw.from ?? raw.from_version ?? fromVer),
       to_version: String(raw.to ?? raw.to_version ?? toVer),
+      from_hash: raw.from_hash ? String(raw.from_hash) : undefined,
+      to_hash: raw.to_hash ? String(raw.to_hash) : undefined,
+      has_relaxation: Boolean(raw.has_relaxation),
+      relaxations: Array.isArray(raw.relaxations) ? raw.relaxations.map(String) : undefined,
       lines,
       summary: raw.summary ? String(raw.summary) : undefined,
     };
@@ -316,6 +429,13 @@ export const api = {
       body: input,
       reauthToken: input.reauth_token,
     });
+  },
+
+  async getChatHistory(agentId: string): Promise<ChatMessage[]> {
+    const raw = await request<ChatMessage[] | { messages?: ChatMessage[] }>(
+      `/agents/${encodeURIComponent(agentId)}/chat`
+    );
+    return Array.isArray(raw) ? raw : raw.messages ?? [];
   },
 
   chat(agentId: string, input: { message: string; is_test_run?: boolean }): Promise<Record<string, unknown>> {
@@ -371,9 +491,9 @@ export const api = {
 
   decideApproval(
     approvalId: string,
-    input: { decision: ApprovalDecision; scope: ApprovalScope; reauth_token?: string }
-  ): Promise<Record<string, unknown>> {
-    return request<Record<string, unknown>>(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
+    input: { decision: ApprovalDecision; scope: ApprovalScope; edited_text?: string; reauth_token?: string }
+  ): Promise<ApprovalDecideResponse> {
+    return request<ApprovalDecideResponse>(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
       body: input,
       reauthToken: input.reauth_token,
@@ -403,6 +523,13 @@ export const api = {
       method: "POST",
       body: input,
       reauthToken: input.reauth_token,
+    });
+  },
+
+  removeCustomMarket(nameOrId: string, reauthToken: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/marketplace/custom/${encodeURIComponent(nameOrId)}`, {
+      method: "DELETE",
+      reauthToken,
     });
   },
 
@@ -480,6 +607,13 @@ export const api = {
     return Array.isArray(raw) ? raw : raw.memories ?? [];
   },
 
+  updateMemory(memoryId: string, content: string): Promise<MemoryItem> {
+    return request<MemoryItem>(`/memories/${encodeURIComponent(memoryId)}`, {
+      method: "PATCH",
+      body: { content },
+    });
+  },
+
   deleteMemory(memoryId: string): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/memories/${encodeURIComponent(memoryId)}`, {
       method: "DELETE",
@@ -495,14 +629,20 @@ export const api = {
     return request<Record<string, unknown>>("/notifications/read-all", { method: "POST" });
   },
 
-  updateSettings(input: {
-    theme: string;
-    sound_enabled: boolean;
-    quiet_hours_enabled: boolean;
-    quiet_start: string;
-    quiet_end: string;
-  }): Promise<UserSettings> {
-    return request<UserSettings>("/settings", { method: "PUT", body: input });
+  updateSettings(input: UserSettings): Promise<UserSettings> {
+    return request<UserSettings>("/settings", {
+      method: "PUT",
+      body: {
+        theme: input.theme,
+        sound_enabled: input.sound_enabled,
+        quiet_hours_enabled: input.quiet_hours_enabled,
+        quiet_start: input.quiet_start,
+        quiet_end: input.quiet_end,
+        allow_urgent_in_quiet_hours: Boolean(input.allow_urgent_in_quiet_hours),
+        edge_glow_enabled: Boolean(input.edge_glow_enabled),
+        reduced_motion: Boolean(input.reduced_motion),
+      },
+    });
   },
 
   subscribeEvents(onEvent: (eventType: string, data: Record<string, unknown>) => void): () => void {
@@ -529,6 +669,7 @@ export const api = {
       "guard_event",
       "brain_updated",
       "assembly_updated",
+      "resync_required",
     ];
     for (const evName of knownEvents) {
       source.addEventListener(evName, parseAndEmit(evName) as EventListener);

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -334,7 +335,7 @@ func runSingleRole(args []string) error {
 			Identity:     id,
 			KeysClient:   kc,
 			EgressUDS:    egUDS,
-			DevAllowRunc: *devAllowRunc,
+			DevAllowRunc: effectiveDevAllowRunc(*devAllowRunc),
 			DockerBin:    *dockerBin,
 		})
 		if err != nil {
@@ -434,6 +435,7 @@ func runUp(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	allowRunc := effectiveDevAllowRunc(*devAllowRunc)
 	mode := strings.ToLower(strings.TrimSpace(*transport))
 	switch mode {
 	case "uds":
@@ -441,9 +443,9 @@ func runUp(args []string) error {
 		if sockDir == "" {
 			sockDir = filepath.Join(absData, "sockets")
 		}
-		return runUpUDS(ctx, kb, absData, sockDir, *listenAddr, *staticDir, *auditRegistry, *devAllowRunc, *dockerBin)
+		return runUpUDS(ctx, kb, absData, sockDir, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin)
 	case "inproc":
-		return runUpInProc(ctx, kb, absData, *listenAddr, *staticDir, *auditRegistry, *devAllowRunc, *dockerBin)
+		return runUpInProc(ctx, kb, absData, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin)
 	default:
 		return fmt.Errorf("invalid --transport %q (expected uds or inproc)", *transport)
 	}
@@ -529,20 +531,9 @@ func runUpUDS(
 		return fmt.Errorf("init engine: %w", err)
 	}
 
-	coreID := kb.IdentityFor(serviceauth.RoleCore)
-	coreSrv, err := core.NewServer(core.Config{
-		Identity:          coreID,
-		KeysClient:        keyscore.New(serviceauth.NewUDSClient(coreID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
-		GuardClient:       serviceauth.NewUDSClient(coreID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
-		EgressClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
-		SandboxdClient:    serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
-		EngineClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
-		DataDir:           filepath.Join(dataDir, "core"),
-		StaticDir:         staticDir,
-		AuditRegistryPath: auditRegistry,
-	})
-	if err != nil {
-		return fmt.Errorf("init core: %w", err)
+	// Remove stale peer sockets before launching listeners so readiness checks verify fresh binds.
+	for _, stale := range []string{sockGuard, sockEgress, sockSandboxd, sockEngine} {
+		_ = os.Remove(stale)
 	}
 
 	subCtx, cancelAll := context.WithCancel(ctx)
@@ -560,10 +551,37 @@ func runUpUDS(
 		}()
 	}
 
+	// Start guard, egress, sandboxd, and engine UDS listeners BEFORE initializing core
+	// so marketplace.seedOfficialCatalog passes GP-9 verification cleanly on startup!
 	launch("guard", func() error { return guardSrv.ListenAndServeUDS(subCtx, sockGuard) })
 	launch("egress", func() error { return egressSrv.ListenAndServeUDS(subCtx, sockEgress) })
 	launch("sandboxd", func() error { return sandboxSrv.ListenAndServeUDS(subCtx, sockSandboxd) })
 	launch("engine", func() error { return engineSrv.ListenAndServeUDS(subCtx, sockEngine) })
+
+	if err := waitForUDSSockets(subCtx, errCh, []string{sockGuard, sockSandboxd}, 2*time.Second); err != nil {
+		cancelAll()
+		wg.Wait()
+		return fmt.Errorf("wait for peer UDS listeners: %w", err)
+	}
+
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+	coreSrv, err := core.NewServer(core.Config{
+		Identity:          coreID,
+		KeysClient:        keyscore.New(serviceauth.NewUDSClient(coreID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardClient:       serviceauth.NewUDSClient(coreID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		EgressClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
+		SandboxdClient:    serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
+		EngineClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
+		DataDir:           filepath.Join(dataDir, "core"),
+		StaticDir:         staticDir,
+		AuditRegistryPath: auditRegistry,
+	})
+	if err != nil {
+		cancelAll()
+		wg.Wait()
+		return fmt.Errorf("init core: %w", err)
+	}
+
 	launch("core-uds", func() error { return coreSrv.ServeInternalUDS(sockCore) })
 	launch("core-http", func() error { return coreSrv.ListenAndServe(listenAddr) })
 
@@ -761,4 +779,47 @@ func defaultAuditRegistry() string {
 		return p
 	}
 	return ""
+}
+
+func effectiveDevAllowRunc(flagVal bool) bool {
+	if flagVal {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("DUCKDUCK_SANDBOX_DEV_RUNC")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func waitForUDSSockets(ctx context.Context, errCh <-chan error, paths []string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		allReady := true
+		for _, p := range paths {
+			if _, err := os.Stat(p); err != nil {
+				allReady = false
+				break
+			}
+			conn, err := net.DialTimeout("unix", p, 100*time.Millisecond)
+			if err != nil {
+				allReady = false
+				break
+			}
+			_ = conn.Close()
+		}
+		if allReady {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %v waiting for sockets %v", timeout, paths)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-errCh:
+			return err
+		case <-ticker.C:
+		}
+	}
 }

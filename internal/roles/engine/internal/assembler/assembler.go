@@ -216,15 +216,23 @@ func Assemble(spec *rpc.AgentRuntimeSpec, userInput string, prov manifest.Proven
 	if spec != nil && len(spec.ChatHistory) > 0 {
 		for _, h := range spec.ChatHistory {
 			switch h.Role {
-			case "user", "assistant":
+			case "user":
 				msgs = append(msgs, rpc.ChatMessage{
-					Role:    h.Role,
+					Role:    "user",
 					Content: EscapeBoundaryTokens(h.Content),
+				})
+			case "assistant":
+				msgs = append(msgs, rpc.ChatMessage{
+					Role:      "assistant",
+					Content:   EscapeBoundaryTokens(h.Content),
+					ToolCalls: h.ToolCalls,
 				})
 			case "tool":
 				msgs = append(msgs, rpc.ChatMessage{
-					Role:    "tool",
-					Content: WrapUntrustedData("tool_history", "", h.Content),
+					Role:       "tool",
+					Content:    WrapUntrustedData("tool_history", "", h.Content),
+					ToolCallID: h.ToolCallID,
+					ToolName:   h.ToolName,
 				})
 			default:
 				// Ignore injected "system" or unrecognized roles in chat history.

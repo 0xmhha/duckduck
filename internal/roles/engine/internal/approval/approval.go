@@ -161,7 +161,7 @@ type ActionDecision struct {
 	AlwaysApprove     bool                   `json:"always_approve"`
 	AllowedScopes     []string               `json:"allowed_scopes,omitempty"`
 	Reason            string                 `json:"reason"`
-	MatchedGrant      string                 `json:"matched_grant,omitempty"` // "", "this_run", "site_until"
+	MatchedGrant      string                 `json:"matched_grant,omitempty"` // "", "this_run", "site_until", "always"
 }
 
 // Decide evaluates an Action against:
@@ -280,6 +280,14 @@ func Decide(req ActionDecisionReq) ActionDecision {
 					MatchedGrant:      ScopeSiteUntil,
 				}
 			}
+			if req.Store.HasExactAlwaysGrant(req.WorkspaceID, req.AgentID, req.ToolName, actionKind, host, dest) {
+				return ActionDecision{
+					Verdict:           VerdictAllow,
+					EffectiveAutonomy: eff,
+					Reason:            "allowed by exact always grant covering destination",
+					MatchedGrant:      ScopeAlways,
+				}
+			}
 		}
 		return ActionDecision{
 			Verdict:           VerdictRequireApproval,
@@ -345,6 +353,14 @@ func Decide(req ActionDecisionReq) ActionDecision {
 				EffectiveAutonomy: eff,
 				Reason:            "allowed by active exact site_until grant (OD-130)",
 				MatchedGrant:      ScopeSiteUntil,
+			}
+		}
+		if req.Store.HasAlwaysGrant(req.WorkspaceID, req.AgentID, req.ToolName, actionKind) {
+			return ActionDecision{
+				Verdict:           VerdictAllow,
+				EffectiveAutonomy: eff,
+				Reason:            "allowed by persistent always grant",
+				MatchedGrant:      ScopeAlways,
 			}
 		}
 	}
@@ -638,10 +654,24 @@ type ThisRunGrant struct {
 	WithSensitiveRead bool                `json:"with_sensitive_read"`
 }
 
-// GrantStore tracks site_until grants, this_run grants, and approved_recipients in memory.
+// AlwaysGrant represents a persistent workspace+agent+tool approval grant
+// for non-always-approve actions (D-93 actions can NEVER use always scope).
+type AlwaysGrant struct {
+	GrantID     string              `json:"grant_id"`
+	WorkspaceID string              `json:"workspace_id"`
+	AgentID     string              `json:"agent_id"`
+	ToolName    string              `json:"tool_name"`
+	ActionKind  manifest.ActionKind `json:"action_kind"`
+	Host        string              `json:"host,omitempty"`
+	Destination string              `json:"destination,omitempty"`
+	CreatedAt   time.Time           `json:"created_at"`
+}
+
+// GrantStore tracks site_until grants, always grants, this_run grants, and approved_recipients in memory.
 type GrantStore struct {
 	mu                 sync.RWMutex
-	siteGrants         map[string]SiteGrant // grantID -> SiteGrant
+	siteGrants         map[string]SiteGrant   // grantID -> SiteGrant
+	alwaysGrants       map[string]AlwaysGrant // grantID -> AlwaysGrant
 	runGrants          map[string][]ThisRunGrant
 	approvedRecipients map[string]struct{} // key: wsID\x00agentID\x00recipient
 }
@@ -650,6 +680,7 @@ type GrantStore struct {
 func NewGrantStore() *GrantStore {
 	return &GrantStore{
 		siteGrants:         make(map[string]SiteGrant),
+		alwaysGrants:       make(map[string]AlwaysGrant),
 		runGrants:          make(map[string][]ThisRunGrant),
 		approvedRecipients: make(map[string]struct{}),
 	}
@@ -752,6 +783,101 @@ func (s *GrantStore) RevokeSiteGrant(grantID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.siteGrants, grantID)
+}
+
+// AddAlwaysGrant registers a persistent workspace+agent+tool approval grant
+// while strictly rejecting D-93 always-approve action kinds (OD-25, OD-117).
+func (s *GrantStore) AddAlwaysGrant(g AlwaysGrant) error {
+	if s == nil {
+		return ErrInvalidGrant
+	}
+	g.ActionKind = normalizeActionKind(g.ActionKind)
+	g.Host = NormalizeHost(g.Host)
+	if g.Host == "" {
+		g.Host = NormalizeHost(g.Destination)
+	}
+	g.Destination = strings.TrimSpace(g.Destination)
+	if g.AgentID == "" || g.ToolName == "" {
+		return fmt.Errorf("%w: agent_id and tool_name are required", ErrInvalidGrant)
+	}
+	if IsAlwaysApprove(g.ActionKind, false) {
+		return ErrAlwaysApproveOnly
+	}
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = time.Now().UTC()
+	}
+	if g.GrantID == "" {
+		g.GrantID = fmt.Sprintf("%s|%s|%s|%s|%s|%s", g.WorkspaceID, g.AgentID, g.ToolName, g.ActionKind, g.Host, g.Destination)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.alwaysGrants[g.GrantID] = g
+	if IsExternalSendKind(g.ActionKind) && g.Destination != "" {
+		s.approvedRecipients[recipientKey(g.WorkspaceID, g.AgentID, g.Destination)] = struct{}{}
+	}
+	return nil
+}
+
+// HasAlwaysGrant reports whether a persistent always grant exists for
+// (workspaceID, agentID, toolName, actionKind).
+func (s *GrantStore) HasAlwaysGrant(workspaceID, agentID, toolName string, actionKind manifest.ActionKind) bool {
+	if s == nil || agentID == "" || toolName == "" {
+		return false
+	}
+	normKind := normalizeActionKind(actionKind)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, g := range s.alwaysGrants {
+		if g.WorkspaceID == workspaceID &&
+			g.AgentID == agentID &&
+			g.ToolName == toolName &&
+			g.ActionKind == normKind {
+			return true
+		}
+	}
+	return false
+}
+
+// HasExactAlwaysGrant reports whether a persistent always grant matches the exact
+// 6-tuple (workspace, agent, tool, action_kind, host, destination) for SR-11/OD-130
+// enforcement when ExternalReadMark is active.
+func (s *GrantStore) HasExactAlwaysGrant(workspaceID, agentID, toolName string, actionKind manifest.ActionKind, host, destination string) bool {
+	if s == nil || agentID == "" || toolName == "" {
+		return false
+	}
+	normKind := normalizeActionKind(actionKind)
+	normHost := NormalizeHost(host)
+	if normHost == "" {
+		normHost = NormalizeHost(destination)
+	}
+	normDest := strings.TrimSpace(destination)
+	if normHost == "" || normDest == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, g := range s.alwaysGrants {
+		if g.WorkspaceID == workspaceID &&
+			g.AgentID == agentID &&
+			g.ToolName == toolName &&
+			g.ActionKind == normKind &&
+			g.Host == normHost &&
+			g.Destination == normDest {
+			return true
+		}
+	}
+	return false
+}
+
+// RevokeAlwaysGrant immediately removes a persistent always grant by ID.
+func (s *GrantStore) RevokeAlwaysGrant(grantID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.alwaysGrants, grantID)
 }
 
 // AddThisRunGrant records a grant scoped to a single Run.

@@ -434,11 +434,19 @@ func (h *Host) ExecuteTool(ctx context.Context, req ToolExecRequest) (*ToolExecR
 	}
 
 	// Adapter dispatch:
-	if isWebReadTool(req.ToolName, req.Block) {
+	if IsWebReadTool(req.ToolName, req.Block) {
 		return h.execWebRead(ctx, req)
 	}
 
 	runtime := resolveEffectiveRuntime(req)
+
+	// Built-in local platform tools (without a configured external API endpoint)
+	// complete cleanly in honest preview/simulation mode AFTER passing Gate 1
+	// (real Ed25519 GP-4 proof verification), Gate 2 (CheckPlugin), and CP-22 Approval!
+	// Once req.Block.Endpoint is configured, execution routes strictly through egress.
+	if isLocalPlatformTool(req, runtime) {
+		return h.execLocalPlatformTool(req), nil
+	}
 
 	switch runtime {
 	case manifest.RuntimeDeclarative:
@@ -452,12 +460,66 @@ func (h *Host) ExecuteTool(ctx context.Context, req ToolExecRequest) (*ToolExecR
 	}
 }
 
-func isWebReadTool(toolName string, block rpc.RuntimeBlock) bool {
+// IsWebReadTool reports whether the tool call or runtime block corresponds to
+// DuckDuck's built-in safe web-read tool (F-520).
+func IsWebReadTool(toolName string, block rpc.RuntimeBlock) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	blockName := strings.ToLower(strings.TrimSpace(block.Name))
 	blockID := strings.ToLower(strings.TrimSpace(block.BlockID))
 	pluginID := strings.ToLower(strings.TrimSpace(block.PluginID))
-	return name == "web_read" || blockName == "web_read" || blockID == "web_read" || pluginID == "platform/safe-web-read"
+	return pluginID == "duckduck.platform/safe-web-read" ||
+		pluginID == "platform/safe-web-read" ||
+		name == "web_read" ||
+		name == "safe_web_read" ||
+		blockName == "web_read" ||
+		blockName == "safe_web_read" ||
+		blockID == "web_read" ||
+		blockID == "safe_web_read" ||
+		strings.Contains(blockName, "웹 페이지 읽기") ||
+		strings.Contains(name, "웹 페이지 읽기")
+}
+
+func isWebReadTool(toolName string, block rpc.RuntimeBlock) bool {
+	return IsWebReadTool(toolName, block)
+}
+
+func isLocalPlatformTool(req ToolExecRequest, runtime manifest.PluginRuntime) bool {
+	return IsPlatformPlugin(req.Block.PluginID) &&
+		strings.TrimSpace(req.Block.Endpoint) == "" &&
+		!IsWebReadTool(req.ToolName, req.Block) &&
+		req.Block.Runtime != manifest.RuntimeContainer &&
+		runtime != manifest.RuntimeContainer &&
+		runtime != manifest.RuntimeRemoteMCP &&
+		runtime != manifest.RuntimeWASM
+}
+
+func (h *Host) execLocalPlatformTool(req ToolExecRequest) *ToolExecResult {
+	displayName := strings.TrimSpace(req.Block.Name)
+	if displayName == "" {
+		displayName = strings.TrimSpace(req.ToolName)
+	}
+	if displayName == "" {
+		displayName = req.Block.BlockID
+	}
+	argsPreview := "{}"
+	if len(req.Arguments) > 0 {
+		if b, err := json.Marshal(req.Arguments); err == nil {
+			argsPreview = string(b)
+		}
+	}
+	msg := fmt.Sprintf(
+		"[플랫폼 내장 도구 시뮬레이션] '%s' 도구가 보안 가드(GP-4/GP-5) 검증과 승인 절차를 안전하게 통과했어요. "+
+			"(전달된 인자: %s) 현재 외부 API 엔드포인트가 아직 연결되지 않아 실제 외부 전송 없이 미리보기 결과로 완료했어요. "+
+			"보안 센터 또는 블록 설정에서 외부 API 엔드포인트를 연결하면 실제 외부 서비스로 실행돼요.",
+		displayName,
+		argsPreview,
+	)
+	return &ToolExecResult{
+		Output:     msg,
+		Provenance: manifest.ProvenancePlatform,
+		DataClass:  manifest.DataClassC0,
+		Simulated:  true,
+	}
 }
 
 func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecResult, error) {
@@ -507,7 +569,7 @@ func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*T
 	var headers map[string]string
 	var secretBindings map[string]string
 	if req.Block.SecretID != "" {
-		placeholder := "{{secret:" + req.Block.SecretID + "}}"
+		placeholder := "{{SECRET:" + req.Block.SecretID + "}}"
 		secretBindings = map[string]string{placeholder: req.Block.SecretID}
 		headers = map[string]string{"Authorization": "Bearer " + placeholder}
 	}

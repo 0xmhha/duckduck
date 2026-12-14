@@ -17,7 +17,7 @@ export type SlotName =
 
 export type NotifyImportance = "urgent" | "normal" | "low";
 export type ThemeMode = "light" | "dark";
-export type ApprovalDecision = "approve" | "reject" | "mask_and_send" | "cancel";
+export type ApprovalDecision = "approve" | "reject" | "mask_and_send" | "cancel" | "edit";
 export type ApprovalScope = "once" | "this_run" | "site_until" | "always";
 
 export interface User {
@@ -41,6 +41,19 @@ export interface SandboxStatus {
   last_checked_at?: string;
 }
 
+export interface RuntimeBlockConfig {
+  provider?: string;
+  model?: string;
+  endpoint?: string;
+  connection_id?: string;
+  pattern?: string;
+  guard_action?: "mask" | "block" | string;
+  cron_expr?: string;
+  action_kind?: string;
+  runtime?: string;
+  [key: string]: unknown;
+}
+
 export interface RuntimeBlock {
   id: string;
   block_id?: string;
@@ -53,8 +66,23 @@ export interface RuntimeBlock {
   enabled: boolean;
   is_default_guard?: boolean;
   requires_approval?: boolean;
+  action_kind?: string;
   permissions?: string[];
-  config?: Record<string, unknown>;
+  config?: RuntimeBlockConfig;
+}
+
+export interface AgentTrigger {
+  id: string;
+  agent_id: string;
+  kind: "schedule" | "webhook" | string;
+  name?: string;
+  cron_expr?: string;
+  prompt?: string;
+  webhook_url?: string;
+  webhook_secret?: string;
+  enabled?: boolean;
+  last_fired_at?: string;
+  created_at?: string;
 }
 
 export interface AgentRevision {
@@ -98,8 +126,18 @@ export interface BrainDiffLine {
 export interface BrainDiffResponse {
   from_version: string;
   to_version: string;
+  from_hash?: string;
+  to_hash?: string;
+  has_relaxation?: boolean;
+  relaxations?: string[];
   lines: BrainDiffLine[];
   summary?: string;
+}
+
+export interface PreviewRunResponse {
+  reply?: string;
+  output_text?: string;
+  run?: Run;
 }
 
 export interface Agent {
@@ -164,7 +202,7 @@ export interface Approval {
   run_id?: string;
   agent_id: string;
   agent_name?: string;
-  kind?: "action" | "guard_block" | string;
+  kind?: "action" | "guard_block" | "guard_block_choice" | string;
   action_name: string;
   destination?: string;
   reason?: string;
@@ -172,14 +210,29 @@ export interface Approval {
   outbound_summary?: string;
   risk_level?: "low" | "medium" | "high" | "critical";
   always_approve_required?: boolean;
+  allowed_scopes?: ApprovalScope[];
   guard_rule?: string;
   guard_stage?: string;
   masked_preview?: string;
-  status: "pending" | "approved" | "rejected" | "masked_and_sent" | "cancelled" | "expired" | string;
+  status:
+    | "pending"
+    | "approved"
+    | "rejected"
+    | "masked_and_sent"
+    | "edited_and_sent"
+    | "cancelled"
+    | "expired"
+    | string;
   decided_scope?: ApprovalScope;
   expires_at?: string;
   created_at: string;
   decided_at?: string;
+}
+
+export interface ApprovalDecideResponse {
+  approval?: Approval;
+  run?: Run;
+  pending_approval?: Approval;
 }
 
 export interface MarketPlugin {
@@ -218,6 +271,10 @@ export interface MarketPlugin {
   }>;
   installed?: boolean;
   installed_agent_ids?: string[];
+  revoked?: boolean;
+  suspended?: boolean;
+  status?: "active" | "revoked" | "suspended" | string;
+  revocation_reason?: string;
 }
 
 export interface CustomMarket {
@@ -336,6 +393,7 @@ export interface BootstrapResponse {
   agents: Agent[];
   notifications: Notification[];
   pending_approvals: Approval[];
+  approvals?: Approval[];
   marketplace: MarketPlugin[];
   custom_markets: CustomMarket[];
   guard_events: GuardEvent[];

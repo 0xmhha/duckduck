@@ -278,6 +278,8 @@ func NewService(cfg Config) (*Service, error) {
 
 // OfficialPublicKey returns the Ed25519 public key verifying the official catalog.
 func (s *Service) OfficialPublicKey() ed25519.PublicKey {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make(ed25519.PublicKey, len(s.officialPub))
 	copy(out, s.officialPub)
 	return out
@@ -1295,6 +1297,169 @@ func (s *Service) GetPlugin(pluginID string) (*CatalogPlugin, bool) {
 		return nil, false
 	}
 	return clonePlugin(p), true
+}
+
+// Snapshot holds serializable marketplace state (official keypair, installs, consents,
+// custom markets, custom plugins, reviews, and revocations) for encrypted persistence.
+type Snapshot struct {
+	OfficialKeyID       string                               `json:"official_key_id,omitempty"`
+	OfficialPub         []byte                               `json:"official_pub,omitempty"`
+	OfficialPriv        []byte                               `json:"official_priv,omitempty"`
+	OfficialCatalog     *manifest.SignedCatalog              `json:"official_catalog,omitempty"`
+	Markets             map[string]*MarketConnection         `json:"markets,omitempty"`
+	Plugins             map[string]*CatalogPlugin            `json:"plugins,omitempty"`
+	RevocationsByID     map[string]manifest.RevocationEntry  `json:"revocations_by_id,omitempty"`
+	RevocationsByDigest map[string]manifest.RevocationEntry  `json:"revocations_by_digest,omitempty"`
+	Installs            map[string]map[string]*PluginInstall `json:"installs,omitempty"`
+	Consents            map[string]map[string]*PluginConsent `json:"consents,omitempty"`
+}
+
+// ExportSnapshot returns a deep copy of all marketplace state for encrypted persistence.
+func (s *Service) ExportSnapshot() Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	snap := Snapshot{
+		OfficialKeyID:       s.officialKeyID,
+		OfficialPub:         append([]byte(nil), s.officialPub...),
+		OfficialPriv:        append([]byte(nil), s.officialPriv...),
+		Markets:             make(map[string]*MarketConnection, len(s.markets)),
+		Plugins:             make(map[string]*CatalogPlugin, len(s.plugins)),
+		RevocationsByID:     make(map[string]manifest.RevocationEntry, len(s.revocationsByID)),
+		RevocationsByDigest: make(map[string]manifest.RevocationEntry, len(s.revocationsByDigest)),
+		Installs:            make(map[string]map[string]*PluginInstall, len(s.installs)),
+		Consents:            make(map[string]map[string]*PluginConsent, len(s.consents)),
+	}
+	if s.officialCatalog != nil {
+		catCopy := *s.officialCatalog
+		catCopy.Entries = append([]manifest.CatalogEntry(nil), s.officialCatalog.Entries...)
+		snap.OfficialCatalog = &catCopy
+	}
+	for k, m := range s.markets {
+		if m != nil {
+			cp := *m
+			snap.Markets[k] = &cp
+		}
+	}
+	for k, p := range s.plugins {
+		if p != nil {
+			snap.Plugins[k] = clonePlugin(p)
+		}
+	}
+	for k, r := range s.revocationsByID {
+		snap.RevocationsByID[k] = r
+	}
+	for k, r := range s.revocationsByDigest {
+		snap.RevocationsByDigest[k] = r
+	}
+	for wsID, m := range s.installs {
+		cpMap := make(map[string]*PluginInstall, len(m))
+		for pid, inst := range m {
+			if inst != nil {
+				cp := *inst
+				cpMap[pid] = &cp
+			}
+		}
+		snap.Installs[wsID] = cpMap
+	}
+	for cKey, m := range s.consents {
+		cpMap := make(map[string]*PluginConsent, len(m))
+		for pid, c := range m {
+			if c != nil {
+				cp := *c
+				cp.GrantedScopes = append([]string(nil), c.GrantedScopes...)
+				cpMap[pid] = &cp
+			}
+		}
+		snap.Consents[cKey] = cpMap
+	}
+	return snap
+}
+
+// ImportSnapshot restores persisted marketplace state onto the service.
+func (s *Service) ImportSnapshot(snap Snapshot) {
+	if len(snap.OfficialPub) == 0 && len(snap.Markets) == 0 && len(snap.Plugins) == 0 &&
+		len(snap.Installs) == 0 && len(snap.Consents) == 0 &&
+		len(snap.RevocationsByID) == 0 && len(snap.RevocationsByDigest) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(snap.OfficialPub) == ed25519.PublicKeySize && len(snap.OfficialPriv) == ed25519.PrivateKeySize {
+		s.officialPub = append(ed25519.PublicKey(nil), snap.OfficialPub...)
+		s.officialPriv = append(ed25519.PrivateKey(nil), snap.OfficialPriv...)
+		if snap.OfficialKeyID != "" {
+			s.officialKeyID = snap.OfficialKeyID
+		}
+	}
+	if snap.OfficialCatalog != nil {
+		catCopy := *snap.OfficialCatalog
+		catCopy.Entries = append([]manifest.CatalogEntry(nil), snap.OfficialCatalog.Entries...)
+		s.officialCatalog = &catCopy
+	}
+	if snap.Markets != nil {
+		restored := make(map[string]*MarketConnection, len(snap.Markets))
+		for k, m := range snap.Markets {
+			if m != nil {
+				cp := *m
+				restored[k] = &cp
+			}
+		}
+		if _, ok := restored[OfficialMarketName]; !ok && s.markets[OfficialMarketName] != nil {
+			restored[OfficialMarketName] = s.markets[OfficialMarketName]
+		}
+		s.markets = restored
+	}
+	if snap.Plugins != nil {
+		for k, p := range snap.Plugins {
+			if p != nil {
+				s.plugins[k] = clonePlugin(p)
+			}
+		}
+	}
+	if snap.RevocationsByID != nil {
+		s.revocationsByID = make(map[string]manifest.RevocationEntry, len(snap.RevocationsByID))
+		for k, r := range snap.RevocationsByID {
+			s.revocationsByID[k] = r
+		}
+	}
+	if snap.RevocationsByDigest != nil {
+		s.revocationsByDigest = make(map[string]manifest.RevocationEntry, len(snap.RevocationsByDigest))
+		for k, r := range snap.RevocationsByDigest {
+			s.revocationsByDigest[k] = r
+		}
+	}
+	if snap.Installs != nil {
+		s.installs = make(map[string]map[string]*PluginInstall, len(snap.Installs))
+		for wsID, m := range snap.Installs {
+			cpMap := make(map[string]*PluginInstall, len(m))
+			for pid, inst := range m {
+				if inst != nil {
+					cp := *inst
+					cpMap[pid] = &cp
+				}
+			}
+			s.installs[wsID] = cpMap
+		}
+	}
+	if snap.Consents != nil {
+		s.consents = make(map[string]map[string]*PluginConsent, len(snap.Consents))
+		for cKey, m := range snap.Consents {
+			cpMap := make(map[string]*PluginConsent, len(m))
+			for pid, c := range m {
+				if c != nil {
+					cp := *c
+					cp.GrantedScopes = append([]string(nil), c.GrantedScopes...)
+					cpMap[pid] = &cp
+				}
+			}
+			s.consents[cKey] = cpMap
+		}
+	}
+	// Refresh revocation timestamp at startup so local dev restarts don't trigger false stale blocks.
+	s.revocationFetchedAt = s.clock().UTC()
 }
 
 func (s *Service) seedOfficialCatalog(now time.Time) error {

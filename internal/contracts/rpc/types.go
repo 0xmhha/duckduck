@@ -263,13 +263,17 @@ type GuardEventsResp struct {
 // --- Egress RPC (CP-09 / CP-26, ADR-006 / ADR-014) ---
 
 type ChatMessage struct {
-	Role    string `json:"role"` // system, user, assistant, tool
-	Content string `json:"content"`
+	Role       string            `json:"role"` // system, user, assistant, tool
+	Content    string            `json:"content"`
+	ToolCallID string            `json:"tool_call_id,omitempty"`
+	ToolName   string            `json:"tool_name,omitempty"`
+	ToolCalls  []PlannedToolCall `json:"tool_calls,omitempty"`
 }
 
 type ToolDef struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
 type ModelCallReq struct {
@@ -289,6 +293,7 @@ type ModelCallReq struct {
 }
 
 type PlannedToolCall struct {
+	CallID      string         `json:"call_id,omitempty"`
 	ToolName    string         `json:"tool_name"`
 	Destination string         `json:"destination"`
 	Arguments   map[string]any `json:"arguments"`
@@ -492,24 +497,29 @@ type StepRecord struct {
 }
 
 type PendingApproval struct {
-	ApprovalID     string         `json:"approval_id"`
-	WorkspaceID    string         `json:"workspace_id"`
-	RunID          string         `json:"run_id"`
-	StepID         string         `json:"step_id"`
-	AgentID        string         `json:"agent_id"`
-	AgentName      string         `json:"agent_name"`
-	ToolName       string         `json:"tool_name"`
-	ActionKind     string         `json:"action_kind"`
-	Destination    string         `json:"destination"`
-	ParsedArgs     map[string]any `json:"parsed_args"`
-	ArgsHash       string         `json:"args_hash"`
-	Reason         string         `json:"reason"`
-	AlwaysApprove  bool           `json:"always_approve"`
-	AllowedScopes  []string       `json:"allowed_scopes"`
-	Kind           string         `json:"kind"` // "approval" | "guard_block_choice"
-	Status         string         `json:"status"` // pending, approved, rejected, expired
-	CreatedAt      time.Time      `json:"created_at"`
-	ExpiresAt      time.Time      `json:"expires_at"`
+	ApprovalID      string         `json:"approval_id"`
+	WorkspaceID     string         `json:"workspace_id"`
+	RunID           string         `json:"run_id"`
+	StepID          string         `json:"step_id"`
+	AgentID         string         `json:"agent_id"`
+	AgentName       string         `json:"agent_name"`
+	ToolName        string         `json:"tool_name"`
+	ActionKind      string         `json:"action_kind"`
+	Destination     string         `json:"destination"`
+	ParsedArgs      map[string]any `json:"parsed_args"`
+	ArgsHash        string         `json:"args_hash"`
+	Reason          string         `json:"reason"`
+	AlwaysApprove   bool           `json:"always_approve"`
+	AllowedScopes   []string       `json:"allowed_scopes"`
+	Kind            string         `json:"kind"` // "approval" | "guard_block_choice"
+	Status          string         `json:"status"` // pending, approved, rejected, expired
+	GuardRule       string         `json:"guard_rule,omitempty"`
+	GuardStage      string         `json:"guard_stage,omitempty"`
+	MaskedPreview   string         `json:"masked_preview,omitempty"`
+	OutboundSummary string         `json:"outbound_summary,omitempty"`
+	RiskLevel       string         `json:"risk_level,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+	ExpiresAt       time.Time      `json:"expires_at"`
 }
 
 type TriggerRunResp struct {
@@ -547,6 +557,23 @@ type EmergencyStopReq struct {
 type EmergencyStopResp struct {
 	StoppedRuns int       `json:"stopped_runs"`
 	StoppedAt   time.Time `json:"stopped_at"`
+}
+
+type AgentUnpauseReq struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+}
+
+type AgentUnpauseResp struct {
+	Unpaused bool `json:"unpaused"`
+}
+
+type PluginInvalidateReq struct {
+	PluginID string `json:"plugin_id"` // empty clears entire cache
+}
+
+type PluginInvalidateResp struct {
+	Invalidated bool `json:"invalidated"`
 }
 
 type PluginCheckReq struct {

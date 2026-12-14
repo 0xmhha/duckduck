@@ -12,6 +12,7 @@ import {
 import { ApprovalsScreen } from "../screens/ApprovalsScreen";
 import { AssemblyScreen } from "../screens/AssemblyScreen";
 import { BrainEditorScreen } from "../screens/BrainEditorScreen";
+import { SecurityCenterScreen } from "../screens/SecurityCenterScreen";
 import { contrastRatio, DESIGN_TOKENS } from "../styles/designTokens";
 
 afterEach(() => {
@@ -48,6 +49,12 @@ describe("SafeMarkdown security renderer (TH-04, TH-12, SR-19, SR-20)", () => {
     const safeLink = container.querySelector('a[href="https://example.com/docs"]');
     expect(safeLink).not.toBeNull();
     expect(safeLink?.textContent).toContain("example.com");
+  });
+
+  it("renders empty headings '# \\n## \\n안전한 텍스트' cleanly without infinite loop", () => {
+    const { container } = render(<SafeMarkdown source={"# \n## \n안전한 텍스트"} provenance="model" />);
+    expect(container.textContent).toContain("안전한 텍스트");
+    expect(container.querySelectorAll("h2").length).toBe(0);
   });
 });
 
@@ -143,6 +150,28 @@ describe("DuckDuckSoundEngine (R-18, WCAG 2.2 1.4.2)", () => {
     });
     expect(duplicate.sounded).toBe(false);
     expect(duplicate.suppressedReason).toBe("deduped");
+  });
+
+  it("triggers Edge Glow even when soundEnabled === false (WCAG accessibility)", () => {
+    const onEdgeGlow = vi.fn();
+    const engine = new DuckDuckSoundEngine({ onEdgeGlow });
+    const synthSpy = vi.spyOn(engine, "synthesizeDuckDuck").mockReturnValue(true);
+
+    const res = engine.notify({
+      importance: "normal",
+      soundEnabled: false,
+      quietHoursEnabled: false,
+      quietStart: "22:00",
+      quietEnd: "07:00",
+      edgeGlowEnabled: true,
+      now: new Date("2026-12-14T14:00:00"),
+    });
+
+    expect(res.sounded).toBe(false);
+    expect(res.suppressedReason).toBe("muted");
+    expect(res.edgeGlow).toBe(true);
+    expect(onEdgeGlow).toHaveBeenCalledTimes(1);
+    expect(synthSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -414,5 +443,143 @@ describe("Core UI Screens (Setup Wizard, Home, Assembly, Brain Diff, Approval In
     // Guard block shows "가려서 보내기" & "보내지 않기" (OD-152)
     fireEvent.click(screen.getByRole("button", { name: "가려서 보내기" }));
     await waitFor(() => expect(onDecide).toHaveBeenCalledWith("appr-guard", "mask_and_send", "once"));
+  });
+
+  it("unblocks Brain save button cleanly when ReauthModal is cancelled without showing false success toast", async () => {
+    const demo = createOfflineDemoBootstrap();
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/bootstrap")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(demo), { status: 200, headers: { "Content-Type": "application/json" } })
+        );
+      }
+      if (url.includes("/agents/agent-1/brain") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              current: demo.agents[0].brain,
+              versions: demo.agents[0].brain_versions ?? [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.includes("/agents/agent-1/brain") && method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "reauth_required",
+              reason: "허용 도메인 확장에는 본인 재확인이 필요해요.",
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } })
+      );
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "내 에이전트" })).toBeInTheDocument());
+
+    // Open Brain editor for first agent
+    fireEvent.click(screen.getAllByRole("button", { name: "뇌" })[0]);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "아침 브리핑 · 뇌 편집기" })).toBeInTheDocument()
+    );
+
+    // Trigger save -> backend returns 403 reauth_required -> ReauthModal opens
+    fireEvent.click(screen.getByRole("button", { name: "저장하고 바로 적용" }));
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+    expect(screen.getByText("허용 도메인 확장에는 본인 재확인이 필요해요.")).toBeInTheDocument();
+
+    // Cancel ReauthModal -> modal closes, save button is re-enabled, and NO false success toast appears
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const saveBtn = screen.getByRole("button", { name: "저장하고 바로 적용" });
+    expect(saveBtn).not.toBeDisabled();
+    expect(screen.queryByText(/새 뇌 버전을 저장하고 바로 적용했어요/)).toBeNull();
+  });
+
+  it("renders backend kind='guard_block_choice' with mask, inline edit, and cancel actions in ApprovalsScreen", async () => {
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    const now = new Date().toISOString();
+
+    render(
+      <ApprovalsScreen
+        approvals={[
+          {
+            id: "appr-gb-choice",
+            agent_id: "a2",
+            agent_name: "메일 정리",
+            kind: "guard_block_choice",
+            action_name: "외부 메일 발송",
+            destination: "partner@example.com",
+            guard_rule: "주민등록번호 패턴",
+            guard_stage: "GP-4 행동 전 검사",
+            masked_preview: "연락처는 [가려 둠] 입니다.",
+            risk_level: "critical",
+            status: "pending",
+            created_at: now,
+          },
+        ]}
+        onDecide={onDecide}
+      />
+    );
+
+    expect(screen.getByRole("button", { name: "가려서 보내기" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "직접 고쳐서 보내기" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "보내지 않기" })).toBeInTheDocument();
+    expect(screen.getByText("연락처는 [가려 둠] 입니다.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "직접 고쳐서 보내기" }));
+    const editBox = screen.getByLabelText("직접 고쳐서 보낼 내용");
+    fireEvent.change(editBox, { target: { value: "민감정보 없이 수정한 내용입니다." } });
+    fireEvent.click(screen.getByRole("button", { name: "고친 내용으로 보내기" }));
+
+    await waitFor(() =>
+      expect(onDecide).toHaveBeenCalledWith(
+        "appr-gb-choice",
+        "edit",
+        "once",
+        "민감정보 없이 수정한 내용입니다."
+      )
+    );
+  });
+
+  it("supports inline Memory Edit in SecurityCenterScreen and invokes PATCH update callback", async () => {
+    const demo = createOfflineDemoBootstrap();
+    const onUpdateMemory = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SecurityCenterScreen
+        sandboxStatus={demo.sandbox_status}
+        auditStatus={demo.audit_status}
+        guardEvents={demo.guard_events}
+        connections={demo.connections}
+        knowledge={demo.knowledge}
+        memories={demo.memories}
+        onVerifyAudit={vi.fn().mockResolvedValue(demo.audit_status)}
+        onAddConnection={vi.fn().mockResolvedValue(undefined)}
+        onDeleteConnection={vi.fn().mockResolvedValue(undefined)}
+        onUploadKnowledge={vi.fn().mockResolvedValue(undefined)}
+        onDeleteKnowledge={vi.fn().mockResolvedValue(undefined)}
+        onUpdateMemory={onUpdateMemory}
+        onDeleteMemory={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "수정" }));
+    const input = screen.getByLabelText("기억 내용 수정");
+    fireEvent.change(input, { target: { value: "오전 10시 이전 회의만 강조해 주세요." } });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+
+    await waitFor(() =>
+      expect(onUpdateMemory).toHaveBeenCalledWith("mem-1", "오전 10시 이전 회의만 강조해 주세요.")
+    );
   });
 });

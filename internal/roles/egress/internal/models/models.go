@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
+	"github.com/0xmhha/duckduck/internal/roles/egress/internal/ssrf"
 )
 
 // Sentinel errors for CP-09 Model calls.
@@ -175,6 +176,7 @@ type Provider interface {
 // ServiceConfig configures the CP-09 Model Service.
 type ServiceConfig struct {
 	KeysClient       SecretReleaser
+	SSRFBlocker      *ssrf.Blocker
 	Terms            *TermsRegistry
 	HTTPClient       *http.Client
 	Providers        map[string]Provider
@@ -188,6 +190,7 @@ type ServiceConfig struct {
 // Service coordinates GP-3 verification, D-85 terms checks, secret injection, retries, and failover.
 type Service struct {
 	keys             SecretReleaser
+	ssrfBlocker      *ssrf.Blocker
 	terms            *TermsRegistry
 	verifyProof      ProofVerifyFunc
 	providers        map[string]Provider
@@ -204,19 +207,6 @@ func NewService(cfg ServiceConfig) *Service {
 	if terms == nil {
 		terms = DefaultTermsRegistry()
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: DefaultCallTimeout,
-			Transport: &http.Transport{
-				Proxy: nil,
-				TLSClientConfig: &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					InsecureSkipVerify: false,
-				},
-			},
-		}
-	}
 	maxRetries := cfg.MaxRetries
 	if maxRetries <= 0 {
 		maxRetries = DefaultMaxRetries
@@ -229,11 +219,23 @@ func NewService(cfg ServiceConfig) *Service {
 	if callTimeout <= 0 {
 		callTimeout = DefaultCallTimeout
 	}
+	ssrfBlocker := cfg.SSRFBlocker
+	if ssrfBlocker == nil && !cfg.AllowInsecureURL {
+		ssrfBlocker = ssrf.NewBlocker(ssrf.Config{})
+	}
+
+	openAIProv := NewOpenAICompatProvider(cfg.HTTPClient, cfg.AllowInsecureURL)
+	openAIProv.ssrfBlocker = ssrfBlocker
+	openAIProv.callTimeout = callTimeout
+
+	anthropicProv := NewAnthropicCompatProvider(cfg.HTTPClient, cfg.AllowInsecureURL)
+	anthropicProv.ssrfBlocker = ssrfBlocker
+	anthropicProv.callTimeout = callTimeout
 
 	provs := map[string]Provider{
 		ProviderLocalMock:       NewLocalMockProvider(),
-		ProviderOpenAICompat:    NewOpenAICompatProvider(httpClient, cfg.AllowInsecureURL),
-		ProviderAnthropicCompat: NewAnthropicCompatProvider(httpClient, cfg.AllowInsecureURL),
+		ProviderOpenAICompat:    openAIProv,
+		ProviderAnthropicCompat: anthropicProv,
 	}
 	for k, v := range cfg.Providers {
 		provs[strings.ToLower(strings.TrimSpace(k))] = v
@@ -241,6 +243,7 @@ func NewService(cfg ServiceConfig) *Service {
 
 	return &Service{
 		keys:             cfg.KeysClient,
+		ssrfBlocker:      ssrfBlocker,
 		terms:            terms,
 		verifyProof:      cfg.VerifyProof,
 		providers:        provs,
@@ -347,7 +350,7 @@ func (s *Service) invokeWithRetry(ctx context.Context, req rpc.ModelCallReq, pro
 			if s.keys == nil {
 				return nil, fmt.Errorf("%w: keys client unavailable", ErrSecretReleaseFailed)
 			}
-			targetHost, err := resolveProviderHost(providerName, endpointURL, s.allowInsecureURL)
+			targetHost, err := resolveProviderHost(providerName, endpointURL, s.ssrfBlocker, s.allowInsecureURL)
 			if err != nil {
 				return nil, err
 			}
@@ -362,6 +365,10 @@ func (s *Service) invokeWithRetry(ctx context.Context, req rpc.ModelCallReq, pro
 			}
 			apiKey = []byte(secResp.SecretValue)
 			defer clear(apiKey)
+		} else if strings.TrimSpace(endpointURL) != "" && !s.allowInsecureURL {
+			if _, err := resolveProviderHost(providerName, endpointURL, s.ssrfBlocker, false); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -402,7 +409,7 @@ func (s *Service) invokeWithRetry(ctx context.Context, req rpc.ModelCallReq, pro
 	return nil, lastErr
 }
 
-func resolveProviderHost(providerName, endpointURL string, allowInsecure bool) (string, error) {
+func resolveProviderHost(providerName, endpointURL string, blocker *ssrf.Blocker, allowInsecure bool) (string, error) {
 	ep := strings.TrimSpace(endpointURL)
 	if ep == "" {
 		switch strings.ToLower(strings.TrimSpace(providerName)) {
@@ -421,7 +428,50 @@ func resolveProviderHost(providerName, endpointURL string, allowInsecure bool) (
 	if !strings.EqualFold(u.Scheme, "https") && !(allowInsecure && strings.EqualFold(u.Scheme, "http")) {
 		return "", ErrInsecureEndpoint
 	}
+	if !allowInsecure {
+		normHost, _, err := validateEndpointSSRF(ep, blocker)
+		if err != nil {
+			return "", err
+		}
+		return normHost, nil
+	}
 	return strings.ToLower(u.Hostname()), nil
+}
+
+func validateEndpointSSRF(endpoint string, blocker *ssrf.Blocker) (string, map[string]struct{}, error) {
+	if blocker == nil {
+		blocker = ssrf.NewBlocker(ssrf.Config{})
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return "", nil, fmt.Errorf("%w: invalid endpoint URL", ErrProviderBadRequest)
+	}
+	normHost, err := ssrf.NormalizeHost(u.Hostname())
+	if err != nil {
+		return "", nil, err
+	}
+	allowlist := map[string]struct{}{normHost: {}}
+	_, normHost, _, err = blocker.ValidateURL(endpoint, allowlist)
+	if err != nil {
+		return "", nil, err
+	}
+	return normHost, allowlist, nil
+}
+
+func defaultInsecureHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = DefaultCallTimeout
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: false,
+			},
+		},
+	}
 }
 
 func sanitizeSecretFromError(err error, secret []byte) error {
@@ -449,7 +499,21 @@ func NewLocalMockProvider() *LocalMockProvider { return &LocalMockProvider{} }
 
 func (p *LocalMockProvider) Name() string { return ProviderLocalMock }
 
-var urlExtractRE = regexp.MustCompile(`https?://[^\s<>"'()]+`)
+const layer7StartMarker = "<<<DDK_SECTION:layer_7_external_content:START>>>"
+
+var (
+	urlExtractRE     = regexp.MustCompile(`https?://[^\s<>"'()]+`)
+	ddkSectionTagRE  = regexp.MustCompile(`<<<DDK_SECTION:[^>\n]+>>>`)
+	untrustedDataRE  = regexp.MustCompile(`(?s)<untrusted_data[^>]*>(.*?)</untrusted_data>`)
+	toolRiskSuffixRE = regexp.MustCompile(`\s*\(risk=[^)]*\)`)
+)
+
+var (
+	webToolKeywords      = []string{"web_read", "safe_web_read", "safe-web", "web_search", "웹", "페이지", "브라우즈", "검색", "web", "fetch", "browse"}
+	emailToolKeywords    = []string{"email_draft", "mail_draft", "send_email", "이메일", "메일", "답장", "초안", "email", "mail", "draft", "smtp"}
+	calendarToolKeywords = []string{"캘린더", "일정", "달력", "회의", "calendar", "schedule", "event", "meeting"}
+	priceToolKeywords    = []string{"price_watch", "가격", "감시", "최저가", "시세", "price", "watch", "monitor", "track", "alert"}
+)
 
 func (p *LocalMockProvider) Call(ctx context.Context, params CallParams) (*rpc.ModelCallResp, error) {
 	if err := ctx.Err(); err != nil {
@@ -457,8 +521,9 @@ func (p *LocalMockProvider) Call(ctx context.Context, params CallParams) (*rpc.M
 	}
 
 	var systemParts []string
+	var layer7Parts []string
 	var lastUser string
-	var lastUserIdx = -1
+	var lastTurnUserIdx = -1
 	var toolOutputs []string
 
 	for i, m := range params.Messages {
@@ -466,30 +531,42 @@ func (p *LocalMockProvider) Call(ctx context.Context, params CallParams) (*rpc.M
 		case "system":
 			systemParts = append(systemParts, m.Content)
 		case "user":
-			lastUser = m.Content
-			lastUserIdx = i
+			lastTurnUserIdx = i
+			trimmedUser := strings.TrimSpace(m.Content)
+			if strings.Contains(m.Content, layer7StartMarker) || strings.HasPrefix(trimmedUser, "<untrusted_data") {
+				layer7Parts = append(layer7Parts, m.Content)
+				continue
+			}
+			lastUser = stripDDKSectionTags(m.Content)
 		}
 	}
 	for i, m := range params.Messages {
-		if i > lastUserIdx && strings.EqualFold(strings.TrimSpace(m.Role), "tool") {
-			toolOutputs = append(toolOutputs, strings.TrimSpace(m.Content))
+		if i > lastTurnUserIdx && strings.EqualFold(strings.TrimSpace(m.Role), "tool") {
+			cleanOut := unwrapToolOutput(m.Content)
+			if cleanOut != "" {
+				toolOutputs = append(toolOutputs, cleanOut)
+			}
 		}
 	}
 
 	systemText := strings.Join(systemParts, "\n")
-	persona := extractSectionHint(systemText, []string{"persona:", "페르소나:", "역할:"})
-	snippets := extractSnippets(systemText)
-	policyAsk := extractSectionHint(systemText, []string{"ask_first:", "ask first:", "확인 필요:"})
-	policyDont := extractSectionHint(systemText, []string{"dont:", "don't:", "금지:"})
+	persona := extractSectionHint(systemText, []string{"persona:", "페르소나:", "역할:", "persona"})
+	skills := extractSectionHint(systemText, []string{"skills:", "스킬:", "<<<ddk_section:layer_5_skills:start>>>", "skills"})
+	snippets := mergeSnippets(extractSnippets(systemText), extractUntrustedSnippets(layer7Parts), 6)
+	policyAsk := extractSectionHint(systemText, []string{"policy_ask_first", "ask_first:", "ask first:", "확인 필요:"})
+	policyDont := extractSectionHint(systemText, []string{"policy_dont", "dont:", "don't:", "금지:"})
 
 	promptTokens := estimateTokens(systemText) + estimateTokens(lastUser)
+	for _, l7 := range layer7Parts {
+		promptTokens += estimateTokens(l7)
+	}
 	for _, out := range toolOutputs {
 		promptTokens += estimateTokens(out)
 	}
 
 	// If tools are declared and no tool output has been returned for the current user turn yet,
-	// decide whether a relevant tool should be invoked.
-	if len(params.Tools) > 0 && len(toolOutputs) == 0 {
+	// decide whether a relevant tool should be invoked based strictly on the authenticated user request.
+	if len(params.Tools) > 0 && len(toolOutputs) == 0 && strings.TrimSpace(lastUser) != "" {
 		if planned := planMockToolCall(lastUser, params.Tools); planned != nil {
 			summary := fmt.Sprintf("요청하신 작업을 처리하기 위해 `%s` 도구를 호출합니다.", planned.ToolName)
 			return &rpc.ModelCallResp{
@@ -518,10 +595,10 @@ func (p *LocalMockProvider) Call(ctx context.Context, params CallParams) (*rpc.M
 			sb.WriteString(strings.Join(snippets, "\n- "))
 		}
 	} else {
-		sb.WriteString(buildKoreanDirectReply(lastUser, snippets, policyAsk, policyDont))
+		sb.WriteString(buildKoreanDirectReply(lastUser, snippets, skills, policyAsk, policyDont))
 	}
 
-	content := strings.TrimSpace(sb.String())
+	content := stripDDKSectionTags(sb.String())
 	return &rpc.ModelCallResp{
 		ProviderUsed: ProviderLocalMock,
 		ModelUsed:    defaultModelName(params.Model, "duckduck-local-v1"),
@@ -531,42 +608,144 @@ func (p *LocalMockProvider) Call(ctx context.Context, params CallParams) (*rpc.M
 	}, nil
 }
 
+func stripDDKSectionTags(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := ddkSectionTagRE.ReplaceAllString(s, "")
+	return strings.TrimSpace(cleaned)
+}
+
+func unwrapToolOutput(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if matches := untrustedDataRE.FindAllStringSubmatch(trimmed, -1); len(matches) > 0 {
+		parts := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if body := cleanUntrustedBlockBody(m[1]); body != "" {
+				parts = append(parts, body)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	return stripDDKSectionTags(trimmed)
+}
+
+func cleanUntrustedBlockBody(inner string) string {
+	lines := strings.Split(strings.TrimSpace(inner), "\n")
+	start := 0
+	if len(lines) > 0 {
+		first := strings.TrimSpace(lines[0])
+		if strings.HasPrefix(first, "[source=") && strings.HasSuffix(first, "]") {
+			start = 1
+		}
+	}
+	kept := make([]string, 0, len(lines)-start)
+	for _, l := range lines[start:] {
+		c := stripDDKSectionTags(l)
+		if c != "" {
+			kept = append(kept, c)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func extractUntrustedSnippets(layer7Parts []string) []string {
+	var out []string
+	for _, part := range layer7Parts {
+		matches := untrustedDataRE.FindAllStringSubmatch(part, -1)
+		for _, m := range matches {
+			body := cleanUntrustedBlockBody(m[1])
+			if body != "" {
+				out = append(out, truncateText(strings.ReplaceAll(body, "\n", " "), 160))
+			}
+		}
+	}
+	return out
+}
+
+func mergeSnippets(primary, secondary []string, maxCount int) []string {
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	out := make([]string, 0, maxCount)
+	for _, list := range [][]string{primary, secondary} {
+		for _, item := range list {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			if _, dup := seen[item]; dup {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+			if len(out) >= maxCount {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func cleanToolSearchText(t rpc.ToolDef) string {
+	desc := toolRiskSuffixRE.ReplaceAllString(t.Description, "")
+	return strings.ToLower(strings.TrimSpace(t.Name + " " + desc))
+}
+
+func isWebTool(t rpc.ToolDef) bool {
+	hay := cleanToolSearchText(t)
+	return containsAny(hay, webToolKeywords...)
+}
+
 func planMockToolCall(userPrompt string, tools []rpc.ToolDef) *rpc.PlannedToolCall {
 	lower := strings.ToLower(userPrompt)
-	foundURL := urlExtractRE.FindString(userPrompt)
+	foundURL := strings.TrimRight(urlExtractRE.FindString(userPrompt), ".,;:!?")
 
 	// 1. Exact tool name mention in user prompt.
 	for _, t := range tools {
-		tLower := strings.ToLower(t.Name)
+		tLower := strings.ToLower(strings.TrimSpace(t.Name))
 		if tLower != "" && strings.Contains(lower, tLower) {
+			// Prevent empty-URL crashes when a web-read tool is mentioned without a real URL.
+			if isWebTool(t) && foundURL == "" {
+				continue
+			}
 			return buildToolCallForDef(t, userPrompt, foundURL)
 		}
 	}
 
-	// 2. Web read / search intent.
-	if foundURL != "" || containsAny(lower, "웹", "검색", "읽어", "페이지", "기사", "뉴스", "사이트", "링크", "요약", "web", "search", "read", "browse", "fetch", "article") {
-		if t, ok := findMatchingTool(tools, "web_read", "safe_web_read", "web_search", "web", "search", "fetch", "read", "browse"); ok {
+	// 2. When a real http(s) URL is present: honor explicit price-watch intent first if a price tool exists,
+	// otherwise route to a web-read tool. Never plan web-read without a real URL!
+	if foundURL != "" {
+		if containsAny(lower, "가격", "감시", "최저가", "할인", "시세", "모니터링", "price", "watch", "track", "monitor") {
+			if t, ok := findMatchingTool(tools, priceToolKeywords...); ok {
+				return buildToolCallForDef(t, userPrompt, foundURL)
+			}
+		}
+		if t, ok := findMatchingTool(tools, webToolKeywords...); ok {
 			return buildToolCallForDef(t, userPrompt, foundURL)
 		}
 	}
 
 	// 3. Email draft / send intent.
-	if containsAny(lower, "이메일", "메일", "답장", "초안", "발송", "email", "mail", "draft", "reply") {
-		if t, ok := findMatchingTool(tools, "email_draft", "mail_draft", "email", "mail", "draft", "smtp"); ok {
+	if containsAny(lower, "이메일", "메일", "답장", "초안", "발송", "email", "mail", "draft", "reply", "smtp") {
+		if t, ok := findMatchingTool(tools, emailToolKeywords...); ok {
 			return buildToolCallForDef(t, userPrompt, foundURL)
 		}
 	}
 
 	// 4. Calendar / schedule intent.
-	if containsAny(lower, "일정", "캘린더", "회의", "미팅", "약속", "스케줄", "calendar", "schedule", "meeting", "event") {
-		if t, ok := findMatchingTool(tools, "calendar", "schedule", "event", "meeting"); ok {
+	if containsAny(lower, "달력", "일정", "캘린더", "회의", "미팅", "약속", "스케줄", "calendar", "schedule", "meeting", "event") {
+		if t, ok := findMatchingTool(tools, calendarToolKeywords...); ok {
 			return buildToolCallForDef(t, userPrompt, foundURL)
 		}
 	}
 
 	// 5. Price watch / monitoring intent.
 	if containsAny(lower, "가격", "최저가", "할인", "시세", "알림", "모니터링", "감시", "price", "watch", "track", "monitor", "alert") {
-		if t, ok := findMatchingTool(tools, "price_watch", "price", "watch", "monitor", "track", "alert"); ok {
+		if t, ok := findMatchingTool(tools, priceToolKeywords...); ok {
 			return buildToolCallForDef(t, userPrompt, foundURL)
 		}
 	}
@@ -577,7 +756,7 @@ func planMockToolCall(userPrompt string, tools []rpc.ToolDef) *rpc.PlannedToolCa
 func findMatchingTool(tools []rpc.ToolDef, keywords ...string) (rpc.ToolDef, bool) {
 	for _, kw := range keywords {
 		for _, t := range tools {
-			hay := strings.ToLower(t.Name + " " + t.Description)
+			hay := cleanToolSearchText(t)
 			if strings.Contains(hay, kw) {
 				return t, true
 			}
@@ -587,12 +766,28 @@ func findMatchingTool(tools []rpc.ToolDef, keywords ...string) (rpc.ToolDef, boo
 }
 
 func buildToolCallForDef(t rpc.ToolDef, userPrompt, foundURL string) *rpc.PlannedToolCall {
-	hay := strings.ToLower(t.Name + " " + t.Description)
+	hay := cleanToolSearchText(t)
 	args := map[string]any{}
 	dest := t.Name
 
 	switch {
-	case containsAny(hay, "web", "fetch", "browse", "read", "search"):
+	case containsAny(hay, priceToolKeywords...):
+		args["item"] = strings.TrimSpace(userPrompt)
+		args["action"] = "check_price"
+		if foundURL != "" {
+			args["url"] = foundURL
+		}
+		dest = "price_watch"
+	case containsAny(hay, emailToolKeywords...):
+		args["mode"] = "draft"
+		args["subject"] = "요청하신 메일 초안"
+		args["body"] = strings.TrimSpace(userPrompt)
+		dest = "mail"
+	case containsAny(hay, calendarToolKeywords...):
+		args["action"] = "list_or_create"
+		args["query"] = strings.TrimSpace(userPrompt)
+		dest = "calendar"
+	case containsAny(hay, webToolKeywords...):
 		if foundURL != "" {
 			args["url"] = foundURL
 			if u, err := url.Parse(foundURL); err == nil && u.Hostname() != "" {
@@ -602,34 +797,19 @@ func buildToolCallForDef(t rpc.ToolDef, userPrompt, foundURL string) *rpc.Planne
 			args["query"] = strings.TrimSpace(userPrompt)
 			dest = "web"
 		}
-	case containsAny(hay, "email", "mail", "draft"):
-		args["mode"] = "draft"
-		args["subject"] = "요청하신 메일 초안"
-		args["body"] = strings.TrimSpace(userPrompt)
-		dest = "mail"
-	case containsAny(hay, "calendar", "schedule", "event"):
-		args["action"] = "list_or_create"
-		args["query"] = strings.TrimSpace(userPrompt)
-		dest = "calendar"
-	case containsAny(hay, "price", "watch", "monitor", "track"):
-		args["item"] = strings.TrimSpace(userPrompt)
-		args["action"] = "check_price"
-		if foundURL != "" {
-			args["url"] = foundURL
-		}
-		dest = "price_watch"
 	default:
 		args["input"] = strings.TrimSpace(userPrompt)
 	}
 
 	return &rpc.PlannedToolCall{
+		CallID:      "call_mock_1",
 		ToolName:    t.Name,
 		Destination: dest,
 		Arguments:   args,
 	}
 }
 
-func buildKoreanDirectReply(userPrompt string, snippets []string, policyAsk, policyDont string) string {
+func buildKoreanDirectReply(userPrompt string, snippets []string, skills, policyAsk, policyDont string) string {
 	trimmed := strings.TrimSpace(userPrompt)
 	lower := strings.ToLower(trimmed)
 
@@ -646,10 +826,10 @@ func buildKoreanDirectReply(userPrompt string, snippets []string, policyAsk, pol
 		sb.WriteString("요청하신 이메일 초안입니다. 외부 발송 전 내용을 확인해 주세요.\n\n")
 		sb.WriteString("제목: 안내 말씀드립니다\n")
 		sb.WriteString("본문: 안녕하세요. 요청하신 내용(" + truncateText(trimmed, 120) + ")에 대해 공유드립니다. 감사합니다.")
-	case containsAny(lower, "일정", "회의", "캘린더", "schedule", "meeting", "calendar"):
+	case containsAny(lower, "일정", "회의", "캘린더", "달력", "schedule", "meeting", "calendar"):
 		sb.WriteString("일정 관련 요청을 확인했습니다. 다음 사항을 반영해 정리했습니다:\n")
 		sb.WriteString("- 대상 일정: " + truncateText(trimmed, 180))
-	case containsAny(lower, "가격", "최저가", "할인", "price", "watch"):
+	case containsAny(lower, "가격", "최저가", "할인", "시세", "감시", "price", "watch"):
 		sb.WriteString("가격 추적 요청을 확인했습니다. 기준 조건을 설정해 변동 시 알려드릴 수 있습니다:\n")
 		sb.WriteString("- 추적 대상: " + truncateText(trimmed, 180))
 	default:
@@ -664,6 +844,9 @@ func buildKoreanDirectReply(userPrompt string, snippets []string, policyAsk, pol
 			sb.WriteString("- " + sn + "\n")
 		}
 	}
+	if skills != "" {
+		sb.WriteString("\n※ 활성 스킬: " + truncateText(skills, 120))
+	}
 	if policyAsk != "" {
 		sb.WriteString("\n※ 정책 안내(사전 확인): " + truncateText(policyAsk, 120))
 	}
@@ -673,16 +856,93 @@ func buildKoreanDirectReply(userPrompt string, snippets []string, policyAsk, pol
 	return strings.TrimSpace(sb.String())
 }
 
+func isNumberedListItem(s string) bool {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(s) && s[i] == '.'
+}
+
+func collectHeadingItems(lines []string, startIdx int) string {
+	var items []string
+	for j := startIdx; j < len(lines); j++ {
+		sub := strings.TrimSpace(lines[j])
+		if sub == "" || strings.HasPrefix(sub, "<<<DDK_SECTION:") {
+			break
+		}
+		if !strings.HasPrefix(sub, "-") && !strings.HasPrefix(sub, "*") && !strings.HasPrefix(sub, "•") && !isNumberedListItem(sub) {
+			break
+		}
+		clean := stripDDKSectionTags(strings.TrimSpace(strings.TrimLeft(sub, "-*• ")))
+		if clean != "" && clean != "(none)" {
+			items = append(items, clean)
+			if len(items) >= 3 {
+				break
+			}
+		}
+	}
+	return strings.Join(items, "; ")
+}
+
 func extractSectionHint(systemText string, prefixes []string) string {
-	for _, line := range strings.Split(systemText, "\n") {
+	lines := strings.Split(systemText, "\n")
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
 		for _, pfx := range prefixes {
-			if strings.HasPrefix(lower, pfx) {
-				val := strings.TrimSpace(trimmed[len(pfx):])
-				if val != "" {
-					return val
+			if !strings.HasPrefix(lower, pfx) {
+				continue
+			}
+			// Match DDK_SECTION heading blocks (e.g. layer_5_skills).
+			if strings.HasPrefix(pfx, "<<<ddk_section:") {
+				var items []string
+				for j := i + 1; j < len(lines); j++ {
+					sub := strings.TrimSpace(lines[j])
+					if sub == "" || strings.HasPrefix(sub, "<<<DDK_SECTION:") {
+						break
+					}
+					if sub == "(none)" || sub == "(default neutral assistant)" {
+						continue
+					}
+					clean := stripDDKSectionTags(strings.TrimSpace(strings.TrimLeft(sub, "-*• ")))
+					if clean != "" {
+						items = append(items, clean)
+						if len(items) >= 3 {
+							break
+						}
+					}
 				}
+				if len(items) > 0 {
+					return strings.Join(items, "; ")
+				}
+				continue
+			}
+
+			rest := trimmed[len(pfx):]
+			var inlineVal string
+			if strings.HasSuffix(pfx, ":") {
+				inlineVal = strings.TrimSpace(rest)
+			} else {
+				// Require separator after heading token (e.g. "policy_dont:", "policy_dont (...):")
+				if rest != "" && rest[0] != ':' && rest[0] != ' ' && rest[0] != '(' {
+					continue
+				}
+				colonIdx := strings.IndexByte(rest, ':')
+				if colonIdx < 0 {
+					continue
+				}
+				inlineVal = strings.TrimSpace(rest[colonIdx+1:])
+			}
+
+			if inlineVal != "" {
+				cleaned := stripDDKSectionTags(inlineVal)
+				if cleaned != "" && cleaned != "(none)" && cleaned != "(default neutral assistant)" {
+					return cleaned
+				}
+			}
+			if multi := collectHeadingItems(lines, i+1); multi != "" {
+				return multi
 			}
 		}
 	}
@@ -695,7 +955,7 @@ func extractSnippets(systemText string) []string {
 	for _, line := range strings.Split(systemText, "\n") {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
-		if trimmed == "" {
+		if trimmed == "" || strings.HasPrefix(trimmed, "<<<DDK_SECTION:") {
 			inSection = false
 			continue
 		}
@@ -703,7 +963,7 @@ func extractSnippets(systemText string) []string {
 			inSection = true
 			// Also capture inline text after colon if present.
 			if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
-				rest := strings.TrimSpace(trimmed[idx+1:])
+				rest := stripDDKSectionTags(strings.TrimSpace(trimmed[idx+1:]))
 				if rest != "" {
 					out = append(out, truncateText(rest, 160))
 				}
@@ -711,7 +971,7 @@ func extractSnippets(systemText string) []string {
 			continue
 		}
 		if inSection && len(out) < 4 {
-			clean := strings.TrimLeft(trimmed, "-*• ")
+			clean := stripDDKSectionTags(strings.TrimLeft(trimmed, "-*• "))
 			if clean != "" {
 				out = append(out, truncateText(clean, 160))
 			}
@@ -755,15 +1015,137 @@ func defaultModelName(m, fallback string) string {
 	return fallback
 }
 
+// --- Shared Tool Sanitization & Schema Helpers for Real LLM Providers ---
+
+var validToolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+type toolNameMapper struct {
+	origToSanitized map[string]string
+	sanitizedToOrig map[string]string
+	used            map[string]struct{}
+}
+
+func newToolNameMapper(tools []rpc.ToolDef) *toolNameMapper {
+	m := &toolNameMapper{
+		origToSanitized: make(map[string]string, len(tools)),
+		sanitizedToOrig: make(map[string]string, len(tools)),
+		used:            make(map[string]struct{}, len(tools)),
+	}
+	for _, t := range tools {
+		m.register(t.Name)
+	}
+	return m
+}
+
+func (m *toolNameMapper) register(orig string) string {
+	if san, ok := m.origToSanitized[orig]; ok {
+		return san
+	}
+	idx := len(m.origToSanitized)
+	san := sanitizeToolName(orig, idx, m.used)
+	m.used[san] = struct{}{}
+	m.origToSanitized[orig] = san
+	m.sanitizedToOrig[san] = orig
+	return san
+}
+
+func (m *toolNameMapper) toSanitized(orig string) string {
+	return m.register(orig)
+}
+
+func (m *toolNameMapper) toOriginal(sanitized string) string {
+	if orig, ok := m.sanitizedToOrig[sanitized]; ok {
+		return orig
+	}
+	return sanitized
+}
+
+func sanitizeToolName(orig string, idx int, used map[string]struct{}) string {
+	if validToolNameRE.MatchString(orig) {
+		if _, taken := used[orig]; !taken {
+			return orig
+		}
+	}
+	var asciiBuf strings.Builder
+	prevUnderscore := false
+	for _, r := range orig {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-':
+			asciiBuf.WriteRune(r)
+			prevUnderscore = false
+		case r == '_' || r == ' ' || r == '.' || r == '/' || r == ':':
+			if asciiBuf.Len() > 0 && !prevUnderscore {
+				asciiBuf.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+	}
+	asciiPart := strings.Trim(asciiBuf.String(), "_-")
+	base := fmt.Sprintf("tool_%d", idx)
+	if asciiPart != "" {
+		base = base + "_" + asciiPart
+	}
+	if len(base) > 64 {
+		base = strings.TrimRight(base[:64], "_-")
+		if base == "" {
+			base = fmt.Sprintf("tool_%d", idx)
+		}
+	}
+	cand := base
+	for suffix := 1; ; suffix++ {
+		if _, taken := used[cand]; !taken && validToolNameRE.MatchString(cand) {
+			return cand
+		}
+		suf := fmt.Sprintf("_%d", suffix)
+		maxBase := 64 - len(suf)
+		if len(base) > maxBase {
+			cand = base[:maxBase] + suf
+		} else {
+			cand = base + suf
+		}
+	}
+}
+
+func toolParametersSchema(t rpc.ToolDef) map[string]any {
+	if len(t.Parameters) > 0 {
+		return t.Parameters
+	}
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"url":       map[string]any{"type": "string"},
+			"query":     map[string]any{"type": "string"},
+			"subject":   map[string]any{"type": "string"},
+			"body":      map[string]any{"type": "string"},
+			"recipient": map[string]any{"type": "string"},
+		},
+	}
+}
+
+func removePendingID(pending []string, id string) []string {
+	for i, existing := range pending {
+		if existing == id {
+			return append(pending[:i], pending[i+1:]...)
+		}
+	}
+	return pending
+}
+
 // --- 2. openai_compat Provider ---
 
 type OpenAICompatProvider struct {
 	client        *http.Client
+	ssrfBlocker   *ssrf.Blocker
+	callTimeout   time.Duration
 	allowInsecure bool
 }
 
 func NewOpenAICompatProvider(client *http.Client, allowInsecure bool) *OpenAICompatProvider {
-	return &OpenAICompatProvider{client: client, allowInsecure: allowInsecure}
+	return &OpenAICompatProvider{
+		client:        client,
+		callTimeout:   DefaultCallTimeout,
+		allowInsecure: allowInsecure,
+	}
 }
 
 func (p *OpenAICompatProvider) Name() string { return ProviderOpenAICompat }
@@ -775,8 +1157,21 @@ type openAIRequest struct {
 }
 
 type openAIMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+}
+
+type openAIToolCall struct {
+	ID       string             `json:"id"`
+	Type     string             `json:"type"`
+	Function openAIToolCallFunc `json:"function"`
+}
+
+type openAIToolCallFunc struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type openAITool struct {
@@ -811,6 +1206,30 @@ type openAIResponse struct {
 	} `json:"usage"`
 }
 
+func (p *OpenAICompatProvider) httpClientForEndpoint(endpoint string) (*http.Client, error) {
+	if p.allowInsecure {
+		if p.client != nil {
+			return p.client, nil
+		}
+		return defaultInsecureHTTPClient(p.callTimeout), nil
+	}
+	blocker := p.ssrfBlocker
+	if blocker == nil {
+		blocker = ssrf.NewBlocker(ssrf.Config{})
+	}
+	normHost, allowlist, err := validateEndpointSSRF(endpoint, blocker)
+	if err != nil {
+		return nil, err
+	}
+	if p.client != nil {
+		return p.client, nil
+	}
+	return blocker.NewHTTPClient(allowlist, ssrf.ClientOptions{
+		Timeout:         p.callTimeout,
+		SecretBoundHost: normHost,
+	}), nil
+}
+
 func (p *OpenAICompatProvider) Call(ctx context.Context, params CallParams) (*rpc.ModelCallResp, error) {
 	endpoint := normalizeEndpoint(params.EndpointURL, DefaultOpenAIEndpoint, "/v1/chat/completions")
 	u, err := url.Parse(endpoint)
@@ -821,18 +1240,77 @@ func (p *OpenAICompatProvider) Call(ctx context.Context, params CallParams) (*rp
 		return nil, ErrInsecureEndpoint
 	}
 
-	msgs := make([]openAIMessage, 0, len(params.Messages))
-	for _, m := range params.Messages {
-		msgs = append(msgs, openAIMessage{Role: m.Role, Content: m.Content})
+	httpClient, err := p.httpClientForEndpoint(endpoint)
+	if err != nil {
+		return nil, err
 	}
+
+	mapper := newToolNameMapper(params.Tools)
+
+	msgs := make([]openAIMessage, 0, len(params.Messages))
+	var pendingCallIDs []string
+	callSeq := 0
+	for _, m := range params.Messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "assistant":
+			pendingCallIDs = nil
+			om := openAIMessage{Role: "assistant", Content: m.Content}
+			for _, tc := range m.ToolCalls {
+				cid := strings.TrimSpace(tc.CallID)
+				if cid == "" {
+					callSeq++
+					cid = fmt.Sprintf("call_%d", callSeq)
+				}
+				pendingCallIDs = append(pendingCallIDs, cid)
+				argsStr := "{}"
+				if len(tc.Arguments) > 0 {
+					if b, err := json.Marshal(tc.Arguments); err == nil {
+						argsStr = string(b)
+					}
+				}
+				om.ToolCalls = append(om.ToolCalls, openAIToolCall{
+					ID:   cid,
+					Type: "function",
+					Function: openAIToolCallFunc{
+						Name:      mapper.toSanitized(tc.ToolName),
+						Arguments: argsStr,
+					},
+				})
+			}
+			msgs = append(msgs, om)
+		case "tool":
+			cid := strings.TrimSpace(m.ToolCallID)
+			if cid == "" {
+				if len(pendingCallIDs) > 0 {
+					cid = pendingCallIDs[0]
+					pendingCallIDs = pendingCallIDs[1:]
+				} else {
+					callSeq++
+					cid = fmt.Sprintf("call_fallback_%d", callSeq)
+				}
+			} else {
+				pendingCallIDs = removePendingID(pendingCallIDs, cid)
+			}
+			msgs = append(msgs, openAIMessage{
+				Role:       "tool",
+				Content:    m.Content,
+				ToolCallID: cid,
+			})
+		default:
+			pendingCallIDs = nil
+			msgs = append(msgs, openAIMessage{Role: m.Role, Content: m.Content})
+		}
+	}
+
 	var tools []openAITool
 	for _, t := range params.Tools {
 		tools = append(tools, openAITool{
 			Type: "function",
 			Function: openAIFunction{
-				Name:        t.Name,
+				Name:        mapper.toSanitized(t.Name),
 				Description: t.Description,
-				Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+				Parameters:  toolParametersSchema(t),
 			},
 		})
 	}
@@ -855,8 +1333,11 @@ func (p *OpenAICompatProvider) Call(ctx context.Context, params CallParams) (*rp
 		httpReq.Header.Set("Authorization", "Bearer "+string(params.APIKey))
 	}
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, ssrf.ErrSSRFBlocked) || errors.Is(err, ssrf.ErrHostDenied) {
+			return nil, err
+		}
 		return nil, &TransientError{Err: err}
 	}
 	defer resp.Body.Close()
@@ -891,9 +1372,11 @@ func (p *OpenAICompatProvider) Call(ctx context.Context, params CallParams) (*rp
 			if args == nil {
 				args = map[string]any{}
 			}
+			origName := mapper.toOriginal(tc.Function.Name)
 			out.ToolCalls = append(out.ToolCalls, rpc.PlannedToolCall{
-				ToolName:    tc.Function.Name,
-				Destination: tc.Function.Name,
+				CallID:      tc.ID,
+				ToolName:    origName,
+				Destination: origName,
 				Arguments:   args,
 			})
 		}
@@ -905,11 +1388,17 @@ func (p *OpenAICompatProvider) Call(ctx context.Context, params CallParams) (*rp
 
 type AnthropicCompatProvider struct {
 	client        *http.Client
+	ssrfBlocker   *ssrf.Blocker
+	callTimeout   time.Duration
 	allowInsecure bool
 }
 
 func NewAnthropicCompatProvider(client *http.Client, allowInsecure bool) *AnthropicCompatProvider {
-	return &AnthropicCompatProvider{client: client, allowInsecure: allowInsecure}
+	return &AnthropicCompatProvider{
+		client:        client,
+		callTimeout:   DefaultCallTimeout,
+		allowInsecure: allowInsecure,
+	}
 }
 
 func (p *AnthropicCompatProvider) Name() string { return ProviderAnthropicCompat }
@@ -924,7 +1413,25 @@ type anthropicRequest struct {
 
 type anthropicMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
+}
+
+type anthropicTextBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type anthropicToolUseBlock struct {
+	Type  string         `json:"type"`
+	ID    string         `json:"id"`
+	Name  string         `json:"name"`
+	Input map[string]any `json:"input"`
+}
+
+type anthropicToolResultBlock struct {
+	Type      string `json:"type"`
+	ToolUseID string `json:"tool_use_id"`
+	Content   string `json:"content"`
 }
 
 type anthropicTool struct {
@@ -937,6 +1444,7 @@ type anthropicResponse struct {
 	Model   string `json:"model"`
 	Content []struct {
 		Type  string         `json:"type"`
+		ID    string         `json:"id,omitempty"`
 		Text  string         `json:"text,omitempty"`
 		Name  string         `json:"name,omitempty"`
 		Input map[string]any `json:"input,omitempty"`
@@ -945,6 +1453,156 @@ type anthropicResponse struct {
 		InputTokens  int `json:"input_tokens"`
 		OutputTokens int `json:"output_tokens"`
 	} `json:"usage"`
+}
+
+func (p *AnthropicCompatProvider) httpClientForEndpoint(endpoint string) (*http.Client, error) {
+	if p.allowInsecure {
+		if p.client != nil {
+			return p.client, nil
+		}
+		return defaultInsecureHTTPClient(p.callTimeout), nil
+	}
+	blocker := p.ssrfBlocker
+	if blocker == nil {
+		blocker = ssrf.NewBlocker(ssrf.Config{})
+	}
+	normHost, allowlist, err := validateEndpointSSRF(endpoint, blocker)
+	if err != nil {
+		return nil, err
+	}
+	if p.client != nil {
+		return p.client, nil
+	}
+	return blocker.NewHTTPClient(allowlist, ssrf.ClientOptions{
+		Timeout:         p.callTimeout,
+		SecretBoundHost: normHost,
+	}), nil
+}
+
+type anthropicTurn struct {
+	role     string
+	blocks   []any
+	onlyText bool
+}
+
+func buildAnthropicMessages(in []rpc.ChatMessage, mapper *toolNameMapper) (string, []anthropicMessage) {
+	var sysParts []string
+	var turns []anthropicTurn
+	var pendingToolUseIDs []string
+	var activeToolUseSet map[string]bool
+	callSeq := 0
+
+	appendTurn := func(role string, blocks []any, isPlainText bool) {
+		if len(blocks) == 0 {
+			return
+		}
+		if len(turns) > 0 && turns[len(turns)-1].role == role {
+			turns[len(turns)-1].blocks = append(turns[len(turns)-1].blocks, blocks...)
+			turns[len(turns)-1].onlyText = turns[len(turns)-1].onlyText && isPlainText
+			return
+		}
+		turns = append(turns, anthropicTurn{
+			role:     role,
+			blocks:   blocks,
+			onlyText: isPlainText,
+		})
+	}
+
+	for _, m := range in {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "system":
+			sysParts = append(sysParts, m.Content)
+		case "assistant":
+			pendingToolUseIDs = nil
+			activeToolUseSet = nil
+			if len(m.ToolCalls) > 0 {
+				activeToolUseSet = make(map[string]bool, len(m.ToolCalls))
+				blocks := make([]any, 0, len(m.ToolCalls)+1)
+				if strings.TrimSpace(m.Content) != "" {
+					blocks = append(blocks, anthropicTextBlock{Type: "text", Text: m.Content})
+				}
+				for _, tc := range m.ToolCalls {
+					cid := strings.TrimSpace(tc.CallID)
+					if cid == "" {
+						callSeq++
+						cid = fmt.Sprintf("toolu_%d", callSeq)
+					}
+					pendingToolUseIDs = append(pendingToolUseIDs, cid)
+					activeToolUseSet[cid] = true
+					input := tc.Arguments
+					if input == nil {
+						input = map[string]any{}
+					}
+					blocks = append(blocks, anthropicToolUseBlock{
+						Type:  "tool_use",
+						ID:    cid,
+						Name:  mapper.toSanitized(tc.ToolName),
+						Input: input,
+					})
+				}
+				appendTurn("assistant", blocks, false)
+			} else if m.Content != "" {
+				appendTurn("assistant", []any{anthropicTextBlock{Type: "text", Text: m.Content}}, true)
+			}
+		case "tool":
+			// Only emit tool_result block when paired with an active tool_use from the immediately preceding assistant turn.
+			if len(activeToolUseSet) > 0 {
+				cid := strings.TrimSpace(m.ToolCallID)
+				if cid == "" && len(pendingToolUseIDs) > 0 {
+					cid = pendingToolUseIDs[0]
+					pendingToolUseIDs = pendingToolUseIDs[1:]
+				} else if cid != "" {
+					pendingToolUseIDs = removePendingID(pendingToolUseIDs, cid)
+				}
+				if cid != "" && activeToolUseSet[cid] {
+					appendTurn("user", []any{anthropicToolResultBlock{
+						Type:      "tool_result",
+						ToolUseID: cid,
+						Content:   m.Content,
+					}}, false)
+					continue
+				}
+			}
+			// Orphan historical tool message without a matching preceding tool_use: merge cleanly as user text.
+			appendTurn("user", []any{anthropicTextBlock{Type: "text", Text: m.Content}}, true)
+		default:
+			pendingToolUseIDs = nil
+			activeToolUseSet = nil
+			appendTurn("user", []any{anthropicTextBlock{Type: "text", Text: m.Content}}, true)
+		}
+	}
+
+	if len(turns) == 0 {
+		return strings.Join(sysParts, "\n"), []anthropicMessage{{Role: "user", Content: ""}}
+	}
+
+	msgs := make([]anthropicMessage, 0, len(turns)+1)
+	if turns[0].role != "user" {
+		msgs = append(msgs, anthropicMessage{Role: "user", Content: "Please continue."})
+	}
+	for _, turn := range turns {
+		if turn.onlyText {
+			parts := make([]string, 0, len(turn.blocks))
+			for _, blk := range turn.blocks {
+				if tb, ok := blk.(anthropicTextBlock); ok {
+					if tb.Text != "" {
+						parts = append(parts, tb.Text)
+					}
+				}
+			}
+			msgs = append(msgs, anthropicMessage{
+				Role:    turn.role,
+				Content: strings.Join(parts, "\n\n"),
+			})
+		} else {
+			msgs = append(msgs, anthropicMessage{
+				Role:    turn.role,
+				Content: turn.blocks,
+			})
+		}
+	}
+	return strings.Join(sysParts, "\n"), msgs
 }
 
 func (p *AnthropicCompatProvider) Call(ctx context.Context, params CallParams) (*rpc.ModelCallResp, error) {
@@ -957,36 +1615,27 @@ func (p *AnthropicCompatProvider) Call(ctx context.Context, params CallParams) (
 		return nil, ErrInsecureEndpoint
 	}
 
-	var sysParts []string
-	msgs := make([]anthropicMessage, 0, len(params.Messages))
-	for _, m := range params.Messages {
-		role := strings.ToLower(strings.TrimSpace(m.Role))
-		switch role {
-		case "system":
-			sysParts = append(sysParts, m.Content)
-		case "assistant":
-			msgs = append(msgs, anthropicMessage{Role: "assistant", Content: m.Content})
-		default:
-			msgs = append(msgs, anthropicMessage{Role: "user", Content: m.Content})
-		}
+	httpClient, err := p.httpClientForEndpoint(endpoint)
+	if err != nil {
+		return nil, err
 	}
-	if len(msgs) == 0 {
-		msgs = append(msgs, anthropicMessage{Role: "user", Content: ""})
-	}
+
+	mapper := newToolNameMapper(params.Tools)
+	systemPrompt, msgs := buildAnthropicMessages(params.Messages, mapper)
 
 	var tools []anthropicTool
 	for _, t := range params.Tools {
 		tools = append(tools, anthropicTool{
-			Name:        t.Name,
+			Name:        mapper.toSanitized(t.Name),
 			Description: t.Description,
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			InputSchema: toolParametersSchema(t),
 		})
 	}
 
 	payload, err := json.Marshal(anthropicRequest{
 		Model:     defaultModelName(params.Model, "claude-3-5-sonnet-latest"),
 		MaxTokens: 1024,
-		System:    strings.Join(sysParts, "\n"),
+		System:    systemPrompt,
 		Messages:  msgs,
 		Tools:     tools,
 	})
@@ -1004,8 +1653,11 @@ func (p *AnthropicCompatProvider) Call(ctx context.Context, params CallParams) (
 		httpReq.Header.Set("x-api-key", string(params.APIKey))
 	}
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, ssrf.ErrSSRFBlocked) || errors.Is(err, ssrf.ErrHostDenied) {
+			return nil, err
+		}
 		return nil, &TransientError{Err: err}
 	}
 	defer resp.Body.Close()
@@ -1041,9 +1693,11 @@ func (p *AnthropicCompatProvider) Call(ctx context.Context, params CallParams) (
 			if args == nil {
 				args = map[string]any{}
 			}
+			origName := mapper.toOriginal(blk.Name)
 			out.ToolCalls = append(out.ToolCalls, rpc.PlannedToolCall{
-				ToolName:    blk.Name,
-				Destination: blk.Name,
+				CallID:      blk.ID,
+				ToolName:    origName,
+				Destination: origName,
 				Arguments:   args,
 			})
 		}

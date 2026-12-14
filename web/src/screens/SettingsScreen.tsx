@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { DuckIcon, MoonIcon, SunIcon, VolumeIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import type { ThemeMode, User, UserSettings, Workspace } from "../lib/types";
@@ -35,10 +35,17 @@ export function SettingsScreen({
   const [saving, setSaving] = useState(false);
   const [playedHint, setPlayedHint] = useState(false);
 
+  // Keep draft synced when settings update externally (e.g. TopNav theme toggle or bootstrap refresh)
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
   async function handleSave() {
     setSaving(true);
     try {
       await onUpdateSettings(draft);
+    } catch {
+      // Error toast is shown by App
     } finally {
       setSaving(false);
     }
@@ -130,6 +137,7 @@ export function SettingsScreen({
               className="dd-input"
               value={draft.quiet_start}
               onChange={(e) => setDraft({ ...draft, quiet_start: e.target.value })}
+              disabled={!draft.quiet_hours_enabled}
             />
           </div>
           <div className="dd-field" style={{ minWidth: 160 }}>
@@ -142,8 +150,34 @@ export function SettingsScreen({
               className="dd-input"
               value={draft.quiet_end}
               onChange={(e) => setDraft({ ...draft, quiet_end: e.target.value })}
+              disabled={!draft.quiet_hours_enabled}
             />
           </div>
+        </div>
+
+        <div className="dd-row dd-row--between">
+          <div>
+            <strong>방해 금지 중에도 긴급 보안 알림 울리기</strong>
+            <div className="dd-help">가드 차단이나 무결성 이상처럼 긴급한 보안 알림은 방해 금지 시간에도 소리로 알려요.</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(draft.allow_urgent_in_quiet_hours)}
+            className="dd-switch"
+            disabled={!draft.quiet_hours_enabled}
+            onClick={() =>
+              setDraft({
+                ...draft,
+                allow_urgent_in_quiet_hours: !draft.allow_urgent_in_quiet_hours,
+              })
+            }
+          >
+            <span className="dd-switch__track">
+              <span className="dd-switch__thumb" />
+            </span>
+            <span>{draft.allow_urgent_in_quiet_hours ? "켜짐" : "꺼짐"}</span>
+          </button>
         </div>
 
         <div className="dd-row dd-row--between">

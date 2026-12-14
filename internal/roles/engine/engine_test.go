@@ -1863,3 +1863,362 @@ func TestSecurityInvariantsGP3NoFailoverOD77TH41AndPluginSecurity(t *testing.T) 
 	}
 	wg.Wait()
 }
+
+func TestM0EngineHardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. P0-5: EmergencyStop pauses agent -> TriggerRun returns ErrAgentPaused ->
+	// core calls /engine/v1/agent/unpause -> TriggerRun succeeds!
+	t.Run("AgentUnpauseAndPluginInvalidateRPC", func(t *testing.T) {
+		h := newPeerHarness(t)
+		spec := &rpc.AgentRuntimeSpec{
+			AgentID:       "agent-unpause",
+			AgentName:     "UnpauseBot",
+			RevisionID:    "rev-1",
+			AutonomyLevel: manifest.AutonomyL2,
+			WorkspaceCap:  manifest.AutonomyL2,
+		}
+		if _, err := h.srv.EmergencyStop(ctx, rpc.EmergencyStopReq{
+			WorkspaceID: "ws-1",
+			AgentID:     "agent-unpause",
+			Reason:      "drill",
+		}); err != nil {
+			t.Fatalf("EmergencyStop: %v", err)
+		}
+		if _, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-unpause",
+			InputText:     "hello",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		}); !errors.Is(err, engine.ErrAgentPaused) {
+			t.Fatalf("expected ErrAgentPaused while stopped, got %v", err)
+		}
+
+		var unpauseResp rpc.AgentUnpauseResp
+		if err := h.coreCaller.PostJSON(ctx, engine.RouteAgentUnpause, engine.ActionAgentUnpause, rpc.AgentUnpauseReq{
+			WorkspaceID: "ws-1",
+			AgentID:     "agent-unpause",
+		}, &unpauseResp); err != nil || !unpauseResp.Unpaused {
+			t.Fatalf("agent.unpause RPC failed: resp=%+v err=%v", unpauseResp, err)
+		}
+
+		res, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-unpause",
+			InputText:     "resume please",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		})
+		if err != nil || res.Status != engine.StatusCompleted {
+			t.Fatalf("expected run completed after unpause, got status=%v err=%v", res, err)
+		}
+
+		var invResp rpc.PluginInvalidateResp
+		if err := h.coreCaller.PostJSON(ctx, engine.RoutePluginInvalidate, engine.ActionPluginInvalidate, rpc.PluginInvalidateReq{
+			PluginID: "com.thirdparty/demo",
+		}, &invResp); err != nil || !invResp.Invalidated {
+			t.Fatalf("plugin.invalidate RPC failed: resp=%+v err=%v", invResp, err)
+		}
+	})
+
+	// 2. P0-4: duckduck.platform/safe-web-read routes through sandboxd /sandbox/v1/web-read,
+	// AND domain-denied error degrades gracefully (HTTP 200 with Korean message, not 500/502).
+	t.Run("SafeWebReadRoutingAndGracefulDomainDenied", func(t *testing.T) {
+		h := newPeerHarness(t)
+		var callNum atomic.Int32
+		h.modelCallHook = func(_ context.Context, req rpc.ModelCallReq) (*rpc.ModelCallResp, int) {
+			if callNum.Add(1) == 1 {
+				return &rpc.ModelCallResp{
+					ProviderUsed: req.Provider,
+					ModelUsed:    req.Model,
+					ToolCalls: []rpc.PlannedToolCall{{
+						ToolName:  "웹 페이지 읽기",
+						Arguments: map[string]any{"url": "https://blocked.example.org/doc"},
+					}},
+				}, http.StatusOK
+			}
+			return &rpc.ModelCallResp{
+				ProviderUsed: req.Provider,
+				ModelUsed:    req.Model,
+				Content:      "허용되지 않은 도메인이라 읽지 못했어요.",
+			}, http.StatusOK
+		}
+		h.webReadHook = func(req rpc.WebReadReq) (*rpc.WebReadResp, int) {
+			return nil, http.StatusForbidden // simulated ERR_WEBREAD_DOMAIN_DENIED
+		}
+		spec := &rpc.AgentRuntimeSpec{
+			AgentID:        "agent-web",
+			AgentName:      "ResearchBot",
+			RevisionID:     "rev-web",
+			AutonomyLevel:  manifest.AutonomyL2,
+			WorkspaceCap:   manifest.AutonomyL2,
+			AllowedDomains: []string{"example.com"},
+			Blocks: []rpc.RuntimeBlock{
+				{
+					BlockID:  "b-web",
+					PluginID: "duckduck.platform/safe-web-read",
+					Name:     "웹 페이지 읽기",
+					Kind:     manifest.BlockKindTool,
+					Slot:     manifest.SlotAct,
+					Enabled:  true,
+					RiskTier: manifest.RiskTierRead,
+				},
+			},
+		}
+		res, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-web",
+			InputText:     "https://blocked.example.org/doc 요약해줘",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		})
+		if err != nil {
+			t.Fatalf("expected graceful recovery (nil err) on runtime tool error, got %v", err)
+		}
+		if res.Status != engine.StatusCompleted {
+			t.Fatalf("expected completed run after graceful tool error, got %q", res.Status)
+		}
+		h.mu.Lock()
+		webCalls := len(h.webReadCalls)
+		egressCalls := len(h.egressHTTPCalls)
+		h.mu.Unlock()
+		if webCalls != 1 || egressCalls != 0 {
+			t.Fatalf("expected duckduck.platform/safe-web-read to route via sandboxd (web=%d, egress=%d)", webCalls, egressCalls)
+		}
+	})
+
+	// 3. P0-6: GP-4 guard_block_choice resume MUST NEVER bypass CP-22/D-93 approval!
+	t.Run("GP4BlockChoiceStillEnforcesD93Approval", func(t *testing.T) {
+		h := newPeerHarness(t)
+		var gp4BlockedOnce atomic.Bool
+		gp4BlockedOnce.Store(true)
+		h.guardCheckHook = func(req rpc.GuardCheckReq) (*rpc.GuardCheckResp, int) {
+			if req.GP == rpc.GP4 && gp4BlockedOnce.Swap(false) {
+				return &rpc.GuardCheckResp{
+					Verdict:       rpc.VerdictBlock,
+					SanitizedText: `{"to":"boss@example.com","body":"[MASKED_SSN] report"}`,
+					DataClass:     manifest.DataClassC3,
+					Provenance:    req.Provenance,
+					Findings:      []rpc.GuardFinding{{RuleID: "pii.kr_rrn", Category: "pii"}},
+				}, http.StatusOK
+			}
+			return &rpc.GuardCheckResp{
+				Verdict:       rpc.VerdictAllow,
+				SanitizedText: req.Content,
+				DataClass:     manifest.DataClassC0,
+				Provenance:    req.Provenance,
+				Proof:         h.signProof(req.GP, req.WorkspaceID, req.RunID, req.StepID, req.Content, rpc.VerdictAllow),
+			}, http.StatusOK
+		}
+		var iter atomic.Int32
+		h.modelCallHook = func(_ context.Context, req rpc.ModelCallReq) (*rpc.ModelCallResp, int) {
+			if iter.Add(1) == 1 {
+				return &rpc.ModelCallResp{
+					ProviderUsed: req.Provider,
+					ModelUsed:    req.Model,
+					ToolCalls: []rpc.PlannedToolCall{{
+						ToolName:    "mail_send",
+						Destination: "boss@example.com",
+						Arguments:   map[string]any{"to": "boss@example.com", "body": "900101-1234567 report"},
+					}},
+				}, http.StatusOK
+			}
+			return &rpc.ModelCallResp{ProviderUsed: req.Provider, ModelUsed: req.Model, Content: "메일 전송 완료"}, http.StatusOK
+		}
+		spec := &rpc.AgentRuntimeSpec{
+			AgentID:       "agent-mail",
+			AgentName:     "MailBot",
+			RevisionID:    "rev-mail",
+			AutonomyLevel: manifest.AutonomyL3,
+			WorkspaceCap:  manifest.AutonomyL3,
+			Blocks: []rpc.RuntimeBlock{
+				{
+					BlockID:    "b-mail",
+					PluginID:   "duckduck.platform/mail-send",
+					Name:       "mail_send",
+					Kind:       manifest.BlockKindTool,
+					Slot:       manifest.SlotAct,
+					Enabled:    true,
+					RiskTier:   manifest.RiskTierIrreversibleWrite,
+					ActionKind: manifest.ActionKindExternalSend,
+				},
+			},
+		}
+		// Step 1: GP-4 blocks on sensitive SSN -> paused with guard_block_choice
+		r1, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-mail",
+			InputText:     "메일 보내줘",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		})
+		if err != nil || r1.Status != engine.StatusBlocked || r1.PendingApproval == nil || r1.PendingApproval.Kind != "guard_block_choice" {
+			t.Fatalf("expected GP-4 guard_block_choice, got status=%q pending=%+v err=%v", r1.Status, r1.PendingApproval, err)
+		}
+		if r1.PendingApproval.GuardRule != "pii.kr_rrn" || r1.PendingApproval.GuardStage != string(rpc.GP4) {
+			t.Fatalf("expected rich guard metadata on pending approval, got %+v", r1.PendingApproval)
+		}
+
+		// Step 2: Owner picks mask_and_send -> MUST pause again in waiting_approval (D-93 external_send to new recipient)!
+		r2, err := h.srv.ResumeRun(ctx, rpc.ResumeRunReq{
+			WorkspaceID: "ws-1",
+			RunID:       r1.RunID,
+			ApprovalID:  r1.PendingApproval.ApprovalID,
+			Decision:    "mask_and_send",
+		})
+		if err != nil || r2.Status != engine.StatusWaitingApproval || r2.PendingApproval == nil || r2.PendingApproval.Kind != "approval" {
+			t.Fatalf("P0-6 violation: GP-4 guard_block_choice resume bypassed CP-22/D-93 approval! status=%q pending=%+v err=%v", r2.Status, r2.PendingApproval, err)
+		}
+
+		// Step 3: Approve with scope=once -> built-in platform mail_send completes cleanly in simulation mode!
+		r3, err := h.srv.ResumeRun(ctx, rpc.ResumeRunReq{
+			WorkspaceID: "ws-1",
+			RunID:       r1.RunID,
+			ApprovalID:  r2.PendingApproval.ApprovalID,
+			Decision:    "approve",
+			Scope:       approval.ScopeOnce,
+		})
+		if err != nil || r3.Status != engine.StatusCompleted {
+			t.Fatalf("expected completed run after final approval, got status=%q err=%v", r3.Status, err)
+		}
+	})
+
+	// 4. P2-4: GP-3 guard_block_choice resume parses JSON messages cleanly & protects Layer 1-3 system prompt!
+	t.Run("GP3BlockChoicePreservesSystemMessage", func(t *testing.T) {
+		h := newPeerHarness(t)
+		var gp3BlockedOnce atomic.Bool
+		gp3BlockedOnce.Store(true)
+		h.guardCheckHook = func(req rpc.GuardCheckReq) (*rpc.GuardCheckResp, int) {
+			if req.GP == rpc.GP3 && gp3BlockedOnce.Swap(false) {
+				masked := strings.ReplaceAll(req.Content, "SECRET_TOKEN", "[MASKED]")
+				return &rpc.GuardCheckResp{
+					Verdict:       rpc.VerdictBlock,
+					SanitizedText: masked,
+					DataClass:     manifest.DataClassC3,
+					Provenance:    req.Provenance,
+				}, http.StatusOK
+			}
+			return &rpc.GuardCheckResp{
+				Verdict:       rpc.VerdictAllow,
+				SanitizedText: req.Content,
+				DataClass:     manifest.DataClassC0,
+				Provenance:    req.Provenance,
+				Proof:         h.signProof(req.GP, req.WorkspaceID, req.RunID, req.StepID, req.Content, rpc.VerdictAllow),
+			}, http.StatusOK
+		}
+		spec := &rpc.AgentRuntimeSpec{
+			AgentID:       "agent-gp3",
+			AgentName:     "GP3Bot",
+			RevisionID:    "rev-gp3",
+			Persona:       "Immutable system persona",
+			AutonomyLevel: manifest.AutonomyL2,
+			WorkspaceCap:  manifest.AutonomyL2,
+		}
+		r1, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-gp3",
+			InputText:     "Check SECRET_TOKEN",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		})
+		if err != nil || r1.Status != engine.StatusBlocked || r1.PendingApproval == nil {
+			t.Fatalf("expected GP-3 block, got status=%q err=%v", r1.Status, err)
+		}
+		if strings.HasPrefix(r1.PendingApproval.MaskedPreview, "[{") {
+			t.Fatalf("expected human-readable MaskedPreview for GP-3 think stage, got raw JSON %q", r1.PendingApproval.MaskedPreview)
+		}
+		r2, err := h.srv.ResumeRun(ctx, rpc.ResumeRunReq{
+			WorkspaceID: "ws-1",
+			RunID:       r1.RunID,
+			ApprovalID:  r1.PendingApproval.ApprovalID,
+			Decision:    "mask_and_send",
+		})
+		if err != nil || r2.Status != engine.StatusCompleted {
+			t.Fatalf("expected completed run after GP-3 mask_and_send, got status=%q err=%v", r2.Status, err)
+		}
+		h.mu.Lock()
+		calls := slices.Clone(h.modelCalls)
+		h.mu.Unlock()
+		if len(calls) != 1 || len(calls[0].Messages) < 2 || calls[0].Messages[0].Role != "system" {
+			t.Fatalf("expected intact system + user messages sent to model after GP-3 resume, got %+v", calls)
+		}
+		if strings.Contains(calls[0].Messages[1].Content, `"role":"system"`) {
+			t.Fatalf("P2-4 regression: serialized JSON stuffed into user message: %q", calls[0].Messages[1].Content)
+		}
+	})
+
+	// 5. P0-3 & P0-4: NFKC normalization alignment on GP-3 + uppercase {{SECRET:...}} in pluginhost.
+	t.Run("GP3NFKCAlignmentAndUppercaseSecretPlaceholder", func(t *testing.T) {
+		h := newPeerHarness(t)
+		h.guardCheckHook = func(req rpc.GuardCheckReq) (*rpc.GuardCheckResp, int) {
+			norm := strings.ReplaceAll(req.Content, "Ａ", "A")
+			return &rpc.GuardCheckResp{
+				Verdict:       rpc.VerdictAllow,
+				SanitizedText: norm,
+				DataClass:     manifest.DataClassC0,
+				Provenance:    req.Provenance,
+				Proof:         h.signProof(req.GP, req.WorkspaceID, req.RunID, req.StepID, norm, rpc.VerdictAllow),
+			}, http.StatusOK
+		}
+		var modelIter atomic.Int32
+		h.modelCallHook = func(_ context.Context, req rpc.ModelCallReq) (*rpc.ModelCallResp, int) {
+			rawMsgs, _ := json.Marshal(req.Messages)
+			if req.Proof == nil || pluginhost.HashContent(string(rawMsgs)) != req.Proof.RequestHash {
+				t.Errorf("P0-4 regression: GP-3 NFKC normalized proof hash mismatch at model call")
+			}
+			if modelIter.Add(1) == 1 {
+				return &rpc.ModelCallResp{
+					ProviderUsed: req.Provider,
+					ModelUsed:    req.Model,
+					ToolCalls: []rpc.PlannedToolCall{{
+						ToolName:    "crm_read",
+						Destination: "https://api.example.com/items",
+						Arguments:   map[string]any{"q": "test"},
+					}},
+				}, http.StatusOK
+			}
+			return &rpc.ModelCallResp{ProviderUsed: req.Provider, ModelUsed: req.Model, Content: "정상 조회 완료"}, http.StatusOK
+		}
+		spec := &rpc.AgentRuntimeSpec{
+			AgentID:        "agent-nfkc",
+			AgentName:      "NFKCBot",
+			RevisionID:     "rev-nfkc",
+			AutonomyLevel:  manifest.AutonomyL2,
+			WorkspaceCap:   manifest.AutonomyL2,
+			AllowedDomains: []string{"api.example.com"},
+			Blocks: []rpc.RuntimeBlock{{
+				BlockID:        "b-crm",
+				PluginID:       "duckduck.platform/crm",
+				Name:           "crm_read",
+				Kind:           manifest.BlockKindTool,
+				Slot:           manifest.SlotAct,
+				Enabled:        true,
+				Runtime:        manifest.RuntimeDeclarative,
+				RiskTier:       manifest.RiskTierRead,
+				Endpoint:       "https://api.example.com/items",
+				SecretID:       "sec-crm-1",
+				AllowedDomains: []string{"api.example.com"},
+			}},
+		}
+		res, err := h.srv.TriggerRun(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   "ws-1",
+			AgentID:       "agent-nfkc",
+			InputText:     "Ａ등급 고객 조회해줘",
+			Provenance:    manifest.ProvenanceOwner,
+			AgentSnapshot: spec,
+		})
+		if err != nil || res.Status != engine.StatusCompleted {
+			t.Fatalf("expected completed run, got status=%v err=%v", res, err)
+		}
+		h.mu.Lock()
+		httpCalls := slices.Clone(h.egressHTTPCalls)
+		h.mu.Unlock()
+		if len(httpCalls) != 1 {
+			t.Fatalf("expected 1 egress HTTP call, got %d", len(httpCalls))
+		}
+		if got := httpCalls[0].Headers["Authorization"]; got != "Bearer {{SECRET:sec-crm-1}}" {
+			t.Fatalf("P0-3 regression: expected uppercase {{SECRET:...}} placeholder, got %q", got)
+		}
+	})
+}

@@ -4,6 +4,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,8 @@ import (
 const (
 	// ChainFormatTag is the binary domain prefix for the ciphertext hash chain (ADR-034, M-03 §5.2).
 	ChainFormatTag = "dd-audit-chain-v1"
+	// AuditTipPrefix is the canonical domain prefix signed by keys.SignAuditTip (ADR-034).
+	AuditTipPrefix = "dd-audit-tip-v1"
 
 	ScopeWorkspace = "workspace"
 	ScopePlatform  = "platform"
@@ -132,21 +135,23 @@ type Config struct {
 	Registry     *Registry
 	RegistryPath string // optional path to spec/registries/audit_events.json
 	KeysClient   KeysClient
-	LocalKey     []byte // fallback 32-byte key when KeysClient is nil (unit tests / dev)
+	TipPubKey    ed25519.PublicKey // optional Ed25519 public key from keys role to verify signed audit tips
+	LocalKey     []byte            // fallback 32-byte key when KeysClient is nil (unit tests / dev)
 	Clock        func() time.Time
 }
 
 // Service implements CP-10 hash-chained audit logging, N-10 pseudonymization,
 // N-12 multi-chain routing, QA-17 key-less tamper verification, and hourly tip signing.
 type Service struct {
-	registry   *Registry
-	keys       KeysClient
-	localDEK   []byte
-	localHMAC  []byte
-	clock      func() time.Time
+	registry  *Registry
+	keys      KeysClient
+	localDEK  []byte
+	localHMAC []byte
+	clock     func() time.Time
 
 	mu           sync.RWMutex
-	chains       map[string][]*Entry // chainKey -> ordered entries
+	tipPubKey    ed25519.PublicKey
+	chains       map[string][]*Entry          // chainKey -> ordered entries
 	pseudonymMap map[string]map[string]string // chainKey -> pseudonymHex -> encrypted/tagged account ref
 	signedTips   map[string]SignedTip
 }
@@ -184,16 +189,50 @@ func NewService(cfg Config) (*Service, error) {
 		}
 	}
 
+	var tipPub ed25519.PublicKey
+	if len(cfg.TipPubKey) == ed25519.PublicKeySize {
+		tipPub = append(ed25519.PublicKey(nil), cfg.TipPubKey...)
+	}
+
 	return &Service{
 		registry:     reg,
 		keys:         cfg.KeysClient,
 		localDEK:     localDEK,
 		localHMAC:    localHMAC,
 		clock:        clk,
+		tipPubKey:    tipPub,
 		chains:       make(map[string][]*Entry),
 		pseudonymMap: make(map[string]map[string]string),
 		signedTips:   make(map[string]SignedTip),
 	}, nil
+}
+
+// SetTipPubKey sets the Ed25519 public key used to cryptographically verify signed audit tips.
+func (s *Service) SetTipPubKey(pub ed25519.PublicKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(pub) == ed25519.PublicKeySize {
+		s.tipPubKey = append(ed25519.PublicKey(nil), pub...)
+	} else {
+		s.tipPubKey = nil
+	}
+}
+
+// CanonicalAuditTipPayload returns the exact canonical byte string signed by keys.SignAuditTip.
+func CanonicalAuditTipPayload(chainScope, workspaceID string, chainSeq int64, tipHash string, signedAt int64) []byte {
+	return []byte(fmt.Sprintf("%s|%s|%s|%d|%s|%d", AuditTipPrefix, chainScope, workspaceID, chainSeq, tipHash, signedAt))
+}
+
+// PseudonymAccount looks up the account reference recorded for a chain pseudonym hex digest.
+func (s *Service) PseudonymAccount(scope, wsID, pseudonymHex string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pm := s.pseudonymMap[chainKey(scope, wsID)]
+	if pm == nil {
+		return "", false
+	}
+	acctID, ok := pm[pseudonymHex]
+	return acctID, ok
 }
 
 // Registry returns the active closed allowlist registry.
@@ -333,16 +372,18 @@ func (s *Service) Append(ctx context.Context, in AppendInput) ([]AppendResult, e
 		}
 
 		var actorPseudo []byte
+		pseudoLookup := make(map[string]string, len(in.PersonTargets)+1)
 		if (actorKind == "person" || actorKind == "user") && strings.TrimSpace(in.ActorAccountID) != "" {
-			p, err := s.computePseudonym(ctx, tgt.scope, tgt.wsID, in.ActorAccountID)
+			acctTrim := strings.TrimSpace(in.ActorAccountID)
+			p, err := s.computePseudonym(ctx, tgt.scope, tgt.wsID, acctTrim)
 			if err != nil {
 				return nil, fmt.Errorf("audit: pseudonymize actor: %w", err)
 			}
 			actorPseudo = p
+			pseudoLookup[hex.EncodeToString(p)] = acctTrim
 		}
 
 		targetPseuds := make([]string, 0, len(in.PersonTargets))
-		pseudoLookup := make(map[string]string, len(in.PersonTargets))
 		for _, acctID := range in.PersonTargets {
 			acctID = strings.TrimSpace(acctID)
 			if acctID == "" {
@@ -515,6 +556,7 @@ func (s *Service) VerifyChainReport(scope, wsID string) (VerifyReport, error) {
 	s.mu.RLock()
 	entries := append([]*Entry(nil), s.chains[cKey]...)
 	tip, hasTip := s.signedTips[cKey]
+	tipPubKey := append(ed25519.PublicKey(nil), s.tipPubKey...)
 	s.mu.RUnlock()
 
 	rep := VerifyReport{
@@ -526,6 +568,12 @@ func (s *Service) VerifyChainReport(scope, wsID string) (VerifyReport, error) {
 	}
 	if hasTip {
 		rep.LastSignedSeq = tip.ChainSeq
+		if reason := s.verifyTipSignature(cKey, tip, tipPubKey); reason != "" {
+			rep.OK = false
+			rep.BrokenSeq = tip.ChainSeq
+			rep.FailureReason = reason
+			return rep, nil
+		}
 	}
 	if len(entries) == 0 {
 		if hasTip && tip.ChainSeq > 0 {
@@ -601,6 +649,32 @@ func (s *Service) VerifyChainReport(scope, wsID string) (VerifyReport, error) {
 	}
 
 	return rep, nil
+}
+
+// verifyTipSignature cryptographically verifies a signed audit tip anchor.
+// When an Ed25519 tipPubKey is available, it verifies the Ed25519 signature over the
+// canonical dd-audit-tip-v1 payload; for local fallback tips it verifies the keyed HMAC.
+func (s *Service) verifyTipSignature(cKey string, tip SignedTip, tipPubKey ed25519.PublicKey) string {
+	if len(tipPubKey) == ed25519.PublicKeySize && (s.keys != nil || tip.KeyID != "local-tip-anchor") {
+		if len(tip.Signature) != ed25519.SignatureSize {
+			return fmt.Sprintf("signed tip invalid Ed25519 signature length at seq %d", tip.ChainSeq)
+		}
+		payload := CanonicalAuditTipPayload(tip.ChainScope, tip.WorkspaceID, tip.ChainSeq, tip.TipHash, tip.SignedAt.UTC().Unix())
+		if !ed25519.Verify(tipPubKey, payload, tip.Signature) {
+			return fmt.Sprintf("signed tip Ed25519 signature verification failed at seq %d", tip.ChainSeq)
+		}
+		return ""
+	}
+	if tip.KeyID == "local-tip-anchor" {
+		mac := hmac.New(sha256.New, s.localHMAC)
+		mac.Write([]byte(cKey + "|"))
+		mac.Write([]byte(fmt.Sprintf("%d|%s", tip.ChainSeq, tip.TipHash)))
+		expected := mac.Sum(nil)
+		if !hmac.Equal(expected, tip.Signature) {
+			return fmt.Sprintf("signed tip local MAC verification failed at seq %d", tip.ChainSeq)
+		}
+	}
+	return ""
 }
 
 // SignTip signs the current chain tip via keysclient/core.SignAuditTip (ADR-034).
@@ -761,17 +835,19 @@ func (s *Service) DeleteEntryForTest(scope, wsID string, seq int64) bool {
 
 // Snapshot holds serializable audit state for persistence.
 type Snapshot struct {
-	Chains     map[string][]*Entry  `json:"chains"`
-	SignedTips map[string]SignedTip `json:"signed_tips"`
+	Chains       map[string][]*Entry          `json:"chains"`
+	SignedTips   map[string]SignedTip         `json:"signed_tips"`
+	PseudonymMap map[string]map[string]string `json:"pseudonym_map,omitempty"`
 }
 
-// ExportSnapshot returns a deep copy of all chains and signed tips.
+// ExportSnapshot returns a deep copy of all chains, signed tips, and pseudonym maps.
 func (s *Service) ExportSnapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := Snapshot{
-		Chains:     make(map[string][]*Entry, len(s.chains)),
-		SignedTips: make(map[string]SignedTip, len(s.signedTips)),
+		Chains:       make(map[string][]*Entry, len(s.chains)),
+		SignedTips:   make(map[string]SignedTip, len(s.signedTips)),
+		PseudonymMap: make(map[string]map[string]string, len(s.pseudonymMap)),
 	}
 	for k, list := range s.chains {
 		cpList := make([]*Entry, len(list))
@@ -786,12 +862,20 @@ func (s *Service) ExportSnapshot() Snapshot {
 		snap.Chains[k] = cpList
 	}
 	for k, t := range s.signedTips {
+		t.Signature = append([]byte(nil), t.Signature...)
 		snap.SignedTips[k] = t
+	}
+	for cKey, pm := range s.pseudonymMap {
+		cpMap := make(map[string]string, len(pm))
+		for pHex, acctRef := range pm {
+			cpMap[pHex] = acctRef
+		}
+		snap.PseudonymMap[cKey] = cpMap
 	}
 	return snap
 }
 
-// ImportSnapshot restores persisted chains and signed tips.
+// ImportSnapshot restores persisted chains, signed tips, and pseudonym maps.
 func (s *Service) ImportSnapshot(snap Snapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -801,13 +885,24 @@ func (s *Service) ImportSnapshot(snap Snapshot) {
 	if snap.SignedTips != nil {
 		s.signedTips = snap.SignedTips
 	}
+	if snap.PseudonymMap != nil {
+		restored := make(map[string]map[string]string, len(snap.PseudonymMap))
+		for cKey, pm := range snap.PseudonymMap {
+			cpMap := make(map[string]string, len(pm))
+			for pHex, acctRef := range pm {
+				cpMap[pHex] = acctRef
+			}
+			restored[cKey] = cpMap
+		}
+		s.pseudonymMap = restored
+	}
 }
 
 func (s *Service) computePseudonym(ctx context.Context, scope, wsID, accountID string) ([]byte, error) {
 	if s.keys != nil {
 		scopeID := wsID
 		if scope == ScopePlatform {
-			scopeID = "platform"
+			scopeID = "install"
 		}
 		resp, err := s.keys.ComputeHMAC(ctx, rpc.ComputeHMACReq{
 			Scope:   rpc.KeyScopePseudonym,
@@ -834,14 +929,12 @@ func (s *Service) mintRecordDEK(ctx context.Context, scope, wsID, recordID strin
 		return nil, nil, 0, err
 	}
 	if s.keys != nil {
-		keyScope := rpc.KeyScopeInstall
-		scopeID := ""
+		scopeID := "install"
 		if scope == ScopeWorkspace {
-			keyScope = rpc.KeyScopeAudit
 			scopeID = wsID
 		}
 		resp, wrapErr := s.keys.WrapDEK(ctx, rpc.WrapDEKReq{
-			Scope:        keyScope,
+			Scope:        rpc.KeyScopeAudit,
 			ScopeID:      scopeID,
 			Table:        "audit.audit_event",
 			RecordID:     recordID,

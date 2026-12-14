@@ -2,12 +2,18 @@
 import { useState } from "react";
 import { HandIcon, LockIcon, ShieldIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatTime } from "../lib/format";
+import { ReauthCancelledError } from "../lib/api";
+import { formatRiskLevel, formatTime } from "../lib/format";
 import type { Approval, ApprovalDecision, ApprovalScope } from "../lib/types";
 
 export interface ApprovalsScreenProps {
   approvals: Approval[];
-  onDecide: (approvalId: string, decision: ApprovalDecision, scope: ApprovalScope) => Promise<void>;
+  onDecide: (
+    approvalId: string,
+    decision: ApprovalDecision,
+    scope: ApprovalScope,
+    editedText?: string
+  ) => Promise<void>;
 }
 
 const SCOPE_OPTIONS: Array<{ value: ApprovalScope; label: string; hint: string }> = [
@@ -26,20 +32,38 @@ const SCOPE_OPTIONS: Array<{ value: ApprovalScope; label: string; hint: string }
 export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
   const [tab, setTab] = useState<"pending" | "resolved">("pending");
   const [selectedScopes, setSelectedScopes] = useState<Record<string, ApprovalScope>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editedTexts, setEditedTexts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const pending = approvals.filter((a) => a.status === "pending");
   const resolved = approvals.filter((a) => a.status !== "pending");
 
   function getScope(appr: Approval): ApprovalScope {
     if (appr.always_approve_required) return "once";
-    return selectedScopes[appr.id] ?? "once";
+    const allowed = appr.allowed_scopes;
+    const chosen = selectedScopes[appr.id] ?? "once";
+    if (allowed && allowed.length > 0 && !allowed.includes(chosen)) {
+      return allowed[0];
+    }
+    return chosen;
   }
 
-  async function handleAction(appr: Approval, decision: ApprovalDecision) {
+  async function handleAction(appr: Approval, decision: ApprovalDecision, editedText?: string) {
     setBusyId(appr.id);
+    setActionError(null);
     try {
-      await onDecide(appr.id, decision, getScope(appr));
+      if (decision === "edit") {
+        await onDecide(appr.id, decision, "once", editedText ?? "");
+        setEditingId(null);
+      } else {
+        await onDecide(appr.id, decision, getScope(appr));
+      }
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        setActionError(err instanceof Error ? err.message : "승인 결정을 처리하지 못했어요.");
+      }
     } finally {
       setBusyId(null);
     }
@@ -77,6 +101,21 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
         </button>
       </div>
 
+      {actionError && (
+        <div
+          role="alert"
+          className="dd-card"
+          style={{
+            padding: "var(--space-3) var(--space-4)",
+            background: "var(--status-danger-bg-subtle)",
+            color: "var(--status-danger-text)",
+            fontWeight: 600,
+          }}
+        >
+          {actionError}
+        </div>
+      )}
+
       {tab === "pending" ? (
         pending.length === 0 ? (
           <section className="dd-card">
@@ -85,14 +124,15 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
         ) : (
           <div className="dd-stack">
             {pending.map((appr) => {
-              const isGuardBlock = appr.kind === "guard_block";
+              const isGuardBlock = appr.kind === "guard_block" || appr.kind === "guard_block_choice";
               const scope = getScope(appr);
-              const riskVariant =
-                appr.risk_level === "critical" || appr.risk_level === "high"
-                  ? "danger"
-                  : appr.risk_level === "medium"
-                    ? "warning"
-                    : "info";
+              const riskMeta = formatRiskLevel(appr.risk_level);
+              const allowedScopeOptions =
+                appr.allowed_scopes && appr.allowed_scopes.length > 0
+                  ? SCOPE_OPTIONS.filter((opt) => appr.allowed_scopes?.includes(opt.value))
+                  : SCOPE_OPTIONS;
+              const isEditing = editingId === appr.id;
+              const draftEdit = editedTexts[appr.id] ?? appr.masked_preview ?? "";
 
               return (
                 <article
@@ -113,8 +153,8 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                     </div>
                     <div className="dd-row" style={{ gap: 6 }}>
                       <StatusBadge
-                        variant={riskVariant}
-                        label={`위험도: ${appr.risk_level ?? "보통"}`}
+                        variant={riskMeta.variant}
+                        label={`위험도: ${riskMeta.label}`}
                         icon={isGuardBlock ? "shield" : "warn"}
                       />
                       {appr.always_approve_required && (
@@ -142,7 +182,25 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                     )}
                     {isGuardBlock && (
                       <div style={{ color: "var(--status-warning-text)", fontWeight: 600 }}>
-                        가드 규칙 ({appr.guard_rule || "민감정보 보호"})에 걸려 아무것도 보내지 않았어요. 민감 값은 [가려 둠]으로 보호돼요.
+                        가드 규칙 ({appr.guard_rule || "민감정보 보호"}
+                        {appr.guard_stage ? ` · ${appr.guard_stage}` : ""})에 걸려 아무것도 보내지 않았어요. 민감 값은 [가려 둠]으로 보호돼요.
+                      </div>
+                    )}
+                    {appr.masked_preview && (
+                      <div>
+                        <strong style={{ display: "block", marginBottom: 4 }}>민감정보를 가린 미리보기:</strong>
+                        <div
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: "var(--radius-md)",
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-default)",
+                            whiteSpace: "pre-wrap",
+                            fontSize: 14,
+                          }}
+                        >
+                          {appr.masked_preview}
+                        </div>
                       </div>
                     )}
                     {appr.parsed_args && Object.keys(appr.parsed_args).length > 0 && (
@@ -169,25 +227,80 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                     </div>
                   </div>
 
-                  {/* Guard Block Choice (OD-152) vs Standard Approval Scope & Actions */}
+                  {/* Guard Block Choice (OD-152: mask_and_send / edit / cancel) vs Standard Approval */}
                   {isGuardBlock ? (
-                    <div className="dd-row" style={{ justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--secondary"
-                        onClick={() => void handleAction(appr, "cancel")}
-                        disabled={busyId === appr.id}
-                      >
-                        보내지 않기
-                      </button>
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--primary"
-                        onClick={() => void handleAction(appr, "mask_and_send")}
-                        disabled={busyId === appr.id}
-                      >
-                        가려서 보내기
-                      </button>
+                    <div className="dd-stack dd-stack--sm">
+                      {isEditing && (
+                        <div className="dd-field">
+                          <label htmlFor={`appr-edit-${appr.id}`} className="dd-label">
+                            직접 고쳐서 보낼 내용
+                          </label>
+                          <textarea
+                            id={`appr-edit-${appr.id}`}
+                            className="dd-textarea"
+                            value={draftEdit}
+                            onChange={(e) =>
+                              setEditedTexts((prev) => ({ ...prev, [appr.id]: e.target.value }))
+                            }
+                            placeholder="민감정보를 뺀 안전한 내용을 입력하세요"
+                          />
+                        </div>
+                      )}
+                      <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--secondary"
+                          onClick={() => void handleAction(appr, "cancel")}
+                          disabled={busyId === appr.id}
+                        >
+                          보내지 않기
+                        </button>
+                        {isEditing ? (
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--ghost"
+                              onClick={() => setEditingId(null)}
+                              disabled={busyId === appr.id}
+                            >
+                              편집 취소
+                            </button>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--primary"
+                              onClick={() => void handleAction(appr, "edit", draftEdit)}
+                              disabled={busyId === appr.id || !draftEdit.trim()}
+                            >
+                              {busyId === appr.id ? "보내는 중..." : "고친 내용으로 보내기"}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--secondary"
+                              onClick={() => {
+                                setEditedTexts((prev) => ({
+                                  ...prev,
+                                  [appr.id]: prev[appr.id] ?? appr.masked_preview ?? "",
+                                }));
+                                setEditingId(appr.id);
+                              }}
+                              disabled={busyId === appr.id}
+                            >
+                              직접 고쳐서 보내기
+                            </button>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--primary"
+                              onClick={() => void handleAction(appr, "mask_and_send")}
+                              disabled={busyId === appr.id}
+                            >
+                              가려서 보내기
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -209,7 +322,7 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                           </div>
                         ) : (
                           <div className="dd-stack dd-stack--sm">
-                            {SCOPE_OPTIONS.map((opt) => (
+                            {allowedScopeOptions.map((opt) => (
                               <label
                                 key={opt.value}
                                 style={{
@@ -283,7 +396,7 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                 </div>
                 <StatusBadge
                   variant={
-                    appr.status === "approved" || appr.status === "masked_and_sent"
+                    appr.status === "approved" || appr.status === "masked_and_sent" || appr.status === "edited_and_sent"
                       ? "success"
                       : appr.status === "rejected" || appr.status === "cancelled"
                         ? "neutral"
@@ -294,11 +407,13 @@ export function ApprovalsScreen({ approvals, onDecide }: ApprovalsScreenProps) {
                       ? "승인함"
                       : appr.status === "masked_and_sent"
                         ? "가려서 보냄"
-                        : appr.status === "rejected"
-                          ? "거절함"
-                          : appr.status === "cancelled"
-                            ? "보내지 않음"
-                            : appr.status
+                        : appr.status === "edited_and_sent"
+                          ? "고쳐서 보냄"
+                          : appr.status === "rejected"
+                            ? "거절함"
+                            : appr.status === "cancelled"
+                              ? "보내지 않음"
+                              : appr.status
                   }
                 />
               </div>

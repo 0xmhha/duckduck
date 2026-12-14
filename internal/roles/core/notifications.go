@@ -433,6 +433,52 @@ func (nr *NotificationRouter) MarkAllRead(wsID string) {
 	}
 }
 
+// NotificationSnapshot holds serializable notification history and SSE sequence watermark.
+type NotificationSnapshot struct {
+	ByWorkspace map[string][]*Notification `json:"by_workspace,omitempty"`
+	NextSeq     int64                      `json:"next_seq,omitempty"`
+}
+
+// ExportSnapshot returns a deep copy of workspace notifications and the monotonic sequence counter.
+func (nr *NotificationRouter) ExportSnapshot() NotificationSnapshot {
+	nr.mu.RLock()
+	defer nr.mu.RUnlock()
+	byWS := make(map[string][]*Notification, len(nr.byWorkspace))
+	for wsID, list := range nr.byWorkspace {
+		cp := make([]*Notification, len(list))
+		for i, n := range list {
+			cp[i] = cloneNotification(n)
+		}
+		byWS[wsID] = cp
+	}
+	return NotificationSnapshot{
+		ByWorkspace: byWS,
+		NextSeq:     nr.nextSeq,
+	}
+}
+
+// ImportSnapshot restores persisted workspace notifications and SSE sequence watermark.
+func (nr *NotificationRouter) ImportSnapshot(snap NotificationSnapshot) {
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	if snap.ByWorkspace != nil {
+		restored := make(map[string][]*Notification, len(snap.ByWorkspace))
+		for wsID, list := range snap.ByWorkspace {
+			cp := make([]*Notification, 0, len(list))
+			for _, n := range list {
+				if n != nil {
+					cp = append(cp, cloneNotification(n))
+				}
+			}
+			restored[wsID] = cp
+		}
+		nr.byWorkspace = restored
+	}
+	if snap.NextSeq > nr.nextSeq {
+		nr.nextSeq = snap.NextSeq
+	}
+}
+
 func isWithinQuietHours(now time.Time, startHHMM, endHHMM string) bool {
 	sMin, ok1 := parseHHMM(startHHMM)
 	eMin, ok2 := parseHHMM(endHHMM)

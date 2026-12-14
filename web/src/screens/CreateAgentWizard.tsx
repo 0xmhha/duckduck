@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react";
 import { CheckCircleIcon, DuckIcon, ShieldIcon } from "../components/Icons";
+import { SafeMarkdown } from "../components/SafeMarkdown";
 import { StatusBadge } from "../components/StatusBadge";
 import { AGENT_TEMPLATES, type AgentTemplate } from "../lib/demoData";
-import { AUTONOMY_META } from "../lib/format";
-import type { AutonomyLevel } from "../lib/types";
+import { AUTONOMY_META, formatGuardVerdict, formatRunStatus } from "../lib/format";
+import type { AutonomyLevel, PreviewRunResponse } from "../lib/types";
 
 export interface CreateAgentWizardProps {
   onCancel: () => void;
@@ -14,27 +15,63 @@ export interface CreateAgentWizardProps {
     template_id: string;
     autonomy_level: AutonomyLevel;
   }) => Promise<void>;
+  onPreviewRun?: (input: {
+    template_id: string;
+    name: string;
+    description: string;
+    autonomy_level: AutonomyLevel;
+    message: string;
+  }) => Promise<PreviewRunResponse>;
 }
 
 /**
  * UX-S-02 — 4-Step Non-Developer Agent Creation Wizard (5-minute onboarding goal, UX-P-01 / UX-P-05 / UX-P-10)
  */
-export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps) {
+export function CreateAgentWizard({ onCancel, onCreate, onPreviewRun }: CreateAgentWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [selectedTemplate, setSelectedTemplate] = useState<AgentTemplate>(AGENT_TEMPLATES[0]);
   const [name, setName] = useState(AGENT_TEMPLATES[0].name);
   const [description, setDescription] = useState(AGENT_TEMPLATES[0].description);
   const [autonomy, setAutonomy] = useState<AutonomyLevel>("L1");
-  const [testDone, setTestDone] = useState(false);
+  const [previewPrompt, setPreviewPrompt] = useState("오늘 중요한 일을 안전하게 점검해 줘");
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewResult, setPreviewResult] = useState<PreviewRunResponse | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  function resetPreview() {
+    setPreviewResult(null);
+    setPreviewError(null);
+  }
 
   function chooseTemplate(tpl: AgentTemplate) {
     setSelectedTemplate(tpl);
     setName(tpl.id === "blank" ? "새 도우미" : tpl.name);
     setDescription(tpl.description);
     setAutonomy(tpl.defaultAutonomy);
-    setTestDone(false);
+    resetPreview();
+  }
+
+  async function handlePreviewRun() {
+    if (!onPreviewRun) return;
+    setPreviewBusy(true);
+    setPreviewError(null);
+    try {
+      const res = await onPreviewRun({
+        template_id: selectedTemplate.id,
+        name: name.trim() || selectedTemplate.name,
+        description: description.trim(),
+        autonomy_level: autonomy,
+        message: previewPrompt.trim() || "오늘 중요한 일을 안전하게 점검해 줘",
+      });
+      setPreviewResult(res);
+    } catch (err) {
+      setPreviewResult(null);
+      setPreviewError(err instanceof Error ? err.message : "시험 실행 미리보기에 실패했어요. 다시 시도해 주세요.");
+    } finally {
+      setPreviewBusy(false);
+    }
   }
 
   async function handleLaunch() {
@@ -170,7 +207,10 @@ export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps
               type="text"
               className="dd-input"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                resetPreview();
+              }}
               placeholder="예: 아침 브리핑"
             />
           </div>
@@ -183,7 +223,10 @@ export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps
               id="wizard-agent-desc"
               className="dd-textarea"
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                setDescription(e.target.value);
+                resetPreview();
+              }}
               placeholder="이 에이전트가 무엇을 도와주는지 편하게 적어 주세요"
             />
           </div>
@@ -236,7 +279,10 @@ export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps
                     name="autonomy"
                     value={lvl}
                     checked={checked}
-                    onChange={() => setAutonomy(lvl)}
+                    onChange={() => {
+                      setAutonomy(lvl);
+                      resetPreview();
+                    }}
                     style={{ width: 20, height: 20, marginTop: 3, accentColor: "var(--color-primary-600)" }}
                   />
                   <div>
@@ -297,21 +343,66 @@ export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps
               <button
                 type="button"
                 className="dd-btn dd-btn--secondary dd-btn--sm"
-                onClick={() => setTestDone(true)}
+                onClick={() => void handlePreviewRun()}
+                disabled={previewBusy || !onPreviewRun}
               >
-                시험 실행해 보기
+                {previewBusy ? "시험 실행 중..." : "시험 실행해 보기"}
               </button>
             </div>
-            {testDone ? (
-              <div className="dd-row" style={{ color: "var(--status-success-text)", fontSize: 14, fontWeight: 600 }}>
-                <CheckCircleIcon size={18} />
-                <span>
-                  시험 통과! 시작 &gt; 기본 가드(통과) &gt; 생각 &gt; 행동(쓰기 흉내) &gt; 답하기 순서가 안전하게 동작해요.
-                </span>
+            <div className="dd-field">
+              <label htmlFor="wizard-preview-msg" className="dd-help">
+                시험해 볼 요청
+              </label>
+              <input
+                id="wizard-preview-msg"
+                type="text"
+                className="dd-input"
+                value={previewPrompt}
+                onChange={(e) => {
+                  setPreviewPrompt(e.target.value);
+                  resetPreview();
+                }}
+                placeholder="예: 오늘 중요한 일을 안전하게 점검해 줘"
+                disabled={previewBusy}
+              />
+            </div>
+
+            {previewError && (
+              <p role="alert" style={{ margin: 0, color: "var(--status-danger-text)", fontSize: 14, fontWeight: 600 }}>
+                {previewError}
+              </p>
+            )}
+
+            {previewResult ? (
+              <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3)" }} data-testid="wizard-preview-result">
+                <div className="dd-row" style={{ color: "var(--status-success-text)", fontSize: 14, fontWeight: 600 }}>
+                  <CheckCircleIcon size={18} />
+                  <span>실제 가드·엔진 드라이런 점검을 마쳤어요.</span>
+                </div>
+                <SafeMarkdown
+                  source={previewResult.reply || previewResult.output_text || previewResult.run?.output_text || "시험 실행을 완료했어요."}
+                  provenance="model"
+                />
+                {previewResult.run && previewResult.run.steps && previewResult.run.steps.length > 0 && (
+                  <div className="dd-row" style={{ gap: 6 }}>
+                    {previewResult.run.steps.map((st, idx) => {
+                      const runSt = formatRunStatus(st.status);
+                      const guardSt = st.guard_verdict ? formatGuardVerdict(st.guard_verdict) : null;
+                      return (
+                        <StatusBadge
+                          key={idx}
+                          variant={guardSt ? guardSt.variant : runSt.variant}
+                          label={`${st.title || st.stage}: ${guardSt ? guardSt.label : runSt.label}`}
+                          icon={guardSt ? "shield" : "auto"}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ) : (
               <p className="dd-help" style={{ margin: 0 }}>
-                <ShieldIcon size={14} style={{ verticalAlign: "middle" }} /> 실제 메일 발송이나 외부 호출 없이 안전하게 흐름만 점검해 볼 수 있어요.
+                <ShieldIcon size={14} style={{ verticalAlign: "middle" }} /> 실제 메일 발송이나 외부 호출 없이 가드와 실행 엔진 흐름을 미리 점검해 볼 수 있어요.
               </p>
             )}
           </div>

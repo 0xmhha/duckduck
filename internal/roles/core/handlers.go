@@ -3,8 +3,13 @@ package core
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -12,6 +17,7 @@ import (
 	"time"
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
+	"github.com/0xmhha/duckduck/internal/lib/queue"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/audit"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/auth"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/brain"
@@ -109,6 +115,9 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case path == "/auth/logout" && r.Method == http.MethodPost:
 		s.handleLogout(w, r)
 		return
+	case strings.HasPrefix(path, "/webhooks/") && r.Method == http.MethodPost:
+		s.handleInboundWebhook(w, r, strings.TrimPrefix(path, "/webhooks/"))
+		return
 	}
 
 	// Authenticate session + resolve active workspace & RBAC membership (CP-03 + CP-04)
@@ -137,12 +146,15 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleAddWorkspaceMember(w, r, ra, wsID)
 		return
 
-	// Agents, Assembly, Revisions, Brain, Chat, Compare, Emergency Stop (CP-15..CP-18)
+	// Agents, Assembly, Revisions, Brain, Chat, Compare, Emergency Stop, Triggers (CP-15..CP-18, F-302/F-303)
 	case path == "/agents" && r.Method == http.MethodGet:
 		s.handleListAgents(w, r, ra)
 		return
 	case path == "/agents" && r.Method == http.MethodPost:
 		s.handleCreateAgent(w, r, ra)
+		return
+	case path == "/agents/preview-run" && r.Method == http.MethodPost:
+		s.handlePreviewRun(w, r, ra)
 		return
 	case strings.HasPrefix(path, "/agents/"):
 		s.routeAgentSubpath(w, r, ra, strings.TrimPrefix(path, "/agents/"))
@@ -214,6 +226,9 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		return
 	case path == "/memories" && r.Method == http.MethodGet:
 		s.handleListMemories(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/memories/") && r.Method == http.MethodPatch:
+		s.handleUpdateMemory(w, r, ra, strings.TrimPrefix(path, "/memories/"))
 		return
 	case strings.HasPrefix(path, "/memories/") && r.Method == http.MethodDelete:
 		s.handleDeleteMemory(w, r, ra, strings.TrimPrefix(path, "/memories/"))
@@ -287,6 +302,12 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		s.handlePickCompareWinner(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "emergency-stop" && r.Method == http.MethodPost:
 		s.handleEmergencyStop(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "triggers" && r.Method == http.MethodGet:
+		s.handleListTriggers(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "triggers" && r.Method == http.MethodPost:
+		s.handleCreateTrigger(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "triggers" && r.Method == http.MethodDelete:
+		s.handleDeleteTrigger(w, r, ra, agentID, parts[2])
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "요청한 경로를 찾을 수 없어요.")
 	}
@@ -666,6 +687,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		ActorAccountID: acct.ID,
 		Result:         "ok",
 	})
+	s.persistState()
 
 	wsID, role, _ := s.resolveMembership(acct.ID, "")
 	auth.SetSessionCookies(w, tokens, s.secureCookies)
@@ -703,6 +725,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 				ActorAccountID: acctID,
 				Result:         "denied",
 			})
+			s.persistState()
 			writeError(w, http.StatusUnauthorized, "refresh_token_reused", "이미 쓴 갱신 토큰이 다시 와 모든 세션을 안전하게 끊었어요.")
 			return
 		}
@@ -710,6 +733,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.persistState()
 	auth.SetSessionCookies(w, tokens, s.secureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token":  tokens.AccessToken,
@@ -719,16 +743,44 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	revoked := false
+	revokedAccountID := ""
+
 	rawTok := auth.ExtractAccessToken(r)
 	if p, err := s.authSvc.AuthenticateToken(rawTok); err == nil {
 		s.authSvc.RevokeSession(p.SessionID)
+		revoked = true
+		revokedAccountID = p.AccountID
+	}
+
+	// Even if access token has expired (>15m), also revoke refresh token/session family server-side!
+	rawRefresh := auth.ExtractRefreshToken(r)
+	if rawRefresh == "" && r.Body != nil {
+		var body struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		_ = decodeJSON(r, &body)
+		rawRefresh = strings.TrimSpace(body.RefreshToken)
+	}
+	if rawRefresh != "" {
+		if acctID, ok := s.authSvc.RevokeByRefreshToken(rawRefresh); ok {
+			revoked = true
+			if revokedAccountID == "" {
+				revokedAccountID = acctID
+			}
+		}
+	}
+
+	if revoked {
 		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 			EventKind:      "session_revoked",
 			ActorKind:      "person",
-			ActorAccountID: p.AccountID,
+			ActorAccountID: revokedAccountID,
 			Result:         "ok",
 		})
+		s.persistState()
 	}
+
 	auth.ClearSessionCookies(w, s.secureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
 }
@@ -1153,6 +1205,10 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 	cp := cloneAgent(ag)
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
+
+	if req.State != nil && strings.TrimSpace(*req.State) == "active" && s.engineClient != nil {
+		_, _ = s.callEngineUnpause(r.Context(), ra.wsID, agentID)
+	}
 
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "agent_settings_changed",
@@ -1872,9 +1928,125 @@ func (s *Server) handleGetChatHistory(w http.ResponseWriter, _ *http.Request, ra
 		return
 	}
 	s.mu.RLock()
-	msgs := append([]ChatMessageRecord(nil), s.chatHistory[ra.wsID+":"+agentID]...)
+	rawMsgs := s.chatHistory[ra.wsID+":"+agentID]
+	msgs := make([]ChatMessageRecord, len(rawMsgs))
+	for i, m := range rawMsgs {
+		msgs[i] = m
+		if m.Role == "assistant" && m.RunID != "" {
+			if rObj, ok := s.runs[m.RunID]; ok && rObj.WorkspaceID == ra.wsID {
+				msgs[i].Run = cloneRun(rObj)
+			}
+		}
+	}
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) handlePreviewRun(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	if !s.checkPermission(w, r, ra, PermRunExecute) {
+		return
+	}
+	var req struct {
+		TemplateID    string                 `json:"template_id"`
+		Name          string                 `json:"name"`
+		Description   string                 `json:"description"`
+		AutonomyLevel manifest.AutonomyLevel `json:"autonomy_level"`
+		Message       string                 `json:"message"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "미리보기 에이전트"
+	}
+	autonomy := req.AutonomyLevel
+	if autonomy == "" {
+		autonomy = manifest.AutonomyL1
+	}
+	if !autonomy.Valid() {
+		writeError(w, http.StatusBadRequest, "invalid_autonomy", "유효하지 않은 자율 수준이에요.")
+		return
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = "안녕하세요! 어떤 일을 도와줄 수 있는지 간단히 소개해 주세요."
+	}
+
+	rawBlocks, initBrain := templateBlocksAndBrain(req.TemplateID, name, autonomy)
+	normBlocks, err := NormalizeAndValidateBlocks(rawBlocks)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_assembly", err.Error())
+		return
+	}
+
+	s.mu.RLock()
+	ws := s.workspaces[ra.wsID]
+	wsCap := manifest.AutonomyL2
+	if ws != nil && ws.AutonomyCap.Valid() {
+		wsCap = ws.AutonomyCap
+	}
+	wsConns := s.copyWorkspaceConnectionsLocked(ra.wsID)
+	s.mu.RUnlock()
+
+	previewAgentID := newCoreID("preview")
+	spec := &rpc.AgentRuntimeSpec{
+		AgentID:            previewAgentID,
+		AgentName:          name,
+		RevisionID:         "preview-r1",
+		RevisionNumber:     1,
+		BrainVersionID:     "preview-b1",
+		BrainVersionNumber: 1,
+		AutonomyLevel:      autonomy,
+		WorkspaceCap:       wsCap,
+		Persona:            initBrain.Persona,
+		Skills:             append([]string(nil), initBrain.Skills...),
+		PolicyDo:           append([]string(nil), initBrain.PolicyDo...),
+		PolicyDont:         append([]string(nil), initBrain.PolicyDont...),
+		PolicyAskFirst:     append([]string(nil), initBrain.PolicyAskFirst...),
+		AllowedDomains:     append([]string(nil), initBrain.AllowedDomains...),
+		Blocks:             blocksToRPC(ra.wsID, normBlocks, s.marketSvc, wsConns),
+	}
+
+	startTime := s.clock().UTC()
+	var trigResp *rpc.TriggerRunResp
+	if s.engineClient != nil {
+		trigResp, err = s.callEngineTrigger(r.Context(), rpc.TriggerRunReq{
+			WorkspaceID:    ra.wsID,
+			AgentID:        previewAgentID,
+			RevisionID:     spec.RevisionID,
+			TriggerKind:    "user_request",
+			InputText:      msg,
+			Provenance:     manifest.ProvenanceOwner,
+			IsTestRun:      true, // ALWAYS dry-run (OD-43)
+			ActorAccountID: ra.principal.AccountID,
+			AgentSnapshot:  spec,
+		})
+		if err != nil {
+			s.writeEngineError(w, err, "engine_error")
+			return
+		}
+	} else {
+		trigResp = s.runLocalFallback(r.Context(), ra.wsID, spec, msg, true)
+	}
+
+	endTime := s.clock().UTC()
+	tempAgent := &Agent{
+		ID:                 previewAgentID,
+		WorkspaceID:        ra.wsID,
+		Name:               name,
+		Description:        strings.TrimSpace(req.Description),
+		LiveRevisionID:     spec.RevisionID,
+		LiveRevisionNumber: 1,
+		LiveBrainVersion:   1,
+	}
+	runObj := mapTriggerRespToRun(ra.wsID, tempAgent, msg, true, startTime, endTime, trigResp)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reply":       runObj.OutputText,
+		"output_text": runObj.OutputText,
+		"run":         runObj,
+	})
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
@@ -1908,6 +2080,45 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 
 	// 1. Handle F-913 natural-language "잊어줘" / "forget" memory deletion!
 	if knowledge.IsForgetRequest(msg) {
+		nowStr := s.clock().UTC().Format(time.RFC3339)
+		if req.IsTestRun {
+			// OD-43: Test Run MUST NOT physically delete real memories! Simulate safely.
+			reply := fmt.Sprintf("[시험 실행] 기억 삭제 요청을 시뮬레이션했어요. 실제 기억은 삭제되지 않았어요. %s", knowledge.RetainedAuditNoticeKo)
+			run := &Run{
+				ID:             newCoreID("run"),
+				WorkspaceID:    ra.wsID,
+				AgentID:        agentID,
+				AgentName:      ag.Name,
+				TriggerLabel:   "시험 실행",
+				InputText:      msg,
+				OutputText:     reply,
+				Status:         "completed",
+				IsTestRun:      true,
+				RevisionID:     ag.LiveRevisionID,
+				RevisionNumber: ag.LiveRevisionNumber,
+				BrainVersion:   ag.LiveBrainVersion,
+				DurationMs:     8,
+				StartedAt:      nowStr,
+				FinishedAt:     nowStr,
+				Steps: []RunStep{
+					{Stage: "trigger", Title: "시작", Status: "completed", Summary: "시험 실행: 기억 삭제 요청 접수"},
+					{Stage: "respond", Title: "답하기", Status: "completed", GuardVerdict: "allow", Summary: "시험 실행: 실제 기억 삭제 없이 시뮬레이션 완료 (OD-43)"},
+				},
+				ForgetReceipt: &ForgetReceiptDTO{
+					DeletedCount:   0,
+					RetainedNotice: knowledge.RetainedAuditNoticeKo,
+				},
+			}
+			s.recordRunAndChat(ra.wsID, agentID, msg, reply, run, true)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"reply":          reply,
+				"output_text":    reply,
+				"run":            run,
+				"forget_receipt": run.ForgetReceipt,
+			})
+			return
+		}
+
 		receipt, err := s.knowledgeSvc.Forget(r.Context(), ra.wsID, agentID, msg)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "forget_failed", err.Error())
@@ -1929,7 +2140,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 			TargetRefs:     []string{"agent:" + agentID},
 			Result:         "ok",
 		})
-		nowStr := s.clock().UTC().Format(time.RFC3339)
 		reply := fmt.Sprintf("요청하신 기억 %d건을 즉시 잊었어요. %s", receipt.DeletedCount, receipt.RetainedNotice)
 		run := &Run{
 			ID:             newCoreID("run"),
@@ -1991,7 +2201,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 			AgentSnapshot:  spec,
 		})
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "engine_error", err.Error())
+			s.writeEngineError(w, err, "engine_error")
 			return
 		}
 	} else {
@@ -1999,31 +2209,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 	}
 
 	endTime := s.clock().UTC()
-	runObj := mapTriggerRespToRun(ra.wsID, ag, msg, req.IsTestRun, startTime, endTime, trigResp)
+
+	// CP-35 / QA-12 / OD-134: Sanitize user message through GP-8 before persisting in run record,
+	// chat history, or auto-memory so D-C4 secrets/PII NEVER leak or poison subsequent runs.
+	safeChatMsg := msg
+	safeMemMsg := msg
+	allowAutoMem := true
+	if s.guardClient != nil {
+		if sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, msg); gErr != nil {
+			allowAutoMem = false
+		} else if !allowed {
+			allowAutoMem = false
+			if sanitized != "" {
+				safeChatMsg = sanitized
+			} else {
+				safeChatMsg = "[민감정보가 가려진 요청]"
+			}
+		} else if sanitized != "" {
+			safeChatMsg = sanitized
+			safeMemMsg = sanitized
+		}
+	}
+
+	runObj := mapTriggerRespToRun(ra.wsID, ag, safeChatMsg, req.IsTestRun, startTime, endTime, trigResp)
 
 	// Record any pending approval created by the Run.
 	var storedAppr *Approval
 	if trigResp.PendingApproval != nil {
-		pa := trigResp.PendingApproval
-		storedAppr = &Approval{
-			ID:                    pa.ApprovalID,
-			WorkspaceID:           ra.wsID,
-			RunID:                 runObj.ID,
-			AgentID:               agentID,
-			AgentName:             ag.Name,
-			Kind:                  pa.Kind,
-			ActionName:            pa.ToolName,
-			Destination:           pa.Destination,
-			Reason:                pa.Reason,
-			ParsedArgs:            pa.ParsedArgs,
-			AlwaysApproveRequired: pa.AlwaysApprove,
-			Status:                "pending",
-			ExpiresAt:             pa.ExpiresAt.UTC().Format(time.RFC3339),
-			CreatedAt:             pa.CreatedAt.UTC().Format(time.RFC3339),
-		}
-		if storedAppr.ID == "" {
-			storedAppr.ID = newCoreID("appr")
-		}
+		storedAppr = approvalFromPendingRPC(ra.wsID, runObj.ID, agentID, ag.Name, trigResp.PendingApproval, s.clock().UTC())
 		runObj.PendingApprovalID = storedAppr.ID
 
 		s.mu.Lock()
@@ -2046,7 +2259,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		})
 	}
 
-	s.recordRunAndChat(ra.wsID, agentID, msg, runObj.OutputText, runObj, req.IsTestRun)
+	s.recordRunAndChat(ra.wsID, agentID, safeChatMsg, runObj.OutputText, runObj, req.IsTestRun)
 
 	// CP-12 Usage Metering & threshold notifications (80%/100%)
 	qVerdict, _ := s.usageMeter.Record(ra.wsID, "run_count", 1)
@@ -2077,13 +2290,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		})
 	}
 
-	// CP-35 Auto-remember on completed normal runs (NEVER on test runs, OD-43/OD-134).
+	// CP-35 Auto-remember on completed normal runs (NEVER on test runs, OD-43/OD-134, and NEVER raw secrets).
 	if !req.IsTestRun && runObj.Status == "completed" {
-		_, _ = s.knowledgeSvc.AutoRememberFromRun(r.Context(), ra.wsID, agentID, ag.Name, msg, false)
+		if allowAutoMem {
+			_, _ = s.knowledgeSvc.AutoRememberFromRun(r.Context(), ra.wsID, agentID, ag.Name, safeMemMsg, false)
+		}
 		for _, cand := range trigResp.MemoryCandidates {
 			_, _ = s.knowledgeSvc.AddMemory(r.Context(), ra.wsID, agentID, ag.Name, cand, manifest.ProvenanceModel, "self", "")
 		}
 	}
+	// Persist updated usage counters, notifications, and auto-remembered memories cleanly.
+	s.persistState()
 
 	s.notifyRouter.PublishSSE("run_updated", ra.wsID, "", map[string]any{
 		"run_id":   runObj.ID,
@@ -2135,7 +2352,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request, ra reqAut
 	specA := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revAID, inputText)
 	specB := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revBID, inputText)
 
-	runOne := func(spec *rpc.AgentRuntimeSpec) *rpc.TriggerRunResp {
+	runOne := func(spec *rpc.AgentRuntimeSpec) (*rpc.TriggerRunResp, error) {
 		if s.engineClient != nil {
 			resp, err := s.callEngineTrigger(r.Context(), rpc.TriggerRunReq{
 				WorkspaceID:    ra.wsID,
@@ -2148,15 +2365,28 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request, ra reqAut
 				ActorAccountID: ra.principal.AccountID,
 				AgentSnapshot:  spec,
 			})
-			if err == nil && resp != nil {
-				return resp
+			if err != nil {
+				// Fail closed when engine is configured: never silently fall back to unguarded local path!
+				return nil, err
 			}
+			if resp == nil {
+				return nil, errors.New("engine returned empty response")
+			}
+			return resp, nil
 		}
-		return s.runLocalFallback(r.Context(), ra.wsID, spec, inputText, true)
+		return s.runLocalFallback(r.Context(), ra.wsID, spec, inputText, true), nil
 	}
 
-	resA := runOne(specA)
-	resB := runOne(specB)
+	resA, err := runOne(specA)
+	if err != nil {
+		s.writeEngineError(w, err, "engine_compare_failed")
+		return
+	}
+	resB, err := runOne(specB)
+	if err != nil {
+		s.writeEngineError(w, err, "engine_compare_failed")
+		return
+	}
 
 	metrics1 := CompareSideMetrics{
 		RevisionID:    specA.RevisionID,
@@ -2367,6 +2597,13 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	req.Decision = strings.ToLower(strings.TrimSpace(req.Decision))
+	switch req.Decision {
+	case "approve", "reject", "mask_and_send", "cancel", "edit":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_decision", "지원하지 않는 승인 결정이에요.")
+		return
+	}
 	if req.Scope == "" {
 		req.Scope = "once"
 	}
@@ -2428,7 +2665,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 			EditedText:  req.EditedText,
 		})
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "engine_resume_failed", err.Error())
+			s.writeEngineError(w, err, "engine_resume_failed")
 			return
 		}
 	}
@@ -2439,34 +2676,122 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 		nextStatus = "approved"
 	case "mask_and_send":
 		nextStatus = "masked_and_sent"
+	case "edit":
+		nextStatus = "edited"
 	case "cancel":
 		nextStatus = "cancelled"
 	}
-	nowStr := s.clock().UTC().Format(time.RFC3339)
 
+	now := s.clock().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	// Sync decision status with engine outcome (expired, still-blocked same card, or chained approval).
+	var nextAppr *Approval
+	sameCardStillBlocked := false
+	if resumeResp != nil {
+		if resumeResp.Status == "expired" {
+			nextStatus = "expired"
+		} else if resumeResp.Status == "blocked" && resumeResp.PendingApproval != nil && resumeResp.PendingApproval.ApprovalID == apprID {
+			sameCardStillBlocked = true
+			nextStatus = "pending"
+		} else if resumeResp.PendingApproval != nil {
+			nextAppr = approvalFromPendingRPC(ra.wsID, apprCopy.RunID, apprCopy.AgentID, apprCopy.AgentName, resumeResp.PendingApproval, now)
+		}
+	}
+
+	var curRunCopy *Run
 	s.mu.Lock()
 	if cur := s.approvals[apprID]; cur != nil {
 		cur.Status = nextStatus
-		cur.DecidedScope = req.Scope
-		cur.DecidedAt = nowStr
+		if sameCardStillBlocked && resumeResp != nil && resumeResp.PendingApproval != nil {
+			pa := resumeResp.PendingApproval
+			if pa.MaskedPreview != "" {
+				cur.MaskedPreview = pa.MaskedPreview
+			}
+			if pa.GuardRule != "" {
+				cur.GuardRule = pa.GuardRule
+			}
+			if pa.Reason != "" {
+				cur.Reason = pa.Reason
+			}
+		} else {
+			cur.DecidedScope = req.Scope
+			cur.DecidedAt = nowStr
+		}
 		apprCopy = cloneApproval(cur)
+	}
+	if nextAppr != nil {
+		s.approvals[nextAppr.ID] = nextAppr
 	}
 	if curRun := s.runs[apprCopy.RunID]; curRun != nil {
 		if resumeResp != nil {
 			curRun.Status = resumeResp.Status
 			curRun.OutputText = resumeResp.ResponseText
 			curRun.Steps = mapRPCSteps(resumeResp.Steps)
-		} else if req.Decision == "approve" || req.Decision == "mask_and_send" {
+			if nextAppr != nil {
+				curRun.PendingApprovalID = nextAppr.ID
+			} else if sameCardStillBlocked {
+				curRun.PendingApprovalID = apprID
+			} else {
+				curRun.PendingApprovalID = ""
+			}
+		} else if req.Decision == "approve" || req.Decision == "mask_and_send" || req.Decision == "edit" {
 			curRun.Status = "completed"
-			curRun.OutputText = "승인된 작업을 안전하게 완료했어요."
+			if req.Decision == "edit" {
+				curRun.OutputText = "수정한 내용으로 작업을 안전하게 완료했어요."
+			} else {
+				curRun.OutputText = "승인된 작업을 안전하게 완료했어요."
+			}
+			curRun.PendingApprovalID = ""
 		} else {
 			curRun.Status = "cancelled"
 			curRun.OutputText = "사용자 결정으로 작업을 취소했어요."
+			curRun.PendingApprovalID = ""
 		}
 		curRun.FinishedAt = nowStr
+		curRunCopy = cloneRun(curRun)
+
+		if ag := s.agents[apprCopy.AgentID]; ag != nil {
+			ag.LastRunStatus = curRun.Status
+			ag.LastRunAt = nowStr
+		}
+
+		// Append resumed non-empty assistant OutputText to persistent chatHistory.
+		if strings.TrimSpace(curRun.OutputText) != "" {
+			chatKey := ra.wsID + ":" + apprCopy.AgentID
+			hist := s.chatHistory[chatKey]
+			dup := false
+			if n := len(hist); n > 0 {
+				last := hist[n-1]
+				if last.Role == "assistant" && last.RunID == curRun.ID && last.Content == curRun.OutputText {
+					dup = true
+				}
+			}
+			if !dup {
+				hist = append(hist, ChatMessageRecord{
+					ID:         newCoreID("msg"),
+					Role:       "assistant",
+					Content:    curRun.OutputText,
+					Provenance: manifest.ProvenanceModel,
+					Timestamp:  nowStr,
+					RunID:      curRun.ID,
+					IsTestRun:  curRun.IsTestRun,
+				})
+				if len(hist) > 200 {
+					hist = hist[len(hist)-200:]
+				}
+				s.chatHistory[chatKey] = hist
+			}
+		}
 	}
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
+
+	// If scope == "always" succeeded on a non-always-approve action, persist an immutable
+	// Brain version recording the approved rule in PolicyDo!
+	if req.Decision == "approve" && req.Scope == "always" && !apprCopy.AlwaysApproveRequired && nextStatus == "approved" {
+		s.recordAlwaysGrantInBrain(r.Context(), ra, apprCopy)
+	}
 
 	evKind := "approval_decided"
 	if apprCopy.Kind == "guard_block" || apprCopy.Kind == "guard_block_choice" {
@@ -2485,7 +2810,89 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 		"approval_id": apprID,
 		"status":      nextStatus,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"approval": apprCopy})
+	if curRunCopy != nil {
+		s.notifyRouter.PublishSSE("run_updated", ra.wsID, "", map[string]any{
+			"run_id":   curRunCopy.ID,
+			"agent_id": apprCopy.AgentID,
+			"status":   curRunCopy.Status,
+		})
+	}
+	if nextAppr != nil {
+		s.notifyRouter.Route(NotifyInput{
+			WorkspaceID:  ra.wsID,
+			AccountID:    ra.principal.AccountID,
+			AgentID:      apprCopy.AgentID,
+			AgentName:    apprCopy.AgentName,
+			EventKind:    "approval_request",
+			Title:        fmt.Sprintf("%s · 추가 승인 요청", apprCopy.AgentName),
+			Body:         fmt.Sprintf("%s 실행 전 확인이 필요해요.", nextAppr.ActionName),
+			TargetRef:    nextAppr.ID,
+			ApprovalID:   nextAppr.ID,
+			RunID:        apprCopy.RunID,
+			SSEEventType: "approval_created",
+			Settings:     s.getUserSettings(ra.principal.AccountID),
+		})
+	}
+	s.persistState()
+
+	respMap := map[string]any{
+		"approval": apprCopy,
+	}
+	if curRunCopy != nil {
+		respMap["run"] = curRunCopy
+	}
+	if nextAppr != nil {
+		respMap["pending_approval"] = cloneApproval(nextAppr)
+	} else if sameCardStillBlocked {
+		respMap["pending_approval"] = apprCopy
+	}
+	writeJSON(w, http.StatusOK, respMap)
+}
+
+func (s *Server) recordAlwaysGrantInBrain(ctx context.Context, ra reqAuth, appr *Approval) {
+	if appr == nil || appr.AgentID == "" {
+		return
+	}
+	liveB, ok := s.brainStore.GetLive(appr.AgentID)
+	if !ok || liveB == nil {
+		return
+	}
+	rule := strings.TrimSpace(appr.ActionName)
+	if rule == "" {
+		rule = strings.TrimSpace(appr.Destination)
+	}
+	if rule == "" {
+		return
+	}
+	for _, existing := range liveB.PolicyDo {
+		if strings.EqualFold(strings.TrimSpace(existing), rule) {
+			return
+		}
+	}
+	nextContent := liveB.ToContent()
+	nextContent.PolicyDo = append(nextContent.PolicyDo, rule)
+	newVer, _, err := s.brainStore.Save(brain.SaveInput{
+		AgentID:   appr.AgentID,
+		Content:   nextContent,
+		Note:      fmt.Sprintf("반복 허용 승인 규칙 추가: %s", rule),
+		HasReauth: true,
+	})
+	if err != nil || newVer == nil {
+		return
+	}
+	s.recordBrainRevision(appr.AgentID, newVer, false)
+	_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
+		EventKind:      "brain_version_created",
+		WorkspaceID:    ra.wsID,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"agent:" + appr.AgentID, "brain:" + newVer.ID},
+		Result:         "ok",
+	})
+	s.notifyRouter.PublishSSE("brain_updated", ra.wsID, "", map[string]any{
+		"agent_id":       appr.AgentID,
+		"version_number": newVer.VersionNumber,
+	})
 }
 
 // --- Marketplace Handlers (CP-28..CP-30) ---
@@ -2534,6 +2941,7 @@ func (s *Server) handleAddCustomMarket(w http.ResponseWriter, r *http.Request, r
 		TargetRefs:     []string{"market:" + mkt.Name},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusCreated, CustomMarketDTO{
 		ID:           mkt.ID,
 		Name:         mkt.Name,
@@ -2568,6 +2976,7 @@ func (s *Server) handleRemoveCustomMarket(w http.ResponseWriter, r *http.Request
 		TargetRefs:     []string{"market:" + nameOrID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true})
 }
 
@@ -2611,6 +3020,7 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request, ra 
 		TargetRefs:     []string{"plugin:" + req.PluginID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"installed": true, "install": inst})
 }
 
@@ -2642,6 +3052,7 @@ func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request, r
 		TargetRefs:     []string{"plugin:" + req.PluginID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"uninstalled": true})
 }
 
@@ -2660,6 +3071,7 @@ func (s *Server) handleRatePlugin(w http.ResponseWriter, r *http.Request, ra req
 		writeError(w, http.StatusBadRequest, "rating_failed", err.Error())
 		return
 	}
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"review": rev})
 }
 
@@ -2866,13 +3278,23 @@ func (s *Server) handleUploadKnowledge(w http.ResponseWriter, r *http.Request, r
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	if len(req.Content) > 10<<20 {
+		writeError(w, http.StatusBadRequest, "file_too_large", "파일 크기는 10MB 이하여야 해요.")
+		return
+	}
 	content := req.Content
 	if s.sandboxdClient != nil {
-		if resp, err := s.callSandboxFileInspect(r.Context(), rpc.FileInspectReq{
+		resp, err := s.callSandboxFileInspect(r.Context(), rpc.FileInspectReq{
 			WorkspaceID: ra.wsID,
 			Filename:    req.Filename,
 			Content:     []byte(req.Content),
-		}); err == nil && resp != nil {
+		})
+		if err != nil {
+			// Fail closed when sandboxd is attached and file inspection fails!
+			writeError(w, http.StatusServiceUnavailable, "sandbox_unavailable", "격리 파일 검사를 수행할 수 없어 업로드를 막았어요.")
+			return
+		}
+		if resp != nil {
 			if !resp.Safe {
 				writeError(w, http.StatusBadRequest, "unsafe_file", resp.BlockedReason)
 				return
@@ -2896,6 +3318,7 @@ func (s *Server) handleUploadKnowledge(w http.ResponseWriter, r *http.Request, r
 		TargetRefs:     []string{"knowledge:" + doc.ID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusCreated, mapDocToDTO(doc))
 }
 
@@ -2924,6 +3347,7 @@ func (s *Server) handleDeleteKnowledge(w http.ResponseWriter, r *http.Request, r
 		TargetRefs:     []string{"knowledge:" + docID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "doc_id": docID})
 }
 
@@ -2939,6 +3363,61 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request, ra r
 		out = append(out, mapMemoryToDTO(m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"memories": out})
+}
+
+func (s *Server) handleUpdateMemory(w http.ResponseWriter, r *http.Request, ra reqAuth, memID string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	contentToSave := req.Content
+	if s.guardClient != nil && strings.TrimSpace(contentToSave) != "" {
+		sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, contentToSave)
+		if gErr != nil {
+			writeError(w, http.StatusServiceUnavailable, "guard_unavailable", "기억 저장 안전 검사를 수행할 수 없어 저장을 막았어요.")
+			return
+		}
+		if !allowed {
+			writeError(w, http.StatusBadRequest, "guard_blocked", "비밀키나 민감정보가 포함되어 기억에 저장할 수 없어요.")
+			return
+		}
+		if sanitized != "" {
+			contentToSave = sanitized
+		}
+	}
+	updated, err := s.knowledgeSvc.UpdateMemory(r.Context(), ra.wsID, memID, contentToSave)
+	if err != nil {
+		if errors.Is(err, knowledge.ErrMemoryNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "기억을 찾을 수 없어요.")
+			return
+		}
+		if errors.Is(err, knowledge.ErrEmptyContent) {
+			writeError(w, http.StatusBadRequest, "invalid_content", "기억 내용은 비어 있을 수 없어요.")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "memory_update_failed", err.Error())
+		return
+	}
+	auditKind := "memory_updated"
+	if _, ok := s.auditSvc.Registry().Lookup(auditKind); !ok {
+		auditKind = "memory_confirmed"
+	}
+	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+		EventKind:      auditKind,
+		WorkspaceID:    ra.wsID,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"memory:" + memID},
+		Result:         "ok",
+	})
+	s.persistState()
+	writeJSON(w, http.StatusOK, mapMemoryToDTO(updated))
 }
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, ra reqAuth, memID string) {
@@ -2964,6 +3443,7 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, ra r
 		TargetRefs:     []string{"memory:" + memID},
 		Result:         "ok",
 	})
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":         true,
 		"memory_id":       memID,
@@ -2979,6 +3459,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, _ *http.Request,
 
 func (s *Server) handleMarkNotificationsRead(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
 	s.notifyRouter.MarkAllRead(ra.wsID)
+	s.persistState()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2987,25 +3468,486 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request, ra re
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra reqAuth) {
-	var req UserSettings
+	var req struct {
+		Theme                   *string `json:"theme"`
+		SoundEnabled            *bool   `json:"sound_enabled"`
+		QuietHoursEnabled       *bool   `json:"quiet_hours_enabled"`
+		QuietStart              *string `json:"quiet_start"`
+		QuietEnd                *string `json:"quiet_end"`
+		AllowUrgentInQuietHours *bool   `json:"allow_urgent_in_quiet_hours"`
+		EdgeGlowEnabled         *bool   `json:"edge_glow_enabled"`
+		ReducedMotion           *bool   `json:"reduced_motion"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if req.Theme != "dark" {
-		req.Theme = "light"
-	}
-	if req.QuietStart == "" {
-		req.QuietStart = "22:00"
-	}
-	if req.QuietEnd == "" {
-		req.QuietEnd = "07:00"
-	}
 	s.mu.Lock()
-	s.settingsByAcct[ra.principal.AccountID] = req
+	cur, ok := s.settingsByAcct[ra.principal.AccountID]
+	if !ok || cur.Theme == "" {
+		cur = DefaultUserSettings()
+	}
+	if req.Theme != nil {
+		if *req.Theme == "dark" {
+			cur.Theme = "dark"
+		} else {
+			cur.Theme = "light"
+		}
+	}
+	if req.SoundEnabled != nil {
+		cur.SoundEnabled = *req.SoundEnabled
+	}
+	if req.QuietHoursEnabled != nil {
+		cur.QuietHoursEnabled = *req.QuietHoursEnabled
+	}
+	if req.QuietStart != nil && strings.TrimSpace(*req.QuietStart) != "" {
+		cur.QuietStart = strings.TrimSpace(*req.QuietStart)
+	}
+	if req.QuietEnd != nil && strings.TrimSpace(*req.QuietEnd) != "" {
+		cur.QuietEnd = strings.TrimSpace(*req.QuietEnd)
+	}
+	if req.AllowUrgentInQuietHours != nil {
+		cur.AllowUrgentInQuietHours = *req.AllowUrgentInQuietHours
+	}
+	if req.EdgeGlowEnabled != nil {
+		cur.EdgeGlowEnabled = *req.EdgeGlowEnabled
+	}
+	if req.ReducedMotion != nil {
+		cur.ReducedMotion = *req.ReducedMotion
+	}
+	s.settingsByAcct[ra.principal.AccountID] = cur
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, req)
+	writeJSON(w, http.StatusOK, cur)
+}
+
+// --- F-302 Schedule & F-303 Inbound Webhook Triggers ---
+
+func (s *Server) handleListTriggers(w http.ResponseWriter, _ *http.Request, ra reqAuth, agentID string) {
+	if _, ok := s.getWorkspaceAgent(ra.wsID, agentID); !ok {
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	s.mu.RLock()
+	out := make([]*AgentTrigger, 0)
+	for _, tr := range s.triggers {
+		if tr != nil && tr.WorkspaceID == ra.wsID && tr.AgentID == agentID {
+			out = append(out, cloneTrigger(tr))
+		}
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	writeJSON(w, http.StatusOK, map[string]any{"triggers": out})
+}
+
+func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	if _, ok := s.getWorkspaceAgent(ra.wsID, agentID); !ok {
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	var req struct {
+		Kind     string `json:"kind"`
+		Name     string `json:"name"`
+		CronExpr string `json:"cron_expr"`
+		Prompt   string `json:"prompt"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	nowStr := s.clock().UTC().Format(time.RFC3339)
+	tid := newCoreID("trg")
+
+	switch kind {
+	case "schedule":
+		cronExpr := strings.TrimSpace(req.CronExpr)
+		if _, err := queue.ParseCron(cronExpr); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_cron", "올바른 5필드 크론 표현식이 아니에요: "+err.Error())
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = "예약 실행 (" + cronExpr + ")"
+		}
+		tr := &AgentTrigger{
+			ID:          tid,
+			WorkspaceID: ra.wsID,
+			AgentID:     agentID,
+			Kind:        "schedule",
+			Name:        name,
+			CronExpr:    cronExpr,
+			Prompt:      strings.TrimSpace(req.Prompt),
+			Enabled:     enabled,
+			CreatedAt:   nowStr,
+		}
+		s.mu.Lock()
+		s.triggers[tid] = tr
+		_ = s.saveSnapshotLocked()
+		s.mu.Unlock()
+
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "agent_settings_changed",
+			WorkspaceID:    ra.wsID,
+			ActorKind:      "person",
+			ActorAccountID: ra.principal.AccountID,
+			TargetRefs:     []string{"agent:" + agentID, "trigger:" + tid},
+			Result:         "ok",
+		})
+		s.persistState()
+		writeJSON(w, http.StatusCreated, map[string]any{"trigger": cloneTrigger(tr)})
+
+	case "webhook":
+		var secBytes [32]byte
+		if _, err := io.ReadFull(rand.Reader, secBytes[:]); err != nil {
+			writeError(w, http.StatusInternalServerError, "secret_gen_failed", "웹훅 시크릿을 생성하지 못했어요.")
+			return
+		}
+		rawSecret := hex.EncodeToString(secBytes[:])
+		secretID := "sec-wh-" + tid
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = "외부 웹훅 트리거"
+		}
+		if s.keysClient != nil {
+			if _, err := s.keysClient.StoreSecret(r.Context(), rpc.StoreSecretReq{
+				WorkspaceID:  ra.wsID,
+				SecretID:     secretID,
+				Name:         "webhook:" + name,
+				AllowedHosts: []string{"webhook_verify"},
+				SecretValue:  rawSecret,
+			}); err != nil {
+				writeError(w, http.StatusServiceUnavailable, "secret_store_failed", "웹훅 시크릿 저장에 실패했어요.")
+				return
+			}
+		}
+		webhookPath := "/api/v1/webhooks/" + tid
+		tr := &AgentTrigger{
+			ID:          tid,
+			WorkspaceID: ra.wsID,
+			AgentID:     agentID,
+			Kind:        "webhook",
+			Name:        name,
+			Prompt:      strings.TrimSpace(req.Prompt),
+			Enabled:     enabled,
+			SecretID:    secretID,
+			WebhookPath: webhookPath,
+			WebhookURL:  webhookPath,
+			CreatedAt:   nowStr,
+		}
+		s.mu.Lock()
+		s.triggers[tid] = tr
+		if s.egressClient == nil {
+			s.triggerSecrets[tid] = rawSecret
+		}
+		_ = s.saveSnapshotLocked()
+		s.mu.Unlock()
+
+		if s.keysClient != nil {
+			_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+				EventKind:      "secret_stored",
+				WorkspaceID:    ra.wsID,
+				ActorKind:      "person",
+				ActorAccountID: ra.principal.AccountID,
+				TargetRefs:     []string{"secret_ref:" + secretID},
+				Result:         "ok",
+			})
+		}
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "agent_settings_changed",
+			WorkspaceID:    ra.wsID,
+			ActorKind:      "person",
+			ActorAccountID: ra.principal.AccountID,
+			TargetRefs:     []string{"agent:" + agentID, "trigger:" + tid},
+			Result:         "ok",
+		})
+		s.persistState()
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"trigger":        cloneTrigger(tr),
+			"webhook_url":    webhookPath,
+			"webhook_secret": rawSecret,
+		})
+
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_trigger_kind", "트리거 종류는 schedule 또는 webhook이어야 해요.")
+	}
+}
+
+func (s *Server) handleDeleteTrigger(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID, tid string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	if _, ok := s.getWorkspaceAgent(ra.wsID, agentID); !ok {
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+
+	s.mu.Lock()
+	tr, ok := s.triggers[tid]
+	if !ok || tr == nil || tr.WorkspaceID != ra.wsID || tr.AgentID != agentID {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", "트리거를 찾을 수 없어요.")
+		return
+	}
+	secretID := tr.SecretID
+	delete(s.triggers, tid)
+	delete(s.triggerSecrets, tid)
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+
+	if s.keysClient != nil && secretID != "" {
+		_ = s.keysClient.DeleteSecret(r.Context(), rpc.DeleteSecretReq{
+			WorkspaceID: ra.wsID,
+			SecretID:    secretID,
+		})
+	}
+	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+		EventKind:      "agent_settings_changed",
+		WorkspaceID:    ra.wsID,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"agent:" + agentID, "trigger:" + tid},
+		Result:         "ok",
+	})
+	s.persistState()
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "trigger_id": tid})
+}
+
+func (s *Server) handleInboundWebhook(w http.ResponseWriter, r *http.Request, tid string) {
+	tid = strings.TrimSpace(tid)
+	if tid == "" || strings.Contains(tid, "/") {
+		writeError(w, http.StatusNotFound, "not_found", "웹훅을 찾을 수 없어요.")
+		return
+	}
+
+	const maxWebhookPayload = 1 << 20 // 1 MiB (ADR-014)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookPayload+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "요청 본문을 읽을 수 없어요.")
+		return
+	}
+	if len(body) > maxWebhookPayload {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "웹훅 본문은 1MB 이하만 허용해요.")
+		return
+	}
+
+	s.mu.RLock()
+	rawTr := s.triggers[tid]
+	var tr *AgentTrigger
+	if rawTr != nil {
+		tr = cloneTrigger(rawTr)
+	}
+	localSecret := s.triggerSecrets[tid]
+	s.mu.RUnlock()
+
+	if tr == nil || tr.Kind != "webhook" || !tr.Enabled {
+		writeError(w, http.StatusNotFound, "not_found", "웹훅을 찾을 수 없어요.")
+		return
+	}
+
+	sig := strings.TrimSpace(r.Header.Get("X-DuckDuck-Signature"))
+	if sig == "" {
+		sig = strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
+	}
+	if sig == "" {
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:   "trigger_forgery_detected",
+			WorkspaceID: tr.WorkspaceID,
+			ActorKind:   "system",
+			TargetRefs:  []string{"trigger:" + tid},
+			Result:      "denied",
+		})
+		writeError(w, http.StatusUnauthorized, "invalid_signature", "웹훅 서명 헤더가 없어요.")
+		return
+	}
+
+	if s.egressClient != nil {
+		vResp, err := s.callEgressWebhookVerify(r.Context(), rpc.WebhookVerifyReq{
+			WorkspaceID: tr.WorkspaceID,
+			SecretID:    tr.SecretID,
+			Payload:     body,
+			Signature:   sig,
+		})
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "egress_unavailable", "웹훅 서명을 검증할 수 없어요.")
+			return
+		}
+		if vResp == nil || !vResp.Valid {
+			_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+				EventKind:   "trigger_forgery_detected",
+				WorkspaceID: tr.WorkspaceID,
+				ActorKind:   "system",
+				TargetRefs:  []string{"trigger:" + tid},
+				Result:      "denied",
+			})
+			writeError(w, http.StatusUnauthorized, "invalid_signature", "웹훅 서명이 일치하지 않아요.")
+			return
+		}
+	} else {
+		if !verifyLocalWebhookHMAC(localSecret, body, sig) {
+			_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+				EventKind:   "trigger_forgery_detected",
+				WorkspaceID: tr.WorkspaceID,
+				ActorKind:   "system",
+				TargetRefs:  []string{"trigger:" + tid},
+				Result:      "denied",
+			})
+			writeError(w, http.StatusUnauthorized, "invalid_signature", "웹훅 서명이 일치하지 않아요.")
+			return
+		}
+	}
+
+	ag, ok := s.getWorkspaceAgent(tr.WorkspaceID, tr.AgentID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	if ag.State != "active" {
+		writeError(w, http.StatusConflict, "agent_paused", "에이전트가 멈춰 있어 웹훅을 실행할 수 없어요.")
+		return
+	}
+	if q := s.usageMeter.CheckQuota(tr.WorkspaceID); !q.Allowed {
+		writeError(w, http.StatusTooManyRequests, "quota_exceeded", "워크스페이스 사용 한도에 도달해 새 실행을 멈췄어요.")
+		return
+	}
+
+	inputText := strings.TrimSpace(string(body))
+	if strings.TrimSpace(tr.Prompt) != "" {
+		if inputText != "" {
+			inputText = strings.TrimSpace(tr.Prompt) + "\n\n" + inputText
+		} else {
+			inputText = strings.TrimSpace(tr.Prompt)
+		}
+	}
+	if inputText == "" {
+		inputText = "웹훅 이벤트가 도착했어요."
+	}
+
+	runObj, err := s.executeTriggeredRun(r.Context(), tr, ag, "webhook", manifest.ProvenanceExternal, inputText)
+	if err != nil {
+		s.writeEngineError(w, err, "engine_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run": runObj})
+}
+
+func (s *Server) executeTriggeredRun(
+	ctx context.Context,
+	tr *AgentTrigger,
+	ag *Agent,
+	triggerKind string,
+	provenance manifest.Provenance,
+	inputText string,
+) (*Run, error) {
+	if q := s.usageMeter.CheckQuota(tr.WorkspaceID); !q.Allowed {
+		return nil, ErrWorkspaceQuotaHit
+	}
+	spec := s.buildRuntimeSpec(ctx, tr.WorkspaceID, ag, ag.LiveRevisionID, inputText)
+	startTime := s.clock().UTC()
+
+	var trigResp *rpc.TriggerRunResp
+	if s.engineClient != nil {
+		var err error
+		trigResp, err = s.callEngineTrigger(ctx, rpc.TriggerRunReq{
+			WorkspaceID:   tr.WorkspaceID,
+			AgentID:       ag.ID,
+			RevisionID:    spec.RevisionID,
+			TriggerKind:   triggerKind,
+			InputText:     inputText,
+			Provenance:    provenance,
+			IsTestRun:     false,
+			AgentSnapshot: spec,
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		trigResp = s.runLocalFallback(ctx, tr.WorkspaceID, spec, inputText, false)
+	}
+
+	endTime := s.clock().UTC()
+	runObj := mapTriggerRespToRun(tr.WorkspaceID, ag, inputText, false, startTime, endTime, trigResp)
+	switch triggerKind {
+	case "webhook":
+		runObj.TriggerLabel = "웹훅"
+	case "schedule":
+		runObj.TriggerLabel = "예약 실행"
+	}
+
+	var storedAppr *Approval
+	if trigResp.PendingApproval != nil {
+		storedAppr = approvalFromPendingRPC(tr.WorkspaceID, runObj.ID, ag.ID, ag.Name, trigResp.PendingApproval, endTime)
+		runObj.PendingApprovalID = storedAppr.ID
+	}
+
+	nowStr := endTime.Format(time.RFC3339)
+	s.mu.Lock()
+	if storedAppr != nil {
+		s.approvals[storedAppr.ID] = storedAppr
+	}
+	s.runs[runObj.ID] = runObj
+	if curAg := s.agents[ag.ID]; curAg != nil {
+		curAg.LastRunStatus = runObj.Status
+		curAg.LastRunAt = nowStr
+	}
+	if curTr := s.triggers[tr.ID]; curTr != nil && triggerKind == "webhook" {
+		curTr.LastFiredAt = nowStr
+	}
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+
+	_, _ = s.usageMeter.Record(tr.WorkspaceID, "run_count", 1)
+	if tokens := int64(trigResp.PromptTokens + trigResp.OutputTokens); tokens > 0 {
+		_, _ = s.usageMeter.Record(tr.WorkspaceID, "model_token_count", tokens)
+	}
+
+	if storedAppr != nil {
+		s.notifyRouter.Route(NotifyInput{
+			WorkspaceID:  tr.WorkspaceID,
+			AgentID:      ag.ID,
+			AgentName:    ag.Name,
+			EventKind:    "approval_request",
+			Title:        fmt.Sprintf("%s · 승인 요청", ag.Name),
+			Body:         fmt.Sprintf("%s 실행 전 확인이 필요해요.", storedAppr.ActionName),
+			TargetRef:    storedAppr.ID,
+			ApprovalID:   storedAppr.ID,
+			RunID:        runObj.ID,
+			SSEEventType: "approval_created",
+		})
+	}
+	s.notifyRouter.PublishSSE("run_updated", tr.WorkspaceID, "", map[string]any{
+		"run_id":   runObj.ID,
+		"agent_id": ag.ID,
+		"status":   runObj.Status,
+	})
+	s.persistState()
+	return cloneRun(runObj), nil
+}
+
+func verifyLocalWebhookHMAC(rawSecret string, payload []byte, signature string) bool {
+	if rawSecret == "" || strings.TrimSpace(signature) == "" {
+		return false
+	}
+	sigHex := strings.TrimSpace(signature)
+	if len(sigHex) >= 7 && strings.EqualFold(sigHex[:7], "sha256=") {
+		sigHex = sigHex[7:]
+	}
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil || len(sigBytes) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(rawSecret))
+	mac.Write(payload)
+	expected := mac.Sum(nil)
+	return hmac.Equal(expected, sigBytes)
 }
 
 // --- Internal Helpers ---
@@ -3051,13 +3993,39 @@ func (s *Server) fetchSandboxStatus(ctx context.Context) SandboxStatusDTO {
 			}
 		}
 	}
+	// F-502: Honestly report unavailable/no_isolation whenever sandboxd is unreachable or unconfigured.
 	return SandboxStatusDTO{
-		Mode:          string(rpc.IsolationDockerDevRunc),
-		Healthy:       true,
-		Label:         "local-dev-preview",
-		Detail:        "개발자 미리보기 제한 격리 모드로 동작 중이에요.",
+		Mode:          string(rpc.IsolationNone),
+		Healthy:       false,
+		Label:         "unavailable",
+		Detail:        "격리 공간을 확인할 수 없어 격리가 필요한 기능이 제한돼요.",
 		LastCheckedAt: s.clock().UTC().Format(time.RFC3339),
 	}
+}
+
+func (s *Server) sanitizeForMemoryGP8(ctx context.Context, wsID, content string) (sanitized string, allowed bool, err error) {
+	if s.guardClient == nil {
+		return content, true, nil
+	}
+	resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP8,
+		WorkspaceID: wsID,
+		Provenance:  manifest.ProvenanceOwner,
+		Content:     content,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if resp == nil {
+		return "", false, errors.New("empty guard response")
+	}
+	if resp.Verdict == rpc.VerdictBlock || resp.DataClass == manifest.DataClassC4 {
+		return resp.SanitizedText, false, nil
+	}
+	if resp.SanitizedText != "" || resp.Verdict == rpc.VerdictMask {
+		return resp.SanitizedText, true, nil
+	}
+	return content, true, nil
 }
 
 func (s *Server) fetchGuardEvents(ctx context.Context, wsID string, limit int) []GuardEventDTO {
@@ -3133,6 +4101,7 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		wsCap = ws.AutonomyCap
 	}
 	history := append([]ChatMessageRecord(nil), s.chatHistory[wsID+":"+ag.ID]...)
+	wsConns := s.copyWorkspaceConnectionsLocked(wsID)
 	s.mu.RUnlock()
 
 	if len(history) > 12 {
@@ -3176,7 +4145,7 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		RevisionNumber:    rev.RevisionNumber,
 		AutonomyLevel:     ag.AutonomyLevel,
 		WorkspaceCap:      wsCap,
-		Blocks:            blocksToRPC(rev.Blocks, s.marketSvc),
+		Blocks:            blocksToRPC(wsID, rev.Blocks, s.marketSvc, wsConns),
 		KnowledgeSnippets: kSnips,
 		MemorySnippets:    mSnips,
 		ChatHistory:       chatMsgs,
@@ -3435,4 +4404,94 @@ func guardSummaryLabel(blocks int) string {
 		return fmt.Sprintf("차단 %d건", blocks)
 	}
 	return "통과"
+}
+
+func (s *Server) copyWorkspaceConnectionsLocked(wsID string) map[string]*Connection {
+	out := make(map[string]*Connection)
+	for id, c := range s.connections {
+		if c != nil && c.WorkspaceID == wsID {
+			cp := *c
+			out[id] = &cp
+		}
+	}
+	return out
+}
+
+func approvalFromPendingRPC(wsID, runID, agentID, agentName string, pa *rpc.PendingApproval, now time.Time) *Approval {
+	if pa == nil {
+		return nil
+	}
+	id := pa.ApprovalID
+	if id == "" {
+		id = newCoreID("appr")
+	}
+	actName := pa.ToolName
+	if actName == "" {
+		actName = pa.ActionKind
+	}
+	if actName == "" {
+		actName = pa.Kind
+	}
+	createdAt := pa.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	expiresAt := ""
+	if !pa.ExpiresAt.IsZero() {
+		expiresAt = pa.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	var parsedArgs map[string]any
+	if pa.ParsedArgs != nil {
+		parsedArgs = make(map[string]any, len(pa.ParsedArgs))
+		for k, v := range pa.ParsedArgs {
+			parsedArgs[k] = v
+		}
+	}
+	return &Approval{
+		ID:                    id,
+		WorkspaceID:           wsID,
+		RunID:                 runID,
+		AgentID:               agentID,
+		AgentName:             agentName,
+		Kind:                  pa.Kind,
+		ActionName:            actName,
+		Destination:           pa.Destination,
+		Reason:                pa.Reason,
+		ParsedArgs:            parsedArgs,
+		OutboundSummary:       pa.OutboundSummary,
+		RiskLevel:             pa.RiskLevel,
+		AlwaysApproveRequired: pa.AlwaysApprove,
+		AllowedScopes:         append([]string(nil), pa.AllowedScopes...),
+		GuardRule:             pa.GuardRule,
+		GuardStage:            pa.GuardStage,
+		MaskedPreview:         pa.MaskedPreview,
+		Status:                "pending",
+		ExpiresAt:             expiresAt,
+		CreatedAt:             createdAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (s *Server) writeEngineError(w http.ResponseWriter, err error, fallbackCode string) {
+	if err == nil {
+		writeError(w, http.StatusBadGateway, fallbackCode, "엔진 처리 중 알 수 없는 오류가 발생했어요.")
+		return
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "paused"):
+		writeError(w, http.StatusConflict, "agent_paused", "에이전트가 멈춰 있어 실행할 수 없어요.")
+	case strings.Contains(low, "not found"):
+		writeError(w, http.StatusNotFound, "run_not_found", "실행 기록을 찾을 수 없어요.")
+	case strings.Contains(low, "hash mismatch") || strings.Contains(low, "args_hash"):
+		writeError(w, http.StatusConflict, "args_hash_mismatch", "승인된 인자와 실행 인자가 일치하지 않아 안전을 위해 중단했어요.")
+	case strings.Contains(low, "always-approve") || strings.Contains(low, "disallowed scope") || strings.Contains(low, "not permitted for this action"):
+		writeError(w, http.StatusBadRequest, "scope_not_allowed", "이 작업에는 요청한 허용 범위를 사용할 수 없어요.")
+	case strings.Contains(low, "guard") || strings.Contains(low, "keys"):
+		writeError(w, http.StatusServiceUnavailable, "guard_unavailable", "보안 검사 또는 키 서비스를 사용할 수 없어 안전을 위해 중단했어요.")
+	case strings.Contains(low, "invalid request") || strings.Contains(low, "edited_text") || strings.Contains(low, "unsupported resume decision"):
+		writeError(w, http.StatusBadRequest, "invalid_request", msg)
+	default:
+		writeError(w, http.StatusBadGateway, fallbackCode, msg)
+	}
 }

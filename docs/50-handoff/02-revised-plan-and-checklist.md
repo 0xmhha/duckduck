@@ -164,15 +164,15 @@ flowchart LR
 ### 4.5 Phase 6 설계 대비 구현 자동 검증 (`T-062`, `OD-172`)
 
 - [x] **실환경 통합·동시성·아키텍처 경계 자동 검증**
-  - [x] 로컬 PostgreSQL 17.10 실 DB 마이그레이션(`tools/pgverify/verify.sh` exit 0) 및 6역할 `0600` UDS 바이너리 스모크(`duckduck up --transport=uds`, 6역할 실대화 `4.19ms`) + 6역할 종단간 E2E(`internal/integration/e2e_test.go` 6/6) 통과
+  - [x] 로컬 PostgreSQL 17.10 실 DB 마이그레이션(`tools/pgverify/verify.sh` exit 0) 및 6역할 `0600` UDS 바이너리 전수 시나리오 감사(`51/51 PASS`, 재시작 영속성·F-302/F-303 웹훅·GP-9 카탈로그·긴급 정지 재개·GP-8 기억 차단 포함) + 6역할 종단간 E2E(`internal/integration/e2e_test.go` 7/7) 통과
   - [x] `go test -count=1 -race ./...` + `sdk` + `clients/go` 100% 통과 (데이터 경합 0건)
   - [x] `tools/archcheck` 6역할·계약·Apache-2.0·SQL·SPDX 경계 위반 0건 통과
-  - [x] `web/` `tsc --noEmit`, `npm run build`, Vitest `10/10` 통과
+  - [x] `web/` `tsc --noEmit`, `npm run build`, Vitest `15/15` 통과
 - [x] **보안 불변식·격리·저장소 위생 검증**
-  - [x] Docker 강화 격리(`container_runc_dev`) 및 `egress` 6종 SSRF·우회 차단, `FORCE RLS` 크로스 테넌트 접근 0건 실증
-  - [x] 위조·만료 Ed25519 가드 판정 증표 거부, 감사 사슬 변조 탐지, 백업 복원 뒤 `D-94` 삭제 장부 재적용, Secret 비노출 검증 통과
-  - [x] `betterleaks dir .` 비밀 스캔 `0 leaks found`, 공개 저장소 규칙(`project-brief.md` 4장) 및 `Apache-2.0`/`AGPL-3.0-only` 라이선스 경계 검증 통과
+  - [x] Docker 강화 격리(`container_runc_dev`, Rancher Desktop `~/.rd/bin/docker` 자동 탐색 포함) 및 `egress` 6종 SSRF·우회 차단, `FORCE RLS` 크로스 테넌트 접근 0건 실증
+  - [x] 위조·만료 Ed25519 가드 판정 증표 거부, 감사 사슬 변조 탐지, 백업 복원 뒤 `D-94` 삭제 장부 재적용, Secret 비노출 및 GP-8 자동 기억·대화 기록 무오염 검증 통과
+  - [x] `betterleaks` 비밀 스캔 `0 leaks found`, 공개 저장소 규칙(`project-brief.md` 4장) 및 `Apache-2.0`/`AGPL-3.0-only` 라이선스 경계 검증 통과
 - [x] **최종 검증 보고서 작성 및 M0 완료 판정**
-  - [x] `docs/60-verification/test-verification-master.md` 작성(M0 `R`/`QA`/`SR`/`DP`/`UC` 추적표, 스파이크 `SP-01`~`SP-08` 실측치, 자동 검증 게이트 `VG-01`~`VG-10` 결과, 발견·수정 결함 4건, 잔여 위험 및 M1/M2 인계 항목)
-  - [x] 사용자 승인 후 원격 저장소(`https://github.com/0xmhha/duckduck.git`) 초기 커밋 및 `main` 푸시 완료
+  - [x] `docs/60-verification/test-verification-master.md` 작성 및 M0 심층 하드닝 검증 결과(§7.2) 갱신
+  - [x] 사용자 승인 후 원격 저장소(`https://github.com/0xmhha/duckduck.git`) 초기 커밋(`8399291`) 푸시 및 M0 하드닝 로컬 커밋 완료
   - [ ] 첫 외부 기여 수용 전 `L-02` CLA 권리 주체 최종 확정 (`CONTRIBUTING.md` DCO 적용 및 CLA 자리표시자 배치 완료)

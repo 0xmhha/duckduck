@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState } from "react";
-import { BlocksIcon, BrainIcon, LockIcon, MessageIcon, PlusIcon, TrashIcon } from "../components/Icons";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangleIcon, BlocksIcon, BrainIcon, LockIcon, MessageIcon, PlusIcon, TrashIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
+import { ApiError, ReauthCancelledError } from "../lib/api";
 import { AUTONOMY_META, formatTime } from "../lib/format";
-import type { Agent, AutonomyLevel, BrainData, BrainDiffLine, BrainVersion } from "../lib/types";
+import type { Agent, AutonomyLevel, BrainData, BrainDiffLine, BrainDiffResponse, BrainVersion } from "../lib/types";
 
 export interface BrainEditorScreenProps {
   agent: Agent;
@@ -12,8 +13,39 @@ export interface BrainEditorScreenProps {
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
   onSaveBrain: (input: BrainData & { save_as_candidate?: boolean; note?: string }) => Promise<void>;
   onRollbackBrain: (versionNumber: number) => Promise<void>;
-  onDiffBrain: (fromVer: string, toVer: string) => Promise<BrainDiffLine[]>;
+  onDiffBrain: (fromVer: string, toVer: string) => Promise<BrainDiffResponse | BrainDiffLine[]>;
 }
+
+type BrainSectionKey = "persona" | "skills" | "policy_do" | "policy_dont" | "policy_ask_first" | "allowed_domains";
+
+const HEADING_MAP: Record<string, BrainSectionKey> = {
+  "성격과 말투": "persona",
+  persona: "persona",
+  "성격과 말투 (persona)": "persona",
+  "할 줄 아는 일": "skills",
+  skill: "skills",
+  skills: "skills",
+  "할 줄 아는 일 (skill)": "skills",
+  "해도 되는 일": "policy_do",
+  "policy do": "policy_do",
+  policy_do: "policy_do",
+  do: "policy_do",
+  "하지 말 것": "policy_dont",
+  "policy don't": "policy_dont",
+  "policy dont": "policy_dont",
+  policy_dont: "policy_dont",
+  "don't": "policy_dont",
+  dont: "policy_dont",
+  "먼저 물어볼 일": "policy_ask_first",
+  "ask first": "policy_ask_first",
+  "policy ask first": "policy_ask_first",
+  policy_ask_first: "policy_ask_first",
+  ask_first: "policy_ask_first",
+  "허용 도메인": "allowed_domains",
+  "allowed domains": "allowed_domains",
+  allowed_domains: "allowed_domains",
+  domains: "allowed_domains",
+};
 
 function serializeToRawText(data: BrainData): string {
   return [
@@ -38,24 +70,44 @@ function serializeToRawText(data: BrainData): string {
 }
 
 function parseFromRawText(raw: string, fallback: BrainData): BrainData {
-  const sections: Record<string, string[]> = {};
-  let current = "";
+  const sections: Partial<Record<BrainSectionKey, string[]>> = {};
+  let current: BrainSectionKey | null = null;
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("# ")) {
-      current = trimmed.slice(2).trim();
-      sections[current] = [];
-    } else if (current && trimmed) {
-      sections[current].push(trimmed.replace(/^-\s*/, ""));
+    const headingMatch = /^#{1,3}\s+(.+)$/.exec(line.trim());
+    if (headingMatch) {
+      const heading = headingMatch[1].trim().toLowerCase();
+      const mapped = HEADING_MAP[heading];
+      if (mapped) {
+        current = mapped;
+        sections[current] = [];
+        continue;
+      }
+    }
+    if (!current) continue;
+    if (current === "persona") {
+      // Preserve persona text verbatim (including any leading "- ") without stripping bullets
+      const trimmedRight = line.replace(/\s+$/, "");
+      if (trimmedRight !== "" || (sections.persona && sections.persona.length > 0)) {
+        sections.persona!.push(trimmedRight);
+      }
+    } else {
+      const trimmed = line.trim();
+      if (trimmed) {
+        sections[current]!.push(trimmed.replace(/^[-*]\s+/, ""));
+      }
     }
   }
+  const personaLines = sections.persona ? [...sections.persona] : undefined;
+  while (personaLines && personaLines.length > 0 && personaLines[personaLines.length - 1] === "") {
+    personaLines.pop();
+  }
   return {
-    persona: sections["성격과 말투"]?.join("\n") ?? fallback.persona,
-    skills: sections["할 줄 아는 일"] ?? fallback.skills,
-    policy_do: sections["해도 되는 일"] ?? fallback.policy_do,
-    policy_dont: sections["하지 말 것"] ?? fallback.policy_dont,
-    policy_ask_first: sections["먼저 물어볼 일"] ?? fallback.policy_ask_first,
-    allowed_domains: sections["허용 도메인"] ?? fallback.allowed_domains,
+    persona: personaLines !== undefined ? personaLines.join("\n") : fallback.persona,
+    skills: sections.skills ?? fallback.skills,
+    policy_do: sections.policy_do ?? fallback.policy_do,
+    policy_dont: sections.policy_dont ?? fallback.policy_dont,
+    policy_ask_first: sections.policy_ask_first ?? fallback.policy_ask_first,
+    allowed_domains: sections.allowed_domains ?? fallback.allowed_domains,
     autonomy_level: fallback.autonomy_level,
     raw_text: raw,
   };
@@ -63,20 +115,24 @@ function parseFromRawText(raw: string, fallback: BrainData): BrainData {
 
 interface ListEditorProps {
   id: string;
+  fieldKey: string;
   label: string;
   help: string;
   items: string[];
   placeholder: string;
+  draftsRef: React.MutableRefObject<Record<string, string>>;
   onChange: (next: string[]) => void;
 }
 
-function StringListEditor({ id, label, help, items, placeholder, onChange }: ListEditorProps) {
+function StringListEditor({ id, fieldKey, label, help, items, placeholder, draftsRef, onChange }: ListEditorProps) {
   const [draft, setDraft] = useState("");
 
-  function addItem() {
-    if (!draft.trim()) return;
-    onChange([...items, draft.trim()]);
+  function commitDraft() {
+    const val = draft.trim();
+    if (!val) return;
+    onChange([...items, val]);
     setDraft("");
+    draftsRef.current[fieldKey] = "";
   }
 
   return (
@@ -117,15 +173,19 @@ function StringListEditor({ id, label, help, items, placeholder, onChange }: Lis
           style={{ flex: 1 }}
           placeholder={placeholder}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            draftsRef.current[fieldKey] = e.target.value;
+          }}
+          onBlur={() => commitDraft()}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              addItem();
+              commitDraft();
             }
           }}
         />
-        <button type="button" className="dd-btn dd-btn--secondary" onClick={addItem}>
+        <button type="button" className="dd-btn dd-btn--secondary" onClick={commitDraft}>
           <PlusIcon size={16} /> 더하기
         </button>
       </div>
@@ -163,18 +223,26 @@ export function BrainEditorScreen({
   const [mode, setMode] = useState<"form" | "text">("form");
   const [form, setForm] = useState<BrainData>(baseBrain);
   const [rawText, setRawText] = useState(baseBrain.raw_text || serializeToRawText(baseBrain));
+  const [dirty, setDirty] = useState(false);
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const [rollingBackVer, setRollingBackVer] = useState<number | null>(null);
+  const prevAgentIdRef = useRef(agent.id);
+  const draftsRef = useRef<Record<string, string>>({});
 
   // Diff viewer state (F-212)
   const [fromVer, setFromVer] = useState(
     versions.length > 1 ? `v${versions[1].version_number}` : `v${versions[0]?.version_number ?? 1}`
   );
   const [toVer, setToVer] = useState(`v${versions[0]?.version_number ?? 1}`);
-  const [diffLines, setDiffLines] = useState<BrainDiffLine[] | null>(null);
+  const [diffResult, setDiffResult] = useState<BrainDiffResponse | null>(null);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffIntegrityFailed, setDiffIntegrityFailed] = useState(false);
   const [diffBusy, setDiffBusy] = useState(false);
 
+  // Sync from props ONLY on agent switch or when there are no unsaved edits (P1-16)
   useEffect(() => {
+    const agentChanged = prevAgentIdRef.current !== agent.id;
     const nextBase: BrainData = {
       persona: currentBrain?.persona ?? "",
       skills: currentBrain?.skills ?? [],
@@ -185,21 +253,70 @@ export function BrainEditorScreen({
       autonomy_level: currentBrain?.autonomy_level ?? agent.autonomy_level,
       raw_text: currentBrain?.raw_text,
     };
-    setForm(nextBase);
-    setRawText(nextBase.raw_text || serializeToRawText(nextBase));
-    if (versions.length > 1) {
-      setFromVer(`v${versions[1].version_number}`);
-      setToVer(`v${versions[0].version_number}`);
-    } else if (versions.length === 1) {
-      setFromVer(`v${versions[0].version_number}`);
-      setToVer(`v${versions[0].version_number}`);
+
+    if (agentChanged) {
+      prevAgentIdRef.current = agent.id;
+      setForm(nextBase);
+      setRawText(nextBase.raw_text || serializeToRawText(nextBase));
+      setDirty(false);
+      setNote("");
+      setDiffResult(null);
+      setDiffError(null);
+      setDiffIntegrityFailed(false);
+      draftsRef.current = {};
+    } else if (!dirty) {
+      setForm(nextBase);
+      setRawText(nextBase.raw_text || serializeToRawText(nextBase));
     }
-  }, [agent.id, currentBrain?.version_number, versions.length]);
+
+    if (agentChanged || !versions.some((v) => `v${v.version_number}` === fromVer) || !versions.some((v) => `v${v.version_number}` === toVer)) {
+      if (versions.length > 1) {
+        setFromVer(`v${versions[1].version_number}`);
+        setToVer(`v${versions[0].version_number}`);
+      } else if (versions.length === 1) {
+        setFromVer(`v${versions[0].version_number}`);
+        setToVer(`v${versions[0].version_number}`);
+      }
+    }
+  }, [agent.id, agent.autonomy_level, currentBrain, versions, dirty, fromVer, toVer]);
+
+  function updateForm(updater: (prev: BrainData) => BrainData) {
+    setForm((prev) => updater(prev));
+    setDirty(true);
+  }
+
+  function flushUncommittedDrafts(source: BrainData): BrainData {
+    const merged: BrainData = {
+      ...source,
+      skills: [...source.skills],
+      policy_do: [...source.policy_do],
+      policy_dont: [...source.policy_dont],
+      policy_ask_first: [...source.policy_ask_first],
+      allowed_domains: [...source.allowed_domains],
+    };
+    const keys: Array<"skills" | "policy_do" | "policy_dont" | "policy_ask_first" | "allowed_domains"> = [
+      "skills",
+      "policy_do",
+      "policy_dont",
+      "policy_ask_first",
+      "allowed_domains",
+    ];
+    for (const key of keys) {
+      const val = (draftsRef.current[key] ?? "").trim();
+      if (val) {
+        merged[key] = [...merged[key], val];
+        draftsRef.current[key] = "";
+      }
+    }
+    return merged;
+  }
 
   function switchMode(target: "form" | "text") {
     if (target === mode) return;
     if (target === "text") {
-      setRawText(serializeToRawText(form));
+      const flushed = flushUncommittedDrafts(form);
+      setForm(flushed);
+      setRawText(serializeToRawText(flushed));
     } else {
       setForm(parseFromRawText(rawText, form));
     }
@@ -209,19 +326,63 @@ export function BrainEditorScreen({
   async function handleSave(saveAsCandidate: boolean) {
     setSaving(true);
     try {
-      const payload = mode === "text" ? parseFromRawText(rawText, form) : { ...form, raw_text: serializeToRawText(form) };
+      let payload: BrainData;
+      if (mode === "text") {
+        payload = parseFromRawText(rawText, form);
+      } else {
+        const flushed = flushUncommittedDrafts(form);
+        setForm(flushed);
+        payload = { ...flushed, raw_text: serializeToRawText(flushed) };
+      }
       await onSaveBrain({ ...payload, save_as_candidate: saveAsCandidate, note: note.trim() || undefined });
       setNote("");
+      setDirty(false);
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        // Error toast is surfaced by App
+      }
     } finally {
       setSaving(false);
     }
   }
 
+  async function handleRollback(verNum: number) {
+    setRollingBackVer(verNum);
+    try {
+      await onRollbackBrain(verNum);
+      setDirty(false);
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        // Error toast is surfaced by App
+      }
+    } finally {
+      setRollingBackVer(null);
+    }
+  }
+
   async function handleRunDiff() {
     setDiffBusy(true);
+    setDiffError(null);
+    setDiffIntegrityFailed(false);
     try {
-      const lines = await onDiffBrain(fromVer, toVer);
-      setDiffLines(lines);
+      const res = await onDiffBrain(fromVer, toVer);
+      if (Array.isArray(res)) {
+        setDiffResult({
+          from_version: fromVer,
+          to_version: toVer,
+          lines: res,
+        });
+      } else {
+        setDiffResult(res);
+      }
+    } catch (err) {
+      setDiffResult(null);
+      if (err instanceof ApiError && (err.status === 409 || err.code === "brain_integrity_failed")) {
+        setDiffIntegrityFailed(true);
+        setDiffError(err.message || "뇌 버전 해시 무결성 검증에 실패했어요. 파일이 위변조되었을 수 있어요!");
+      } else {
+        setDiffError(err instanceof Error ? err.message : "버전 비교를 불러오지 못했어요.");
+      }
     } finally {
       setDiffBusy(false);
     }
@@ -282,73 +443,65 @@ export function BrainEditorScreen({
                 id="brain-persona"
                 className="dd-textarea"
                 value={form.persona}
-                onChange={(e) => setForm({ ...form, persona: e.target.value })}
+                onChange={(e) => updateForm((prev) => ({ ...prev, persona: e.target.value }))}
                 placeholder="예: 따뜻하고 담백하게 세 줄 안으로 정리해 줘요."
               />
             </div>
 
             <StringListEditor
               id="brain-skills"
+              fieldKey="skills"
               label="할 줄 아는 일 (Skill)"
               help="특정 작업을 어떤 방법으로 처리할지 적어 주세요."
               items={form.skills}
               placeholder="예: 중요한 메일 3줄 요약"
-              onChange={(skills) => setForm({ ...form, skills })}
+              draftsRef={draftsRef}
+              onChange={(skills) => updateForm((prev) => ({ ...prev, skills }))}
             />
 
             <StringListEditor
               id="brain-policy-do"
+              fieldKey="policy_do"
               label="해도 되는 일 (Policy Do)"
               help="에이전트가 꼭 지켜서 수행할 기준이에요."
               items={form.policy_do}
               placeholder="예: 거래처 메일은 꼭 알려 준다"
-              onChange={(policy_do) => setForm({ ...form, policy_do })}
+              draftsRef={draftsRef}
+              onChange={(policy_do) => updateForm((prev) => ({ ...prev, policy_do }))}
             />
 
             <StringListEditor
               id="brain-policy-dont"
+              fieldKey="policy_dont"
               label="하지 말 것 (Policy Don't)"
-              help="절대 해서는 안 되는 일이에요. 여기서 항목을 빼면 본인 재확인을 거쳐요."
+              help="에이전트가 피해야 할 행동 기준이에요. 안전 규칙 삭제는 정책 완화로 기록되며, 먼저 물어볼 일·허용 도메인·맡기는 정도 완화는 본인 재확인을 거쳐요 (OD-164)."
               items={form.policy_dont}
               placeholder="예: 첨부 파일을 바깥으로 보내지 않는다"
-              onChange={(policy_dont) => setForm({ ...form, policy_dont })}
+              draftsRef={draftsRef}
+              onChange={(policy_dont) => updateForm((prev) => ({ ...prev, policy_dont }))}
             />
 
             <StringListEditor
               id="brain-policy-ask"
+              fieldKey="policy_ask_first"
               label="먼저 물어볼 일 (Ask First)"
-              help="실행 전에 반드시 승인을 받을 행동이에요."
+              help="실행 전에 반드시 승인을 받을 행동이에요. 여기서 항목을 빼면 보호가 줄어들어 본인 재확인을 거쳐요."
               items={form.policy_ask_first}
               placeholder="예: 다른 사람에게 메일을 보낼 때"
-              onChange={(policy_ask_first) => setForm({ ...form, policy_ask_first })}
+              draftsRef={draftsRef}
+              onChange={(policy_ask_first) => updateForm((prev) => ({ ...prev, policy_ask_first }))}
             />
 
             <StringListEditor
               id="brain-domains"
+              fieldKey="allowed_domains"
               label="허용 도메인 (Allowed Domains)"
-              help="에이전트가 접속할 수 있는 외부 도메인 목록이에요."
+              help="에이전트가 접속할 수 있는 외부 도메인 목록이에요. 새 도메인을 추가하거나 허용 범위를 넓히면 본인 재확인을 거쳐요."
               items={form.allowed_domains}
               placeholder="예: mail.example.com"
-              onChange={(allowed_domains) => setForm({ ...form, allowed_domains })}
+              draftsRef={draftsRef}
+              onChange={(allowed_domains) => updateForm((prev) => ({ ...prev, allowed_domains }))}
             />
-
-            <div className="dd-field">
-              <label htmlFor="brain-autonomy" className="dd-label">
-                맡기는 정도 (Autonomy Level)
-              </label>
-              <select
-                id="brain-autonomy"
-                className="dd-select"
-                value={form.autonomy_level ?? agent.autonomy_level}
-                onChange={(e) => setForm({ ...form, autonomy_level: e.target.value as AutonomyLevel })}
-              >
-                {(["L0", "L1", "L2", "L3"] as AutonomyLevel[]).map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {AUTONOMY_META[lvl].label} — {AUTONOMY_META[lvl].description}
-                  </option>
-                ))}
-              </select>
-            </div>
           </div>
         ) : (
           <div className="dd-field">
@@ -356,17 +509,44 @@ export function BrainEditorScreen({
               뇌 전체 글 편집 (본문 글꼴)
             </label>
             <span className="dd-help">
-              양식과 같은 내용을 한 장의 글로 편집해요. 제목(# 성격과 말투 등)을 유지하면 양식과 그대로 이어져요.
+              양식과 같은 내용을 한 장의 글로 편집해요. 한국어(# 성격과 말투 등)와 영어(# Persona 등) 제목을 모두 지원해요.
             </span>
             <textarea
               id="brain-raw-text"
               className="dd-textarea"
               style={{ minHeight: 340, fontFamily: "var(--font-family-sans)" }}
               value={rawText}
-              onChange={(e) => setRawText(e.target.value)}
+              onChange={(e) => {
+                setRawText(e.target.value);
+                setDirty(true);
+              }}
             />
           </div>
         )}
+
+        {/* Autonomy Level selector shown in BOTH Form & Text modes (P1-16) */}
+        <div className="dd-field">
+          <label htmlFor="brain-autonomy" className="dd-label">
+            맡기는 정도 (Autonomy Level)
+          </label>
+          <span className="dd-help">
+            에이전트가 묻지 않고 움직일 수 있는 범위예요. 단계를 높이면(예: L1 → L2/L3) 본인 재확인을 거쳐요.
+          </span>
+          <select
+            id="brain-autonomy"
+            className="dd-select"
+            value={form.autonomy_level ?? agent.autonomy_level}
+            onChange={(e) =>
+              updateForm((prev) => ({ ...prev, autonomy_level: e.target.value as AutonomyLevel }))
+            }
+          >
+            {(["L0", "L1", "L2", "L3"] as AutonomyLevel[]).map((lvl) => (
+              <option key={lvl} value={lvl}>
+                {AUTONOMY_META[lvl].label} — {AUTONOMY_META[lvl].description}
+              </option>
+            ))}
+          </select>
+        </div>
 
         {/* Security Center Rule Override Notice (UX-P-04) */}
         <div
@@ -465,14 +645,64 @@ export function BrainEditorScreen({
           </div>
         </div>
 
-        {diffLines && (
+        {diffError && (
+          <div
+            role="alert"
+            className="dd-card dd-row"
+            style={{
+              padding: "var(--space-3) var(--space-4)",
+              background: "var(--status-danger-bg-subtle)",
+              color: "var(--status-danger-text)",
+              borderColor: "var(--status-danger-text)",
+              fontWeight: 600,
+            }}
+          >
+            <AlertTriangleIcon size={18} />
+            <span>
+              {diffIntegrityFailed ? "뇌 버전 무결성 검증 실패 (위변조 의심): " : ""}
+              {diffError}
+            </span>
+          </div>
+        )}
+
+        {diffResult && (
           <div className="dd-stack dd-stack--sm" data-testid="brain-diff-output">
-            {diffLines.length === 0 ? (
+            {(diffResult.from_hash || diffResult.to_hash) && (
+              <div className="dd-help dd-mono">
+                {diffResult.from_version} ({(diffResult.from_hash ?? "").slice(0, 12)}) → {diffResult.to_version} (
+                {(diffResult.to_hash ?? "").slice(0, 12)})
+              </div>
+            )}
+            {(diffResult.has_relaxation || (diffResult.relaxations && diffResult.relaxations.length > 0)) && (
+              <div
+                className="dd-card dd-stack dd-stack--sm"
+                style={{
+                  padding: "var(--space-3) var(--space-4)",
+                  background: "var(--status-warning-bg-subtle)",
+                  color: "var(--status-warning-text)",
+                }}
+              >
+                <div className="dd-row" style={{ gap: 8 }}>
+                  <StatusBadge variant="warning" label="보호 완화 감지됨" icon="warn" />
+                  <strong style={{ fontSize: 14 }}>
+                    이 변경에는 보안을 완화하는 항목이 포함되어 있어요.
+                  </strong>
+                </div>
+                {diffResult.relaxations && diffResult.relaxations.length > 0 && (
+                  <div className="dd-row" style={{ gap: 6 }}>
+                    {diffResult.relaxations.map((rel, idx) => (
+                      <StatusBadge key={idx} variant="danger" label={rel} icon="warn" />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {diffResult.lines.length === 0 ? (
               <p className="dd-help" style={{ margin: 0 }}>
                 두 버전 사이에 바뀐 내용이 없어요.
               </p>
             ) : (
-              diffLines.map((line, idx) => (
+              diffResult.lines.map((line, idx) => (
                 <div
                   key={idx}
                   className={`dd-diff-line ${
@@ -536,9 +766,10 @@ export function BrainEditorScreen({
                   <button
                     type="button"
                     className="dd-btn dd-btn--secondary dd-btn--sm"
-                    onClick={() => void onRollbackBrain(ver.version_number)}
+                    onClick={() => void handleRollback(ver.version_number)}
+                    disabled={rollingBackVer === ver.version_number}
                   >
-                    v{ver.version_number}로 되돌리기
+                    {rollingBackVer === ver.version_number ? "되돌리는 중..." : `v${ver.version_number}로 되돌리기`}
                   </button>
                 )}
               </div>

@@ -138,22 +138,32 @@ func (p *osProcessIO) Kill() error {
 
 // DetectStatus performs F-502 startup self-check and returns the honest 3-tier isolation status.
 func DetectStatus(devAllowRunc bool, dockerBin string) rpc.SandboxStatusResp {
+	status, _ := detectStatusAndBin(devAllowRunc, dockerBin)
+	return status
+}
+
+func detectStatusAndBin(devAllowRunc bool, dockerBin string) (rpc.SandboxStatusResp, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return DetectStatusWithRunner(ctx, devAllowRunc, dockerBin, goruntime.GOOS, osCommandRunner{})
+	return DetectStatusAndBinWithRunner(ctx, devAllowRunc, dockerBin, goruntime.GOOS, osCommandRunner{})
 }
 
 // DetectStatusWithRunner executes the F-502 startup probe using an injectable runner and OS identifier.
 func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, goos string, runner CommandRunner) rpc.SandboxStatusResp {
+	status, _ := DetectStatusAndBinWithRunner(ctx, devAllowRunc, dockerBin, goos, runner)
+	return status
+}
+
+// DetectStatusAndBinWithRunner executes the F-502 startup probe and also returns the resolved
+// Docker CLI path (including Rancher Desktop ~/.rd/bin/docker and Homebrew auto-probe fallbacks)
+// so SelectDriver passes the working binary path into the selected runtime driver.
+func DetectStatusAndBinWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, goos string, runner CommandRunner) (rpc.SandboxStatusResp, string) {
 	now := time.Now().UTC()
 	if runner == nil {
 		runner = osCommandRunner{}
 	}
-	if strings.TrimSpace(dockerBin) == "" {
-		dockerBin = "docker"
-	}
 
-	resolvedBin, err := runner.LookPath(dockerBin)
+	resolvedBin, err := resolveDockerBinary(dockerBin, runner)
 	if err != nil || resolvedBin == "" {
 		return rpc.SandboxStatusResp{
 			Mode:           rpc.IsolationNone,
@@ -161,7 +171,7 @@ func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, g
 			KernelIsolated: false,
 			WarningBanner:  NoIsolationWarningBanner,
 			CheckedAt:      now,
-		}
+		}, ""
 	}
 
 	out, err := runner.CombinedOutput(ctx, resolvedBin, "info", "--format", "{{json .Runtimes}}")
@@ -172,7 +182,7 @@ func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, g
 			KernelIsolated: false,
 			WarningBanner:  NoIsolationWarningBanner,
 			CheckedAt:      now,
-		}
+		}, ""
 	}
 
 	// Tier 1 (Production default): Linux with gVisor runsc registered in Docker runtimes.
@@ -183,7 +193,7 @@ func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, g
 			KernelIsolated: true,
 			WarningBanner:  "",
 			CheckedAt:      now,
-		}
+		}, resolvedBin
 	}
 
 	// Tier 2 (Local dev opt-in): --sandbox-dev-runc with reachable Docker daemon.
@@ -194,7 +204,7 @@ func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, g
 			KernelIsolated: false,
 			WarningBanner:  DevRuncWarningBanner,
 			CheckedAt:      now,
-		}
+		}, resolvedBin
 	}
 
 	// Tier 3 (Fail-closed honest non-isolated state).
@@ -204,7 +214,32 @@ func DetectStatusWithRunner(ctx context.Context, devAllowRunc bool, dockerBin, g
 		KernelIsolated: false,
 		WarningBanner:  NoIsolationWarningBanner,
 		CheckedAt:      now,
+	}, resolvedBin
+}
+
+func resolveDockerBinary(dockerBin string, runner CommandRunner) (string, error) {
+	explicit := strings.TrimSpace(dockerBin)
+	if explicit != "" && explicit != "docker" {
+		return runner.LookPath(explicit)
 	}
+	if p, err := runner.LookPath("docker"); err == nil && p != "" {
+		return p, nil
+	}
+	candidates := make([]string, 0, 4)
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".rd", "bin", "docker"))
+	}
+	candidates = append(candidates,
+		"/opt/homebrew/bin/docker",
+		"/usr/local/bin/docker",
+		"/usr/bin/docker",
+	)
+	for _, cand := range candidates {
+		if p, err := runner.LookPath(cand); err == nil && p != "" {
+			return p, nil
+		}
+	}
+	return "", exec.ErrNotFound
 }
 
 func hasRunscRuntime(dockerInfoJSON []byte) bool {
@@ -220,10 +255,14 @@ func hasRunscRuntime(dockerInfoJSON []byte) bool {
 	return strings.Contains(string(trimmed), `"runsc"`)
 }
 
-// SelectDriver detects isolation capabilities and constructs the matching SandboxRuntime driver.
+// SelectDriver detects isolation capabilities and constructs the matching SandboxRuntime driver,
+// preserving the exact resolved Docker CLI path (e.g. ~/.rd/bin/docker).
 func SelectDriver(devAllowRunc bool, dockerBin string) (SandboxRuntime, rpc.SandboxStatusResp) {
-	status := DetectStatus(devAllowRunc, dockerBin)
-	return NewDriverFromStatus(status, dockerBin, nil), status
+	status, resolvedBin := detectStatusAndBin(devAllowRunc, dockerBin)
+	if resolvedBin == "" {
+		resolvedBin = dockerBin
+	}
+	return NewDriverFromStatus(status, resolvedBin, nil), status
 }
 
 // NewDriverFromStatus instantiates the SandboxRuntime corresponding to a detected SandboxStatusResp.
@@ -473,10 +512,21 @@ func (d *dockerDriverBase) MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rp
 		return nil, ErrExecTimeout
 	}
 
-	// Close stdin to signal clean shutdown to the disposable MCP container.
+	// Close stdin to signal clean shutdown to the disposable MCP container;
+	// wait briefly for graceful exit before escalating to Kill + forceRemove.
 	_ = proc.Stdin().Close()
-	_ = proc.Kill()
-	_ = proc.Wait()
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = proc.Wait()
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(200 * time.Millisecond):
+		_ = proc.Kill()
+		d.forceRemoveContainer(cName)
+		<-waitDone
+	}
 	<-stderrDone
 
 	if outcome.err != nil {
