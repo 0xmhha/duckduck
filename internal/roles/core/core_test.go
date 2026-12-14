@@ -2309,3 +2309,165 @@ func TestDecideApprovalEditChainedAlwaysAndEngineHooks(t *testing.T) {
 		t.Fatalf("expected RevokePluginAndEnforce to invalidate plugin on engine, got %q", invID)
 	}
 }
+
+// 15. Snapshot Key & Data-Dir Reset Safety (prevents orphaned core_state.enc on live reset
+//     and refuses to overwrite missing/corrupted core_state.key fail-closed).
+func TestSnapshotKeyLifecycleAndResetSafety(t *testing.T) {
+	kb, err := serviceauth.GenerateDevKeyBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+
+	t.Run("LiveDataDirWipeDoesNotLeaveOrphanedSnapshotOnClose", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "core")
+		srv1, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if err != nil {
+			t.Fatalf("NewServer #1: %v", err)
+		}
+		cli1 := &apiClient{t: t, handler: srv1.Handler()}
+		rec := cli1.do(http.MethodPost, "/api/v1/setup", map[string]any{
+			"email": "reset@duckduck.local", "password": "StrongPass!2026", "display_name": "Reset", "workspace_name": "ResetWS", "preview_ack": true,
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("setup expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		// Simulate operator wiping dataDir while srv1 is still running, then pressing Ctrl+C (Close).
+		if err := os.RemoveAll(dataDir); err != nil {
+			t.Fatalf("RemoveAll dataDir: %v", err)
+		}
+		if err := srv1.Close(context.Background()); err != nil {
+			t.Fatalf("srv1.Close: %v", err)
+		}
+		// Close() MUST NOT recreate an orphaned core_state.enc without core_state.key!
+		if _, err := os.Stat(filepath.Join(dataDir, "core_state.enc")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no orphaned core_state.enc after wiping dataDir before Close, stat err=%v", err)
+		}
+
+		// Restarting on the wiped dataDir boots cleanly into fresh setup mode!
+		srv2, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if err != nil {
+			t.Fatalf("NewServer #2 after clean wipe should succeed, got: %v", err)
+		}
+		defer func() { _ = srv2.Close(context.Background()) }()
+
+		cli2 := &apiClient{t: t, handler: srv2.Handler()}
+		rec2 := cli2.do(http.MethodGet, "/api/v1/bootstrap", nil, nil)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("bootstrap on fresh server expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+		}
+		var boot core.BootstrapResponse
+		decodeBody(t, rec2, &boot)
+		if boot.Initialized {
+			t.Fatal("expected Initialized=false after dataDir wipe")
+		}
+	})
+
+	t.Run("OrphanedSnapshotWithoutKeyFailsClosedWithoutCreatingKey", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "core")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dataDir, "core_state.enc")
+		keyPath := filepath.Join(dataDir, "core_state.key")
+		if err := os.WriteFile(statePath, []byte("orphaned-ciphertext"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if !errors.Is(err, core.ErrSnapshotKeyMissing) {
+			t.Fatalf("expected ErrSnapshotKeyMissing when core_state.enc exists without key, got: %v", err)
+		}
+		if _, statErr := os.Stat(keyPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("NewServer must NOT create a mismatched random key file on failure, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("CorruptedKeyFileFailsClosedWithoutOverwriting", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "core")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(dataDir, "core_state.key")
+		corruptBytes := []byte("too-short-key")
+		if err := os.WriteFile(keyPath, corruptBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if !errors.Is(err, core.ErrSnapshotKeyInvalid) {
+			t.Fatalf("expected ErrSnapshotKeyInvalid on truncated key file, got: %v", err)
+		}
+		got, readErr := os.ReadFile(keyPath)
+		if readErr != nil || !bytes.Equal(got, corruptBytes) {
+			t.Fatalf("corrupted key file must not be silently overwritten: readErr=%v got=%q", readErr, string(got))
+		}
+	})
+
+	t.Run("ReplacedKeyOnDiskPreventsStaleInstanceOverwrite", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "core")
+		srvOld, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if err != nil {
+			t.Fatalf("NewServer old: %v", err)
+		}
+		// Wipe and immediately start a brand-new instance on the same dataDir (new key + new state).
+		if err := os.RemoveAll(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		srvNew, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if err != nil {
+			t.Fatalf("NewServer new: %v", err)
+		}
+		cliNew := &apiClient{t: t, handler: srvNew.Handler()}
+		rec := cliNew.do(http.MethodPost, "/api/v1/setup", map[string]any{
+			"email": "new@duckduck.local", "password": "StrongPass!2026", "display_name": "New", "workspace_name": "NewWS", "preview_ack": true,
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("new setup expected 200, got %d", rec.Code)
+		}
+		if err := srvNew.Close(context.Background()); err != nil {
+			t.Fatalf("srvNew.Close: %v", err)
+		}
+
+		// Now the stale old process closes -> MUST NOT overwrite srvNew's core_state.enc!
+		if err := srvOld.Close(context.Background()); err != nil {
+			t.Fatalf("srvOld.Close: %v", err)
+		}
+
+		// Re-opening dataDir MUST cleanly decrypt srvNew's snapshot!
+		srvVerify, err := core.NewServer(core.Config{
+			Identity: coreID,
+			DataDir:  dataDir,
+		})
+		if err != nil {
+			t.Fatalf("NewServer verify failed (stale process corrupted snapshot!): %v", err)
+		}
+		defer func() { _ = srvVerify.Close(context.Background()) }()
+		cliVerify := &apiClient{t: t, handler: srvVerify.Handler()}
+		recLogin := cliVerify.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
+			"email": "new@duckduck.local", "password": "StrongPass!2026",
+		}, nil)
+		if recLogin.Code != http.StatusOK {
+			t.Fatalf("expected srvNew account intact after stale Close, got %d: %s", recLogin.Code, recLogin.Body.String())
+		}
+	})
+}
