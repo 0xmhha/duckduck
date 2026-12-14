@@ -1,0 +1,2358 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Package engine implements DuckDuck's isolated engine role:
+// CP-19 (Brain Assembler), CP-20 (Trigger Intake), CP-21 (Durable 9-Stage Run Executor),
+// CP-22 (Action Verdict & Approval Engine), CP-27 (Plugin Execution Host), and CP-36 (Context Packing).
+//
+// Security invariants:
+//   - Communicates exclusively over authenticated UDS RPC (serviceauth.UDSClient).
+//   - Never opens external network connections directly (ADR-014).
+//   - Never unwraps Run keys or accesses raw secrets (ADR-015, OD-156).
+//   - Fails closed when guard, keys, or plugin verification is unavailable (QA-02, QA-13).
+//   - Always invokes guard.run_end and keys.DestroyRunKey upon terminal Run states (QA-19).
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	keysengine "github.com/0xmhha/duckduck/internal/contracts/keysclient/engine"
+	"github.com/0xmhha/duckduck/internal/contracts/rpc"
+	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/roles/engine/internal/approval"
+	"github.com/0xmhha/duckduck/internal/roles/engine/internal/assembler"
+	"github.com/0xmhha/duckduck/internal/roles/engine/internal/ctxpack"
+	"github.com/0xmhha/duckduck/internal/roles/engine/internal/pluginhost"
+	"github.com/0xmhha/duckduck/sdk/manifest"
+)
+
+// Engine HTTP-over-UDS routes & peer RPC paths.
+const (
+	RouteRunTrigger       = "/engine/v1/run/trigger"
+	RouteRunResume        = "/engine/v1/run/resume"
+	RouteRunEmergencyStop = "/engine/v1/run/emergency-stop"
+	RouteRunTest          = "/engine/v1/run/test"
+	RouteRunCompare       = "/engine/v1/run/compare"
+	RouteRunStatus        = "/engine/v1/run/status"
+	RouteHealthz          = "/healthz"
+
+	PathGuardCheck     = "/guard/v1/check"
+	PathGuardRestore   = "/guard/v1/restore"
+	PathGuardRunEnd    = "/guard/v1/run-end"
+	PathEgressModel    = "/egress/v1/model/call"
+	PathSandboxCleanup = "/sandbox/v1/cleanup"
+	PathCoreAudit      = "/internal/v1/audit/append"
+
+	ActionRunTrigger       = "run.trigger"
+	ActionRunResume        = "run.resume"
+	ActionRunEmergencyStop = "run.emergency_stop"
+	ActionRunTest          = "run.test"
+	ActionRunCompare       = "run.compare"
+	ActionRunStatus        = "run.status"
+
+	ActionGuardCheck     = "guard.check"
+	ActionGuardRestore   = "guard.restore"
+	ActionGuardRunEnd    = "guard.run_end"
+	ActionEgressModel    = "model.call"
+	ActionSandboxCleanup = "sandbox.cleanup"
+	ActionCoreAudit      = "audit.append"
+
+	StatusQueued          = "queued"
+	StatusRunning         = "running"
+	StatusWaitingApproval = "waiting_approval"
+	StatusBlocked         = "blocked"
+	StatusCompleted       = "completed"
+	StatusFailed          = "failed"
+	StatusStopped         = "stopped"
+	StatusExpired         = "expired"
+
+	DefaultMaxThinkIterations = 8
+	DefaultApprovalTTL        = 15 * time.Minute
+	DefaultBlockChoiceTTL     = 1 * time.Hour
+	cleanupTimeout            = 5 * time.Second
+)
+
+var (
+	ErrInvalidRequest    = errors.New("engine: invalid request")
+	ErrGuardUnavailable  = errors.New("engine: guard service unavailable (fail-closed, QA-02)")
+	ErrKeysUnavailable   = errors.New("engine: keys service unavailable (fail-closed)")
+	ErrEgressUnavailable = errors.New("engine: egress service unavailable")
+	ErrAgentPaused       = errors.New("engine: agent is paused")
+	ErrRunNotFound       = errors.New("engine: run not found")
+	ErrRunNotPaused      = errors.New("engine: run is not paused for approval or block choice")
+	ErrApprovalMismatch  = errors.New("engine: approval_id does not match pending request")
+	ErrUnknownTool       = errors.New("engine: requested tool is not enabled on this agent revision")
+	ErrUnknownDecision   = errors.New("engine: unsupported resume decision")
+	ErrMaxIterations     = errors.New("engine: maximum think-act iterations exceeded")
+)
+
+// CompareRunReq runs two agent revisions in dry-run mode on identical input
+// for blind A/B comparison (F-151).
+type CompareRunReq struct {
+	WorkspaceID    string                `json:"workspace_id"`
+	AgentID        string                `json:"agent_id"`
+	InputText      string                `json:"input_text"`
+	Provenance     manifest.Provenance   `json:"provenance"`
+	ActorAccountID string                `json:"actor_account_id,omitempty"`
+	RevisionA      *rpc.AgentRuntimeSpec `json:"revision_a"`
+	RevisionB      *rpc.AgentRuntimeSpec `json:"revision_b"`
+}
+
+// BlindCandidate represents one blinded dry-run output in a CompareRunResp.
+type BlindCandidate struct {
+	Label        string           `json:"label"` // "A" or "B"
+	ResponseText string           `json:"response_text"`
+	Status       string           `json:"status"`
+	LatencyMs    int64            `json:"latency_ms"`
+	PromptTokens int              `json:"prompt_tokens"`
+	OutputTokens int              `json:"output_tokens"`
+	GuardBlocks  int              `json:"guard_blocks"`
+	Steps        []rpc.StepRecord `json:"steps"`
+}
+
+// CompareRunResp returns randomized blind A/B outputs plus a reveal mapping (F-151).
+type CompareRunResp struct {
+	ComparisonID string            `json:"comparison_id"`
+	Candidates   []BlindCandidate  `json:"candidates"`
+	Reveal       map[string]string `json:"reveal"` // "A"/"B" -> revision_id
+}
+
+// RunStatusReq queries the current status of a Run by WorkspaceID and RunID.
+type RunStatusReq struct {
+	WorkspaceID string `json:"workspace_id"`
+	RunID       string `json:"run_id"`
+}
+
+// Config configures the isolated engine HTTP-over-UDS server and its peer clients.
+type Config struct {
+	Identity           *serviceauth.Identity
+	KeysClient         *keysengine.Client
+	GuardClient        *serviceauth.UDSClient
+	EgressClient       *serviceauth.UDSClient
+	SandboxdClient     *serviceauth.UDSClient
+	CoreClient         *serviceauth.UDSClient
+	MaxThinkIterations int
+	CharBudget         int
+	ApprovalTTL        time.Duration
+	BlockChoiceTTL     time.Duration
+	PluginCacheTTL     time.Duration
+	CustomProofVerify  pluginhost.ProofVerifyFunc
+	Now                func() time.Time
+}
+
+type activeRunHandle struct {
+	workspaceID string
+	agentID     string
+	cancel      context.CancelFunc
+}
+
+type blockPauseContext struct {
+	gp         rpc.GuardPoint
+	stage      string
+	maskedText string
+	rawText    string
+	modelBlock *rpc.RuntimeBlock
+	toolCall   *rpc.PlannedToolCall
+	toolBlock  *rpc.RuntimeBlock
+	gp4Proof   *rpc.VerdictProof
+}
+
+type runState struct {
+	mu                sync.Mutex
+	runID             string
+	workspaceID       string
+	agentID           string
+	triggerKind       string
+	actorAccountID    string
+	isTestRun         bool
+	provenance        manifest.Provenance
+	spec              *rpc.AgentRuntimeSpec
+	status            string
+	responseText      string
+	steps             []rpc.StepRecord
+	stepSeq           int
+	pendingApproval   *rpc.PendingApproval
+	guardBlocks       int
+	startedAt         time.Time
+	finishedAt        time.Time
+	promptTokens      int
+	outputTokens      int
+	externalReadMark  bool
+	sensitiveReadMark bool
+	memoryCandidates  []string
+	sandboxUsed       bool
+	runKeyCreated     bool
+	cleanedUp         bool
+
+	// Checkpoint state for paused runs (waiting_approval / blocked, QA-06).
+	messages          []rpc.ChatMessage
+	iteration         int
+	pendingCalls      []rpc.PlannedToolCall
+	pendingBlock      rpc.RuntimeBlock
+	pendingActionKind manifest.ActionKind
+	pendingHost       string
+	pendingDest       string
+	pendingGP4Proof   *rpc.VerdictProof
+	blockPause        *blockPauseContext
+}
+
+// Server is DuckDuck's isolated engine role server (CP-19..CP-22, CP-27, CP-36).
+type Server struct {
+	id         *serviceauth.Identity
+	keys       *keysengine.Client
+	guard      *serviceauth.UDSClient
+	egress     *serviceauth.UDSClient
+	sandboxd   *serviceauth.UDSClient
+	core       *serviceauth.UDSClient
+	pluginHost *pluginhost.Host
+	grants     *approval.GrantStore
+
+	maxIter        int
+	charBudget     int
+	approvalTTL    time.Duration
+	blockChoiceTTL time.Duration
+	nowFn          func() time.Time
+
+	mu            sync.RWMutex
+	pausedAgents  map[string]string
+	activeCancels map[string]*activeRunHandle
+	runs          map[string]*runState
+}
+
+// NewServer constructs a configured engine Server.
+func NewServer(cfg Config) (*Server, error) {
+	if cfg.Identity == nil {
+		return nil, fmt.Errorf("%w: Identity is required", ErrInvalidRequest)
+	}
+	maxIter := cfg.MaxThinkIterations
+	if maxIter <= 0 {
+		maxIter = DefaultMaxThinkIterations
+	}
+	charBudget := cfg.CharBudget
+	if charBudget <= 0 {
+		charBudget = ctxpack.DefaultCharBudget
+	}
+	approvalTTL := cfg.ApprovalTTL
+	if approvalTTL <= 0 {
+		approvalTTL = DefaultApprovalTTL
+	}
+	blockTTL := cfg.BlockChoiceTTL
+	if blockTTL <= 0 {
+		blockTTL = DefaultBlockChoiceTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	ph := pluginhost.New(pluginhost.Config{
+		EgressClient:    cfg.EgressClient,
+		SandboxdClient:  cfg.SandboxdClient,
+		CoreClient:      cfg.CoreClient,
+		KeysClient:      cfg.KeysClient,
+		VerifyCacheTTL:  cfg.PluginCacheTTL,
+		Now:             nowFn,
+		CustomProofFunc: cfg.CustomProofVerify,
+	})
+
+	return &Server{
+		id:             cfg.Identity,
+		keys:           cfg.KeysClient,
+		guard:          cfg.GuardClient,
+		egress:         cfg.EgressClient,
+		sandboxd:       cfg.SandboxdClient,
+		core:           cfg.CoreClient,
+		pluginHost:     ph,
+		grants:         approval.NewGrantStore(),
+		maxIter:        maxIter,
+		charBudget:     charBudget,
+		approvalTTL:    approvalTTL,
+		blockChoiceTTL: blockTTL,
+		nowFn:          nowFn,
+		pausedAgents:   make(map[string]string),
+		activeCancels:  make(map[string]*activeRunHandle),
+		runs:           make(map[string]*runState),
+	}, nil
+}
+
+// GrantStore returns the engine's approval grant store (site_until, this_run, approved_recipients).
+func (s *Server) GrantStore() *approval.GrantStore {
+	return s.grants
+}
+
+// InvalidatePluginCache evicts cached core plugin-check verdicts for pluginID (OD-160).
+func (s *Server) InvalidatePluginCache(pluginID string) {
+	s.pluginHost.InvalidatePlugin(pluginID)
+}
+
+// LiftAgentPause clears an emergency-stop pause for (workspaceID, agentID).
+func (s *Server) LiftAgentPause(workspaceID, agentID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pausedAgents, pauseKey(workspaceID, agentID))
+}
+
+// Handler returns the HTTP handler exposing all F-828 authenticated engine routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(RouteRunTrigger, serviceauth.RequireCaller(s.id, ActionRunTrigger, http.HandlerFunc(s.handleTrigger)))
+	mux.Handle(RouteRunResume, serviceauth.RequireCaller(s.id, ActionRunResume, http.HandlerFunc(s.handleResume)))
+	mux.Handle(RouteRunEmergencyStop, serviceauth.RequireCaller(s.id, ActionRunEmergencyStop, http.HandlerFunc(s.handleEmergencyStop)))
+	mux.Handle(RouteRunTest, serviceauth.RequireCaller(s.id, ActionRunTest, http.HandlerFunc(s.handleTestRun)))
+	mux.Handle(RouteRunCompare, serviceauth.RequireCaller(s.id, ActionRunCompare, http.HandlerFunc(s.handleCompare)))
+	mux.Handle(RouteRunStatus, serviceauth.RequireCaller(s.id, ActionRunStatus, http.HandlerFunc(s.handleStatus)))
+	mux.HandleFunc(RouteHealthz, s.handleHealthz)
+	return mux
+}
+
+// ListenAndServeUDS binds a 0600-permissioned Unix Domain Socket and serves until ctx is cancelled.
+func (s *Server) ListenAndServeUDS(ctx context.Context, socketPath string) error {
+	ln, err := serviceauth.ListenUDS(socketPath)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return <-errCh
+	case err := <-errCh:
+		return err
+	}
+}
+
+// --- HTTP Handlers ---
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "role": string(serviceauth.RoleEngine)})
+}
+
+func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.TriggerRunReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.TriggerRun(r.Context(), req)
+	if err != nil {
+		writeRunError(w, resp, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleTestRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.TriggerRunReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.TestRun(r.Context(), req)
+	if err != nil {
+		writeRunError(w, resp, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.ResumeRunReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.ResumeRun(r.Context(), req)
+	if err != nil {
+		writeRunError(w, resp, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleEmergencyStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.EmergencyStopReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.EmergencyStop(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req CompareRunReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.CompareRuns(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrInvalidRequest) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, ErrGuardUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	var req RunStatusReq
+	switch r.Method {
+	case http.MethodGet:
+		req.WorkspaceID = r.URL.Query().Get("workspace_id")
+		req.RunID = r.URL.Query().Get("run_id")
+	case http.MethodPost:
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	resp, err := s.GetRunStatus(r.Context(), req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrRunNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Core Engine Operations ---
+
+// TestRun executes a Run strictly in dry-run Test Mode (OD-43):
+// ALL write Actions are simulated with zero external side effects, while reads
+// still execute through Guard.
+func (s *Server) TestRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.TriggerRunResp, error) {
+	req.IsTestRun = true
+	return s.TriggerRun(ctx, req)
+}
+
+// CompareRuns executes two agent revisions on identical input in dry-run mode
+// and returns randomized blind A/B outputs (F-151).
+func (s *Server) CompareRuns(ctx context.Context, req CompareRunReq) (*CompareRunResp, error) {
+	if req.WorkspaceID == "" || req.AgentID == "" || req.RevisionA == nil || req.RevisionB == nil {
+		return nil, fmt.Errorf("%w: workspace_id, agent_id, revision_a, and revision_b are required", ErrInvalidRequest)
+	}
+	prov := req.Provenance
+	if prov == "" {
+		prov = manifest.ProvenanceOwner
+	}
+
+	reqA := rpc.TriggerRunReq{
+		WorkspaceID:    req.WorkspaceID,
+		AgentID:        req.AgentID,
+		RevisionID:     req.RevisionA.RevisionID,
+		TriggerKind:    "user_request",
+		InputText:      req.InputText,
+		Provenance:     prov,
+		IsTestRun:      true,
+		ActorAccountID: req.ActorAccountID,
+		AgentSnapshot:  req.RevisionA,
+	}
+	reqB := rpc.TriggerRunReq{
+		WorkspaceID:    req.WorkspaceID,
+		AgentID:        req.AgentID,
+		RevisionID:     req.RevisionB.RevisionID,
+		TriggerKind:    "user_request",
+		InputText:      req.InputText,
+		Provenance:     prov,
+		IsTestRun:      true,
+		ActorAccountID: req.ActorAccountID,
+		AgentSnapshot:  req.RevisionB,
+	}
+
+	type runOut struct {
+		revID string
+		resp  *rpc.TriggerRunResp
+		err   error
+	}
+	chA := make(chan runOut, 1)
+	chB := make(chan runOut, 1)
+	go func() {
+		r, err := s.TriggerRun(ctx, reqA)
+		chA <- runOut{revID: req.RevisionA.RevisionID, resp: r, err: err}
+	}()
+	go func() {
+		r, err := s.TriggerRun(ctx, reqB)
+		chB <- runOut{revID: req.RevisionB.RevisionID, resp: r, err: err}
+	}()
+
+	outA := <-chA
+	outB := <-chB
+	if outA.err != nil {
+		return nil, outA.err
+	}
+	if outB.err != nil {
+		return nil, outB.err
+	}
+
+	// Cryptographically randomize A/B assignment for blind evaluation (F-151).
+	var randByte [1]byte
+	_, _ = rand.Read(randByte[:])
+	swapped := (randByte[0] & 1) == 1
+
+	first, second := outA, outB
+	if swapped {
+		first, second = outB, outA
+	}
+
+	return &CompareRunResp{
+		ComparisonID: "cmp_" + randomID(),
+		Candidates: []BlindCandidate{
+			{
+				Label:        "A",
+				ResponseText: first.resp.ResponseText,
+				Status:       first.resp.Status,
+				LatencyMs:    first.resp.LatencyMs,
+				PromptTokens: first.resp.PromptTokens,
+				OutputTokens: first.resp.OutputTokens,
+				GuardBlocks:  first.resp.GuardBlocks,
+				Steps:        first.resp.Steps,
+			},
+			{
+				Label:        "B",
+				ResponseText: second.resp.ResponseText,
+				Status:       second.resp.Status,
+				LatencyMs:    second.resp.LatencyMs,
+				PromptTokens: second.resp.PromptTokens,
+				OutputTokens: second.resp.OutputTokens,
+				GuardBlocks:  second.resp.GuardBlocks,
+				Steps:        second.resp.Steps,
+			},
+		},
+		Reveal: map[string]string{
+			"A": first.revID,
+			"B": second.revID,
+		},
+	}, nil
+}
+
+// GetRunStatus returns the current snapshot of a Run.
+func (s *Server) GetRunStatus(_ context.Context, req RunStatusReq) (*rpc.TriggerRunResp, error) {
+	if req.RunID == "" {
+		return nil, fmt.Errorf("%w: run_id is required", ErrInvalidRequest)
+	}
+	s.mu.RLock()
+	st, ok := s.runs[req.RunID]
+	s.mu.RUnlock()
+	if !ok || (req.WorkspaceID != "" && st.workspaceID != req.WorkspaceID) {
+		return nil, ErrRunNotFound
+	}
+	return s.snapshot(st), nil
+}
+
+// EmergencyStop pauses the target agent (or whole workspace if agent_id is empty)
+// and immediately cancels all active Run contexts and pending paused runs (< 100ms, QA-07).
+func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*rpc.EmergencyStopResp, error) {
+	if req.WorkspaceID == "" {
+		return nil, fmt.Errorf("%w: workspace_id is required", ErrInvalidRequest)
+	}
+	now := s.nowFn()
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "emergency_stop"
+	}
+
+	var cancels []context.CancelFunc
+	var pausedToStop []*runState
+
+	// Step 1: Mark paused FIRST (0 new runs accepted) & collect active/paused runs.
+	s.mu.Lock()
+	if req.AgentID == "" {
+		s.pausedAgents[pauseKey(req.WorkspaceID, "*")] = reason
+	} else {
+		s.pausedAgents[pauseKey(req.WorkspaceID, req.AgentID)] = reason
+	}
+	for _, h := range s.activeCancels {
+		if h.workspaceID == req.WorkspaceID && (req.AgentID == "" || h.agentID == req.AgentID) {
+			cancels = append(cancels, h.cancel)
+		}
+	}
+	for _, st := range s.runs {
+		if st.workspaceID == req.WorkspaceID && (req.AgentID == "" || st.agentID == req.AgentID) {
+			pausedToStop = append(pausedToStop, st)
+		}
+	}
+	s.mu.Unlock()
+
+	// Step 2: Cancel all active in-flight run contexts immediately (sub-millisecond).
+	stopped := 0
+	for _, cancel := range cancels {
+		cancel()
+		stopped++
+	}
+
+	// Step 3: Transition any waiting_approval / blocked runs to stopped & release their Run keys.
+	for _, st := range pausedToStop {
+		st.mu.Lock()
+		isWaiting := st.status == StatusWaitingApproval || st.status == StatusBlocked || st.status == StatusQueued
+		if isWaiting {
+			st.status = StatusStopped
+			st.finishedAt = now
+			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
+				st.pendingApproval.Status = "cancelled"
+			}
+			st.appendStepLocked("record", "skipped", "stopped by emergency stop: "+reason, "", false, now, now)
+			stopped++
+		}
+		st.mu.Unlock()
+		if isWaiting {
+			s.cleanupTerminalRun(st)
+		}
+	}
+
+	// Best-effort audit record (must not block emergency stop responsiveness).
+	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
+		WorkspaceID: req.WorkspaceID,
+		ChainScope:  "workspace",
+		EventKind:   "run.emergency_stop",
+		ActorKind:   "role",
+		TargetRefs:  []string{req.AgentID},
+		Result:      "ok",
+	})
+
+	return &rpc.EmergencyStopResp{
+		StoppedRuns: stopped,
+		StoppedAt:   now,
+	}, nil
+}
+
+// TriggerRun executes the full 9-stage DuckDuck Flow:
+// Trigger -> Intake Guard (GP-1) -> Context (GP-2) -> Think (GP-3) ->
+// Action Guard (GP-4) -> Act (GP-5/Sandbox) -> Result (GP-6) -> Respond (GP-7) -> Record (GP-8).
+func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.TriggerRunResp, error) {
+	if req.WorkspaceID == "" || req.AgentID == "" || req.AgentSnapshot == nil {
+		return nil, fmt.Errorf("%w: workspace_id, agent_id, and agent_snapshot are required", ErrInvalidRequest)
+	}
+	if s.isAgentPaused(req.WorkspaceID, req.AgentID) {
+		return nil, ErrAgentPaused
+	}
+
+	now := s.nowFn()
+	runID := "run_" + randomID()
+	triggerKind := strings.TrimSpace(req.TriggerKind)
+	if triggerKind == "" {
+		triggerKind = "user_request"
+	}
+
+	// Enforce provenance boundary (TH-41, OD-09): webhook & watch are ALWAYS external.
+	prov := req.Provenance
+	if triggerKind == "webhook" || triggerKind == "condition_watch" || triggerKind == "watch" {
+		prov = manifest.ProvenanceExternal
+	} else if !prov.Valid() {
+		prov = manifest.ProvenanceExternal
+	}
+
+	st := &runState{
+		runID:            runID,
+		workspaceID:      req.WorkspaceID,
+		agentID:          req.AgentID,
+		triggerKind:      triggerKind,
+		actorAccountID:   req.ActorAccountID,
+		isTestRun:        req.IsTestRun,
+		provenance:       prov,
+		spec:             req.AgentSnapshot,
+		status:           StatusRunning,
+		startedAt:        now,
+		externalReadMark: prov == manifest.ProvenanceExternal,
+	}
+
+	s.mu.Lock()
+	s.runs[runID] = st
+	s.mu.Unlock()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.registerActiveRun(runID, req.WorkspaceID, req.AgentID, cancel)
+	defer func() {
+		cancel()
+		s.unregisterActiveRun(runID)
+		st.mu.Lock()
+		term := isTerminalStatus(st.status)
+		if term && st.finishedAt.IsZero() {
+			st.finishedAt = s.nowFn()
+		}
+		st.mu.Unlock()
+		if term {
+			s.cleanupTerminalRun(st)
+		}
+	}()
+
+	// --- Stage 1: Trigger (CP-20) ---
+	stage1Start := s.nowFn()
+	// OD-07: automated triggers cannot wake an L0 agent.
+	if triggerKind != "user_request" && !req.IsTestRun {
+		eff := approval.EffectiveAutonomy(req.AgentSnapshot.AutonomyLevel, req.AgentSnapshot.WorkspaceCap, req.AgentSnapshot.AutonomyLevel)
+		if eff == manifest.AutonomyL0 {
+			st.mu.Lock()
+			st.status = StatusStopped
+			st.appendStepLocked("trigger", "skipped", "automated trigger rejected at L0 autonomy (OD-07)", "", false, stage1Start, s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
+	}
+
+	// Create ephemeral Run Key via keys role (OD-156: engine never unwraps Run keys!).
+	if s.keys == nil {
+		st.mu.Lock()
+		st.status = StatusFailed
+		st.appendStepLocked("trigger", "failed", "keys client unavailable", "", false, stage1Start, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), ErrKeysUnavailable
+	}
+	if _, err := s.keys.CreateRunKey(runCtx, runID); err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepLocked("trigger", "failed", "create run key failed: "+err.Error(), "", false, stage1Start, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), fmt.Errorf("%w: %v", ErrKeysUnavailable, err)
+	}
+	st.mu.Lock()
+	st.runKeyCreated = true
+	st.appendStepLocked("trigger", "succeeded", fmt.Sprintf("accepted %s trigger (provenance=%s, test=%t)", triggerKind, prov, req.IsTestRun), "", false, stage1Start, s.nowFn())
+	st.mu.Unlock()
+
+	if err := s.checkCancelledOrPaused(runCtx, st); err != nil {
+		return s.snapshot(st), err
+	}
+
+	// --- Stage 2: Intake Guard (GP-1 + active custom guard blocks) ---
+	stage2Start := s.nowFn()
+	intakeStepID := st.nextStepID("intake_guard")
+	intakeRules := pluginhost.CollectGuardRules(req.AgentSnapshot.Blocks, manifest.SlotIntakeGuard)
+	gp1Resp, err := s.callGuardCheck(runCtx, rpc.GuardCheckReq{
+		GP:          rpc.GP1,
+		WorkspaceID: req.WorkspaceID,
+		RunID:       runID,
+		StepID:      intakeStepID,
+		Provenance:  prov,
+		Content:     req.InputText,
+		ExtraRules:  intakeRules,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "failed", "guard GP-1 failed (fail-closed): "+err.Error(), "", false, stage2Start, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	if gp1Resp.Verdict == rpc.VerdictBlock {
+		st.mu.Lock()
+		st.guardBlocks++
+		st.status = StatusStopped
+		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "blocked", "intake blocked by GP-1", gp1Resp.Verdict, false, stage2Start, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+	sanitizedInput := req.InputText
+	if gp1Resp.SanitizedText != "" || gp1Resp.Verdict == rpc.VerdictMask {
+		sanitizedInput = gp1Resp.SanitizedText
+	}
+	st.mu.Lock()
+	if gp1Resp.InjectionTaint {
+		st.externalReadMark = true
+	}
+	// OD-77: user's own prompt does NOT set SensitiveReadMark; only external trigger input with D-C2+ does.
+	if prov == manifest.ProvenanceExternal && ctxpack.IsSensitiveDataClass(gp1Resp.DataClass) {
+		st.sensitiveReadMark = true
+	}
+	st.appendStepWithIDLocked(intakeStepID, "intake_guard", "succeeded", "GP-1 intake check passed", gp1Resp.Verdict, false, stage2Start, s.nowFn())
+	st.mu.Unlock()
+
+	if err := s.checkCancelledOrPaused(runCtx, st); err != nil {
+		return s.snapshot(st), err
+	}
+
+	// --- Stage 3: Context Packing (CP-36, GP-2) ---
+	stage3Start := s.nowFn()
+	ctxStepID := st.nextStepID("context")
+	packed, err := ctxpack.Pack(runCtx, guardAdapter{s: s}, ctxpack.PackRequest{
+		WorkspaceID:       req.WorkspaceID,
+		RunID:             runID,
+		StepID:            ctxStepID,
+		Blocks:            req.AgentSnapshot.Blocks,
+		KnowledgeSnippets: req.AgentSnapshot.KnowledgeSnippets,
+		MemorySnippets:    req.AgentSnapshot.MemorySnippets,
+		ExtraRules:        intakeRules,
+		CharBudget:        s.charBudget,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(ctxStepID, "context", "failed", "context GP-2 packing failed (fail-closed): "+err.Error(), "", false, stage3Start, s.nowFn())
+		st.mu.Unlock()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return s.snapshot(st), err
+		}
+		return s.snapshot(st), fmt.Errorf("%w: %v", ErrGuardUnavailable, err)
+	}
+
+	st.mu.Lock()
+	if packed.ExternalReadMark {
+		st.externalReadMark = true
+	}
+	if packed.SensitiveReadMark {
+		st.sensitiveReadMark = true
+	}
+	st.guardBlocks += packed.DroppedBlocked
+	st.appendStepWithIDLocked(ctxStepID, "context", "succeeded", fmt.Sprintf("packed %d snippets (%d chars)", len(packed.Snippets), packed.TotalChars), rpc.VerdictAllow, false, stage3Start, s.nowFn())
+	// Assemble deterministic 7-layer instruction hierarchy (CP-19, OD-09).
+	st.messages = assembler.Assemble(req.AgentSnapshot, sanitizedInput, prov, packed.Snippets)
+	st.mu.Unlock()
+
+	// --- Stages 4..9: Think -> Action Guard -> Act -> Result -> Respond -> Record ---
+	return s.executeThinkLoop(runCtx, st)
+}
+
+// ResumeRun resumes a paused Run in waiting_approval or blocked status (QA-06, QA-20, OD-43, OD-152).
+func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.TriggerRunResp, error) {
+	if req.WorkspaceID == "" || req.RunID == "" || req.ApprovalID == "" {
+		return nil, fmt.Errorf("%w: workspace_id, run_id, and approval_id are required", ErrInvalidRequest)
+	}
+
+	s.mu.RLock()
+	st, ok := s.runs[req.RunID]
+	s.mu.RUnlock()
+	if !ok || st.workspaceID != req.WorkspaceID {
+		return nil, ErrRunNotFound
+	}
+
+	// If agent was emergency-stopped while waiting, transition cleanly to stopped.
+	if s.isAgentPaused(st.workspaceID, st.agentID) {
+		st.mu.Lock()
+		if !isTerminalStatus(st.status) {
+			st.status = StatusStopped
+			st.finishedAt = s.nowFn()
+			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
+				st.pendingApproval.Status = "cancelled"
+			}
+		}
+		st.mu.Unlock()
+		s.cleanupTerminalRun(st)
+		return s.snapshot(st), ErrAgentPaused
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.registerActiveRun(st.runID, st.workspaceID, st.agentID, cancel)
+	defer func() {
+		cancel()
+		s.unregisterActiveRun(st.runID)
+		st.mu.Lock()
+		term := isTerminalStatus(st.status)
+		if term && st.finishedAt.IsZero() {
+			st.finishedAt = s.nowFn()
+		}
+		st.mu.Unlock()
+		if term {
+			s.cleanupTerminalRun(st)
+		}
+	}()
+
+	now := s.nowFn()
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+
+	st.mu.Lock()
+	if st.status != StatusWaitingApproval && st.status != StatusBlocked {
+		st.mu.Unlock()
+		return s.snapshot(st), ErrRunNotPaused
+	}
+	pending := st.pendingApproval
+	if pending == nil || pending.ApprovalID != req.ApprovalID {
+		st.mu.Unlock()
+		return s.snapshot(st), ErrApprovalMismatch
+	}
+	if !pending.ExpiresAt.IsZero() && now.After(pending.ExpiresAt) {
+		pending.Status = "expired"
+		st.status = StatusExpired
+		st.appendStepLocked("action_guard", "skipped", "pending approval/choice expired", "", false, now, now)
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+
+	// Reject or cancel stops the run cleanly.
+	if decision == "reject" || decision == "cancel" {
+		pending.Status = "rejected"
+		st.status = StatusStopped
+		st.appendStepLocked("action_guard", "skipped", "user rejected or cancelled pending action", "", false, now, now)
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+
+	kind := pending.Kind
+	st.mu.Unlock()
+
+	if kind == "guard_block_choice" {
+		return s.resumeGuardBlockChoice(runCtx, st, req, decision)
+	}
+	return s.resumeApproval(runCtx, st, req, decision)
+}
+
+func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.ResumeRunReq, decision string) (*rpc.TriggerRunResp, error) {
+	if decision != "approve" && decision != "edit" {
+		return s.snapshot(st), fmt.Errorf("%w: %q", ErrUnknownDecision, req.Decision)
+	}
+
+	st.mu.Lock()
+	pending := st.pendingApproval
+	if len(st.pendingCalls) == 0 {
+		st.mu.Unlock()
+		return s.snapshot(st), ErrRunNotPaused
+	}
+	tc := st.pendingCalls[0]
+	block := st.pendingBlock
+	actionKind := st.pendingActionKind
+	host := st.pendingHost
+	dest := st.pendingDest
+	extMark := st.externalReadMark
+	sensMark := st.sensitiveReadMark
+	spec := st.spec
+
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = approval.ScopeOnce
+	}
+
+	// Enforce allowed_scopes strictly (D-93: always-approve only permits "once"!).
+	if !slices.Contains(pending.AllowedScopes, scope) {
+		st.mu.Unlock()
+		if pending.AlwaysApprove {
+			return s.snapshot(st), fmt.Errorf("%w: got scope %q", approval.ErrAlwaysApproveOnly, scope)
+		}
+		return s.snapshot(st), fmt.Errorf("%w: scope %q not in %v", approval.ErrDisallowedScope, scope, pending.AllowedScopes)
+	}
+
+	// Canonical SHA-256 ArgsHash verification (OD-43, QA-20).
+	if decision == "approve" {
+		// Verify both stored call args and pending approval snapshot args have NOT been mutated.
+		if !approval.VerifyArgsHash(pending.ArgsHash, tc.Arguments) || !approval.VerifyArgsHash(pending.ArgsHash, pending.ParsedArgs) {
+			pending.Status = "rejected"
+			st.status = StatusStopped
+			st.appendStepLocked("action_guard", "failed", "argument hash mismatch before execution (QA-20)", "", false, s.nowFn(), s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), approval.ErrArgsHashMismatch
+		}
+		// If caller supplied arguments in EditedText alongside "approve", verify canonical hash matches!
+		if strings.TrimSpace(req.EditedText) != "" {
+			var supplied map[string]any
+			if err := json.Unmarshal([]byte(req.EditedText), &supplied); err != nil || !approval.VerifyArgsHash(pending.ArgsHash, supplied) {
+				pending.Status = "rejected"
+				st.status = StatusStopped
+				st.appendStepLocked("action_guard", "failed", "tampered arguments rejected before execution (QA-20)", "", false, s.nowFn(), s.nowFn())
+				st.mu.Unlock()
+				return s.snapshot(st), approval.ErrArgsHashMismatch
+			}
+		}
+	} else {
+		// decision == "edit": owner explicitly edited arguments; parse and re-verify via GP-4 (OD-43).
+		var editedArgs map[string]any
+		if err := json.Unmarshal([]byte(req.EditedText), &editedArgs); err != nil {
+			st.mu.Unlock()
+			return s.snapshot(st), fmt.Errorf("%w: edited_text must be valid JSON object: %v", ErrInvalidRequest, err)
+		}
+		tc.Arguments = editedArgs
+		st.pendingCalls[0] = tc
+		pending.ParsedArgs = deepCopyMap(editedArgs)
+		pending.ArgsHash = approval.ArgsHash(editedArgs)
+	}
+
+	approvedHash := pending.ArgsHash
+	approvedStepID := pending.StepID
+	st.mu.Unlock()
+
+	// Re-check guard GP-4 right before execution (fresh proof + current guard rules).
+	if _, err := approval.CanonicalJSON(tc.Arguments); err != nil {
+		return s.snapshot(st), fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	gp4Content := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
+		WorkspaceID: st.workspaceID,
+		AgentID:     st.agentID,
+		RunID:       st.runID,
+		StepID:      approvedStepID,
+		Block:       block,
+		ToolName:    tc.ToolName,
+		Destination: dest,
+		Arguments:   tc.Arguments,
+	})
+	actionGuardRules := pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotActionGuard)
+	recheckProv := st.provenance
+	if decision == "edit" {
+		recheckProv = manifest.ProvenanceOwner
+	}
+	gp4Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP4,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      approvedStepID,
+		Provenance:  recheckProv,
+		Destination: dest,
+		Content:     gp4Content,
+		ExtraRules:  actionGuardRules,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	if gp4Resp.Verdict == rpc.VerdictBlock {
+		st.mu.Lock()
+		st.guardBlocks++
+		st.status = StatusBlocked
+		s.setBlockChoiceLocked(st, approvedStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, nil, &tc, &block, nil)
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+	if gp4Resp.Proof == nil {
+		st.mu.Lock()
+		st.status = StatusFailed
+		st.mu.Unlock()
+		return s.snapshot(st), fmt.Errorf("%w: missing GP-4 proof on resume", ErrGuardUnavailable)
+	}
+
+	// If owner edited args and guard masked/transformed them, require fresh approval card (OD-43).
+	if decision == "edit" && gp4Resp.Verdict == rpc.VerdictMask {
+		var maskedArgs map[string]any
+		if err := json.Unmarshal([]byte(gp4Resp.SanitizedText), &maskedArgs); err == nil {
+			now := s.nowFn()
+			st.mu.Lock()
+			pending.Status = "rejected"
+			st.pendingCalls[0].Arguments = maskedArgs
+			st.pendingApproval = &rpc.PendingApproval{
+				ApprovalID:    "apr_" + randomID(),
+				WorkspaceID:   st.workspaceID,
+				RunID:         st.runID,
+				StepID:        approvedStepID,
+				AgentID:       st.agentID,
+				AgentName:     spec.AgentName,
+				ToolName:      tc.ToolName,
+				ActionKind:    string(actionKind),
+				Destination:   dest,
+				ParsedArgs:    deepCopyMap(maskedArgs),
+				ArgsHash:      approval.ArgsHash(maskedArgs),
+				Reason:        "edited arguments were transformed by guard GP-4; re-confirmation required (OD-43)",
+				AlwaysApprove: pending.AlwaysApprove,
+				AllowedScopes: pending.AllowedScopes,
+				Kind:          "approval",
+				Status:        "pending",
+				CreatedAt:     now,
+				ExpiresAt:     now.Add(s.approvalTTL),
+			}
+			st.status = StatusWaitingApproval
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
+	}
+
+	// Record approved recipient & scoped grants.
+	if approval.IsExternalSendKind(actionKind) && dest != "" {
+		s.grants.ApproveRecipient(st.workspaceID, st.agentID, dest)
+	}
+	switch scope {
+	case approval.ScopeThisRun:
+		s.grants.AddThisRunGrant(approval.ThisRunGrant{
+			RunID:             st.runID,
+			ToolName:          tc.ToolName,
+			ActionKind:        actionKind,
+			Destination:       dest,
+			WithExternalRead:  extMark,
+			WithSensitiveRead: sensMark,
+		})
+	case approval.ScopeSiteUntil:
+		now := s.nowFn()
+		if err := s.grants.AddSiteGrant(approval.SiteGrant{
+			WorkspaceID: st.workspaceID,
+			AgentID:     st.agentID,
+			ToolName:    tc.ToolName,
+			ActionKind:  actionKind,
+			Host:        host,
+			Destination: dest,
+			CreatedAt:   now,
+			ExpiresAt:   now.Add(approval.MaxSiteGrantTTL),
+		}); err != nil {
+			return s.snapshot(st), err
+		}
+	}
+
+	// Final pre-execution canonical ArgsHash check immediately before Act (QA-20).
+	if !approval.VerifyArgsHash(approvedHash, tc.Arguments) {
+		st.mu.Lock()
+		st.status = StatusStopped
+		st.mu.Unlock()
+		return s.snapshot(st), approval.ErrArgsHashMismatch
+	}
+
+	st.mu.Lock()
+	pending.Status = "approved"
+	st.pendingApproval = nil
+	st.status = StatusRunning
+	remaining := slices.Clone(st.pendingCalls[1:])
+	st.pendingCalls = nil
+	st.mu.Unlock()
+
+	// Execute the approved action through Stage 6 (Act) + Stage 7 (Result).
+	paused, err := s.executeSingleAction(ctx, st, tc, block, dest, approvedStepID, gp4Resp.Proof)
+	if err != nil || paused {
+		return s.snapshot(st), err
+	}
+
+	// Process any remaining planned tool calls from the same Think iteration.
+	if len(remaining) > 0 {
+		paused, err := s.processToolCalls(ctx, st, remaining)
+		if err != nil || paused {
+			return s.snapshot(st), err
+		}
+	}
+
+	// Continue Think -> Respond -> Record loop.
+	return s.executeThinkLoop(ctx, st)
+}
+
+func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req rpc.ResumeRunReq, decision string) (*rpc.TriggerRunResp, error) {
+	if decision != "mask_and_send" && decision != "edit" {
+		return s.snapshot(st), fmt.Errorf("%w: %q for guard_block_choice", ErrUnknownDecision, req.Decision)
+	}
+
+	st.mu.Lock()
+	bp := st.blockPause
+	pending := st.pendingApproval
+	if bp == nil || pending == nil {
+		st.mu.Unlock()
+		return s.snapshot(st), ErrRunNotPaused
+	}
+	candidateText := bp.maskedText
+	prov := st.provenance
+	if decision == "edit" {
+		candidateText = req.EditedText
+		prov = manifest.ProvenanceOwner
+	}
+	gp := bp.gp
+	stage := bp.stage
+	stepID := pending.StepID
+	spec := st.spec
+	st.mu.Unlock()
+
+	// Re-check through guard at the paused GuardPoint.
+	var extraRules []rpc.ExtraGuardRule
+	switch gp {
+	case rpc.GP4:
+		extraRules = pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotActionGuard)
+	case rpc.GP7:
+		extraRules = pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotRespond)
+	}
+	checkResp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          gp,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      stepID,
+		Provenance:  prov,
+		Content:     candidateText,
+		ExtraRules:  extraRules,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	if checkResp.Verdict == rpc.VerdictBlock {
+		st.mu.Lock()
+		st.guardBlocks++
+		bp.maskedText = checkResp.SanitizedText
+		bp.rawText = candidateText
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+
+	finalText := checkResp.SanitizedText
+	if finalText == "" {
+		finalText = candidateText
+	}
+
+	st.mu.Lock()
+	pending.Status = "approved"
+	st.pendingApproval = nil
+	st.blockPause = nil
+	st.status = StatusRunning
+	st.mu.Unlock()
+
+	switch stage {
+	case "respond":
+		return s.finishRespondAndRecord(ctx, st, finalText)
+	case "think":
+		// Replace last user message with sanitized/edited content and retry Think loop.
+		st.mu.Lock()
+		for i := len(st.messages) - 1; i >= 0; i-- {
+			if st.messages[i].Role == "user" {
+				st.messages[i].Content = finalText
+				break
+			}
+		}
+		st.mu.Unlock()
+		return s.executeThinkLoop(ctx, st)
+	case "action_guard", "act":
+		if bp.toolCall != nil && bp.toolBlock != nil {
+			tc := *bp.toolCall
+			var editedArgs map[string]any
+			if err := json.Unmarshal([]byte(finalText), &editedArgs); err == nil {
+				tc.Arguments = editedArgs
+			}
+			proof := checkResp.Proof
+			if proof == nil {
+				proof = bp.gp4Proof
+			}
+			paused, err := s.executeSingleAction(ctx, st, tc, *bp.toolBlock, tc.Destination, stepID, proof)
+			if err != nil || paused {
+				return s.snapshot(st), err
+			}
+		}
+		return s.executeThinkLoop(ctx, st)
+	default:
+		return s.executeThinkLoop(ctx, st)
+	}
+}
+
+// --- 9-Stage Flow Internal Execution ---
+
+func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.TriggerRunResp, error) {
+	for {
+		if err := s.checkCancelledOrPaused(ctx, st); err != nil {
+			return s.snapshot(st), err
+		}
+
+		st.mu.Lock()
+		iter := st.iteration
+		if iter >= s.maxIter {
+			st.status = StatusFailed
+			st.appendStepLocked("think", "failed", ErrMaxIterations.Error(), "", false, s.nowFn(), s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), ErrMaxIterations
+		}
+		st.iteration++
+		spec := st.spec
+		messages := slices.Clone(st.messages)
+		prov := st.provenance
+		st.mu.Unlock()
+
+		// --- Stage 4: Think (GP-3 + egress model.call with OD-12 exclusive Priority failover) ---
+		thinkStart := s.nowFn()
+		thinkStepID := st.nextStepID("think")
+		toolDefs := collectToolDefs(spec.Blocks)
+		models := pluginhost.SelectModelBlocks(spec.Blocks)
+		if len(models) == 0 {
+			models = []rpc.RuntimeBlock{{
+				BlockID:  "default-model",
+				Name:     "default",
+				Kind:     manifest.BlockKindModel,
+				Slot:     manifest.SlotThink,
+				Priority: 100,
+				Enabled:  true,
+				Provider: "local_mock",
+				Model:    "default",
+			}}
+		}
+
+		serializedMsgs, _ := json.Marshal(messages)
+		var gp3BlockedResp *rpc.GuardCheckResp
+		var gp3BlockedBlock *rpc.RuntimeBlock
+
+		modelResp, usedModel, failoverUsed, err := pluginhost.ExecuteModelExclusive(ctx, models, func(callCtx context.Context, m rpc.RuntimeBlock) (*rpc.ModelCallResp, error) {
+			if err := s.checkCancelledOrPaused(callCtx, st); err != nil {
+				return nil, err
+			}
+			provider := m.Provider
+			if provider == "" {
+				provider = "local_mock"
+			}
+			modelName := m.Model
+			if modelName == "" {
+				modelName = m.Name
+			}
+			dest := provider + ":" + modelName
+
+			// Mandatory GP-3 check before EVERY model provider call (including failovers, QA-15).
+			gp3Resp, guardErr := s.callGuardCheck(callCtx, rpc.GuardCheckReq{
+				GP:          rpc.GP3,
+				WorkspaceID: st.workspaceID,
+				RunID:       st.runID,
+				StepID:      thinkStepID,
+				Provenance:  prov,
+				Destination: dest,
+				Content:     string(serializedMsgs),
+			})
+			if guardErr != nil {
+				// Fail-closed: guard unreachable aborts immediately with 0 calls to egress (QA-02).
+				return nil, fmt.Errorf("%w: %w", pluginhost.ErrGuardBlocked, guardErr)
+			}
+			if gp3Resp.Verdict == rpc.VerdictBlock {
+				gp3BlockedResp = gp3Resp
+				blockCopy := m
+				gp3BlockedBlock = &blockCopy
+				return nil, pluginhost.ErrGuardBlocked
+			}
+			if gp3Resp.Proof == nil {
+				return nil, fmt.Errorf("%w: missing GP-3 proof", pluginhost.ErrGuardBlocked)
+			}
+
+			outMsgs := messages
+			if gp3Resp.Verdict == rpc.VerdictMask && gp3Resp.SanitizedText != "" {
+				var parsed []rpc.ChatMessage
+				if json.Unmarshal([]byte(gp3Resp.SanitizedText), &parsed) == nil && len(parsed) > 0 {
+					outMsgs = parsed
+				}
+			}
+
+			if s.egress == nil {
+				return nil, ErrEgressUnavailable
+			}
+			var resp rpc.ModelCallResp
+			callErr := s.egress.PostJSON(callCtx, PathEgressModel, ActionEgressModel, rpc.ModelCallReq{
+				WorkspaceID: st.workspaceID,
+				RunID:       st.runID,
+				StepID:      thinkStepID,
+				Provider:    provider,
+				Model:       modelName,
+				EndpointURL: m.Endpoint,
+				SecretID:    m.SecretID,
+				Messages:    outMsgs,
+				Tools:       toolDefs,
+				Proof:       gp3Resp.Proof,
+			}, &resp)
+			if callErr != nil {
+				return nil, callErr
+			}
+			return &resp, nil
+		})
+
+		if gp3BlockedResp != nil {
+			// GP-3 blocked: pause in blocked choice state (OD-152, QA-15: no failover).
+			st.mu.Lock()
+			st.guardBlocks++
+			st.status = StatusBlocked
+			st.appendStepWithIDLocked(thinkStepID, "think", "blocked", "outbound model prompt blocked by GP-3", rpc.VerdictBlock, false, thinkStart, s.nowFn())
+			s.setBlockChoiceLocked(st, thinkStepID, "think", rpc.GP3, gp3BlockedResp.SanitizedText, string(serializedMsgs), gp3BlockedBlock, nil, nil, nil)
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
+
+		if err != nil {
+			st.mu.Lock()
+			st.status = statusForError(err)
+			st.appendStepWithIDLocked(thinkStepID, "think", "failed", "think failed: "+err.Error(), "", false, thinkStart, s.nowFn())
+			st.mu.Unlock()
+			if errors.Is(err, ErrGuardUnavailable) {
+				return s.snapshot(st), ErrGuardUnavailable
+			}
+			return s.snapshot(st), err
+		}
+
+		st.mu.Lock()
+		st.promptTokens += modelResp.PromptTokens
+		st.outputTokens += modelResp.OutputTokens
+		summary := fmt.Sprintf("model %s/%s responded (tool_calls=%d, failover=%t)", usedModel.Provider, usedModel.Model, len(modelResp.ToolCalls), failoverUsed || modelResp.FailoverUsed)
+		st.appendStepWithIDLocked(thinkStepID, "think", "succeeded", summary, rpc.VerdictAllow, false, thinkStart, s.nowFn())
+		if modelResp.Content != "" {
+			st.messages = append(st.messages, rpc.ChatMessage{Role: "assistant", Content: modelResp.Content})
+		}
+		st.mu.Unlock()
+
+		// If no tool calls, proceed to Stage 8 (Respond) & Stage 9 (Record).
+		if len(modelResp.ToolCalls) == 0 {
+			return s.finishRespondAndRecord(ctx, st, modelResp.Content)
+		}
+
+		// Execute Stages 5..7 (Action Guard -> Act -> Result).
+		paused, err := s.processToolCalls(ctx, st, modelResp.ToolCalls)
+		if err != nil || paused {
+			return s.snapshot(st), err
+		}
+	}
+}
+
+func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc.PlannedToolCall) (paused bool, err error) {
+	for i, tc := range calls {
+		if err := s.checkCancelledOrPaused(ctx, st); err != nil {
+			return false, err
+		}
+
+		st.mu.Lock()
+		spec := st.spec
+		prov := st.provenance
+		extMark := st.externalReadMark
+		sensMark := st.sensitiveReadMark
+		isTestRun := st.isTestRun
+		st.mu.Unlock()
+
+		// --- Stage 5: Action Guard (GP-4 + custom guard blocks + CP-22 Approval Engine) ---
+		agStart := s.nowFn()
+		agStepID := st.nextStepID("action_guard")
+
+		block, ok := findToolBlock(spec.Blocks, tc.ToolName)
+		if !ok {
+			st.mu.Lock()
+			st.status = StatusFailed
+			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "unknown or disabled tool: "+tc.ToolName, "", false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return false, fmt.Errorf("%w: %s", ErrUnknownTool, tc.ToolName)
+		}
+
+		dest := resolveActionDestination(tc, block)
+		host := approval.NormalizeHost(dest)
+		if host == "" {
+			host = approval.NormalizeHost(block.Endpoint)
+		}
+		if _, err := approval.CanonicalJSON(tc.Arguments); err != nil {
+			return false, fmt.Errorf("%w: invalid tool arguments: %v", ErrInvalidRequest, err)
+		}
+		argsHash := approval.ArgsHash(tc.Arguments)
+		gp4Content := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
+			WorkspaceID: st.workspaceID,
+			AgentID:     st.agentID,
+			RunID:       st.runID,
+			StepID:      agStepID,
+			Block:       block,
+			ToolName:    tc.ToolName,
+			Destination: dest,
+			Arguments:   tc.Arguments,
+		})
+
+		actionGuardRules := pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotActionGuard)
+		gp4Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+			GP:          rpc.GP4,
+			WorkspaceID: st.workspaceID,
+			RunID:       st.runID,
+			StepID:      agStepID,
+			Provenance:  prov,
+			Destination: dest,
+			Content:     gp4Content,
+			ExtraRules:  actionGuardRules,
+		})
+		if err != nil {
+			st.mu.Lock()
+			st.status = statusForError(err)
+			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "guard GP-4 failed (fail-closed): "+err.Error(), "", false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return false, err
+		}
+		if gp4Resp.Verdict == rpc.VerdictBlock {
+			st.mu.Lock()
+			st.guardBlocks++
+			st.status = StatusBlocked
+			st.appendStepWithIDLocked(agStepID, "action_guard", "blocked", "action blocked by GP-4", rpc.VerdictBlock, false, agStart, s.nowFn())
+			tcCopy := tc
+			blkCopy := block
+			s.setBlockChoiceLocked(st, agStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, nil, &tcCopy, &blkCopy, gp4Resp.Proof)
+			st.mu.Unlock()
+			return true, nil
+		}
+
+		allowedDests := mergeStrings(spec.AllowedDomains, block.AllowedDomains)
+		actionKind := block.ActionKind
+		if actionKind == "" {
+			actionKind = manifest.ActionKindNone
+		}
+		policyDenied := matchesPolicyList(spec.PolicyDont, tc.ToolName, actionKind, dest, true)
+		policyAskFirst := matchesPolicyList(spec.PolicyAskFirst, tc.ToolName, actionKind, dest, true)
+		autoAllowedAtL3 := !policyDenied && matchesPolicyList(spec.PolicyDo, tc.ToolName, actionKind, dest, false)
+
+		decision := approval.Decide(approval.ActionDecisionReq{
+			WorkspaceID:       st.workspaceID,
+			AgentID:           st.agentID,
+			RunID:             st.runID,
+			ToolName:          tc.ToolName,
+			RiskTier:          block.RiskTier,
+			ActionKind:        actionKind,
+			AgentAutonomy:     spec.AutonomyLevel,
+			WorkspaceCap:      spec.WorkspaceCap,
+			ToolCap:           block.MaxAutonomy,
+			Host:              host,
+			Destination:       dest,
+			AllowedDests:      allowedDests,
+			PolicyDenied:      policyDenied,
+			PolicyAskFirst:    policyAskFirst,
+			AutoAllowedAtL3:   autoAllowedAtL3,
+			ExternalReadMark:  extMark,
+			SensitiveReadMark: sensMark,
+			IsExternalWrite:   block.RiskTier != manifest.RiskTierRead,
+			Now:               s.nowFn(),
+			Store:             s.grants,
+		})
+
+		if decision.Verdict == approval.VerdictDeny {
+			st.mu.Lock()
+			st.status = StatusStopped
+			st.appendStepWithIDLocked(agStepID, "action_guard", "skipped", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return true, nil
+		}
+
+		// OD-43 Test Run: simulate ALL write Actions without external side effects,
+		// while still executing reads through Guard & PluginHost!
+		if isTestRun && block.RiskTier != manifest.RiskTierRead {
+			st.mu.Lock()
+			st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+
+			simPaused, simErr := s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
+			if simErr != nil || simPaused {
+				return simPaused, simErr
+			}
+			continue
+		}
+
+		// Pause for interactive approval if CP-22 or GP-4 requires it (QA-06, QA-20).
+		if decision.Verdict == approval.VerdictRequireApproval || gp4Resp.Verdict == rpc.VerdictRequireApproval {
+			now := s.nowFn()
+			allowedScopes := decision.AllowedScopes
+			if len(allowedScopes) == 0 {
+				allowedScopes = []string{approval.ScopeOnce}
+			}
+			reason := decision.Reason
+			if gp4Resp.Verdict == rpc.VerdictRequireApproval && decision.Verdict == approval.VerdictAllow {
+				reason = "guard GP-4 required explicit approval"
+			}
+			pending := &rpc.PendingApproval{
+				ApprovalID:    "apr_" + randomID(),
+				WorkspaceID:   st.workspaceID,
+				RunID:         st.runID,
+				StepID:        agStepID,
+				AgentID:       st.agentID,
+				AgentName:     spec.AgentName,
+				ToolName:      tc.ToolName,
+				ActionKind:    string(actionKind),
+				Destination:   dest,
+				ParsedArgs:    deepCopyMap(tc.Arguments),
+				ArgsHash:      argsHash,
+				Reason:        reason,
+				AlwaysApprove: decision.AlwaysApprove,
+				AllowedScopes: allowedScopes,
+				Kind:          "approval",
+				Status:        "pending",
+				CreatedAt:     now,
+				ExpiresAt:     now.Add(s.approvalTTL),
+			}
+
+			st.mu.Lock()
+			st.status = StatusWaitingApproval
+			st.pendingApproval = pending
+			st.pendingCalls = cloneToolCalls(calls[i:])
+			st.pendingBlock = block
+			st.pendingActionKind = actionKind
+			st.pendingHost = host
+			st.pendingDest = dest
+			st.pendingGP4Proof = gp4Resp.Proof
+			st.appendStepWithIDLocked(agStepID, "action_guard", "waiting_approval", reason, gp4Resp.Verdict, false, agStart, now)
+			st.mu.Unlock()
+			return true, nil
+		}
+
+		if gp4Resp.Proof == nil {
+			st.mu.Lock()
+			st.status = StatusFailed
+			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "missing GP-4 proof (fail-closed)", gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return false, fmt.Errorf("%w: missing GP-4 proof", ErrGuardUnavailable)
+		}
+
+		st.mu.Lock()
+		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.mu.Unlock()
+
+		// Execute Stage 6 (Act) + Stage 7 (Result).
+		actPaused, actErr := s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof)
+		if actErr != nil || actPaused {
+			return actPaused, actErr
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) executeSimulatedWrite(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, argsHash string) (bool, error) {
+	actStart := s.nowFn()
+	actStepID := st.nextStepID("act")
+	simPayload, _ := json.Marshal(map[string]any{
+		"simulated":   true,
+		"tool":        tc.ToolName,
+		"action_kind": block.ActionKind,
+		"destination": dest,
+		"args_hash":   argsHash,
+	})
+	st.mu.Lock()
+	st.appendStepWithIDLocked(actStepID, "act", "succeeded", "simulated write action in test run (0 external side effects)", rpc.VerdictAllow, false, actStart, s.nowFn())
+	st.mu.Unlock()
+
+	return s.executeResultStage(ctx, st, tc.ToolName, &pluginhost.ToolExecResult{
+		Output:     string(simPayload),
+		Provenance: manifest.ProvenancePlatform,
+		DataClass:  manifest.DataClassC0,
+		Simulated:  true,
+	})
+}
+
+func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, proofStepID string, gp4Proof *rpc.VerdictProof) (bool, error) {
+	if err := s.checkCancelledOrPaused(ctx, st); err != nil {
+		return false, err
+	}
+
+	st.mu.Lock()
+	spec := st.spec
+	prov := st.provenance
+	st.mu.Unlock()
+
+	// --- Stage 6: Act (GP-5 + CP-27 PluginHost -> egress/sandboxd) ---
+	actStart := s.nowFn()
+	actStepID := st.nextStepID("act")
+	gp5Content := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
+		WorkspaceID: st.workspaceID,
+		AgentID:     st.agentID,
+		RunID:       st.runID,
+		StepID:      proofStepID,
+		Block:       block,
+		ToolName:    tc.ToolName,
+		Destination: dest,
+		Arguments:   tc.Arguments,
+	})
+
+	gp5Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP5,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      actStepID,
+		Provenance:  prov,
+		Destination: dest,
+		Content:     gp5Content,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(actStepID, "act", "failed", "guard GP-5 failed (fail-closed): "+err.Error(), "", false, actStart, s.nowFn())
+		st.mu.Unlock()
+		return false, err
+	}
+	if gp5Resp.Verdict == rpc.VerdictBlock {
+		st.mu.Lock()
+		st.guardBlocks++
+		st.status = StatusBlocked
+		st.appendStepWithIDLocked(actStepID, "act", "blocked", "action payload blocked by GP-5", rpc.VerdictBlock, false, actStart, s.nowFn())
+		tcCopy := tc
+		blkCopy := block
+		s.setBlockChoiceLocked(st, actStepID, "act", rpc.GP5, gp5Resp.SanitizedText, gp5Content, nil, &tcCopy, &blkCopy, gp4Proof)
+		st.mu.Unlock()
+		return true, nil
+	}
+
+	// Execute via CP-27 PluginHost (binds GP-4 proof to proofStepID).
+	execRes, err := s.pluginHost.ExecuteTool(ctx, pluginhost.ToolExecRequest{
+		WorkspaceID:    st.workspaceID,
+		AgentID:        st.agentID,
+		RunID:          st.runID,
+		StepID:         proofStepID,
+		Block:          block,
+		ToolName:       tc.ToolName,
+		Destination:    dest,
+		Arguments:      tc.Arguments,
+		AllowedDomains: spec.AllowedDomains,
+		GP4Proof:       gp4Proof,
+	})
+	if err != nil {
+		unknownOutcome := block.RiskTier != manifest.RiskTierRead &&
+			!errors.Is(err, pluginhost.ErrInvalidGP4Proof) &&
+			!errors.Is(err, pluginhost.ErrPluginBlocked) &&
+			!errors.Is(err, pluginhost.ErrPluginVerifyFailed) &&
+			!errors.Is(err, pluginhost.ErrAdapterNotEnabled)
+
+		st.mu.Lock()
+		switch {
+		case errors.Is(err, pluginhost.ErrPluginBlocked):
+			// QA-13: revoked/suspended/unconsented plugin stops run immediately.
+			st.status = StatusStopped
+			st.appendStepWithIDLocked(actStepID, "act", "skipped", err.Error(), gp5Resp.Verdict, false, actStart, s.nowFn())
+		case errors.Is(err, pluginhost.ErrSiteBlocked):
+			// OD-126: site automation block / CAPTCHA stops without retry.
+			st.status = StatusStopped
+			st.appendStepWithIDLocked(actStepID, "act", "blocked", err.Error(), gp5Resp.Verdict, false, actStart, s.nowFn())
+		default:
+			st.status = statusForError(err)
+			st.appendStepWithIDLocked(actStepID, "act", "failed", err.Error(), gp5Resp.Verdict, unknownOutcome, actStart, s.nowFn())
+		}
+		st.mu.Unlock()
+		return false, err
+	}
+
+	st.mu.Lock()
+	if execRes.SandboxUsed {
+		st.sandboxUsed = true
+	}
+	st.appendStepWithIDLocked(actStepID, "act", "succeeded", fmt.Sprintf("executed tool %s", tc.ToolName), gp5Resp.Verdict, false, actStart, s.nowFn())
+	st.mu.Unlock()
+
+	// --- Stage 7: Result (GP-6 + custom guard blocks + mark propagation) ---
+	return s.executeResultStage(ctx, st, tc.ToolName, execRes)
+}
+
+func (s *Server) executeResultStage(ctx context.Context, st *runState, toolName string, execRes *pluginhost.ToolExecResult) (bool, error) {
+	resStart := s.nowFn()
+	resStepID := st.nextStepID("result")
+
+	st.mu.Lock()
+	spec := st.spec
+	st.mu.Unlock()
+
+	resultProv := execRes.Provenance
+	if !resultProv.Valid() {
+		resultProv = manifest.ProvenanceExternal
+	}
+	resultGuardRules := pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotResult)
+	gp6Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP6,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      resStepID,
+		Provenance:  resultProv,
+		Content:     execRes.Output,
+		ExtraRules:  resultGuardRules,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(resStepID, "result", "failed", "guard GP-6 failed (fail-closed): "+err.Error(), "", false, resStart, s.nowFn())
+		st.mu.Unlock()
+		return false, err
+	}
+
+	safeOutput := execRes.Output
+	if gp6Resp.Verdict == rpc.VerdictBlock {
+		safeOutput = "[tool result blocked by guard GP-6]"
+	} else if gp6Resp.SanitizedText != "" || gp6Resp.Verdict == rpc.VerdictMask {
+		safeOutput = gp6Resp.SanitizedText
+	}
+
+	st.mu.Lock()
+	if gp6Resp.Verdict == rpc.VerdictBlock {
+		st.guardBlocks++
+	}
+	// Propagate ExternalReadMark (SR-11 / OD-76) & SensitiveReadMark (OD-50 / OD-77).
+	if !execRes.Simulated && (resultProv == manifest.ProvenanceExternal || gp6Resp.Provenance == manifest.ProvenanceExternal || gp6Resp.InjectionTaint || execRes.Suspicion) {
+		st.externalReadMark = true
+	}
+	effClass := ctxpack.MaxDataClass(execRes.DataClass, gp6Resp.DataClass)
+	if !execRes.Simulated && ctxpack.IsSensitiveDataClass(effClass) {
+		st.sensitiveReadMark = true
+	}
+	// Tool result is ALWAYS isolated in Layer 7 <untrusted_data provenance="external"> (OD-09, OD-37).
+	st.messages = append(st.messages, rpc.ChatMessage{
+		Role:    "tool",
+		Content: assembler.WrapUntrustedData("tool:"+toolName, resStepID, safeOutput),
+	})
+	st.appendStepWithIDLocked(resStepID, "result", "succeeded", fmt.Sprintf("GP-6 checked tool %s output", toolName), gp6Resp.Verdict, false, resStart, s.nowFn())
+	st.mu.Unlock()
+	return false, nil
+}
+
+func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draftResponse string) (*rpc.TriggerRunResp, error) {
+	if err := s.checkCancelledOrPaused(ctx, st); err != nil {
+		return s.snapshot(st), err
+	}
+
+	st.mu.Lock()
+	spec := st.spec
+	st.mu.Unlock()
+
+	// --- Stage 8: Respond (GP-7 + custom guard blocks + guard.restore) ---
+	respStart := s.nowFn()
+	respStepID := st.nextStepID("respond")
+	respondGuardRules := pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotRespond)
+
+	gp7Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP7,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      respStepID,
+		Provenance:  manifest.ProvenanceModel,
+		Content:     draftResponse,
+		ExtraRules:  respondGuardRules,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(respStepID, "respond", "failed", "guard GP-7 failed (fail-closed): "+err.Error(), "", false, respStart, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	if gp7Resp.Verdict == rpc.VerdictBlock {
+		st.mu.Lock()
+		st.guardBlocks++
+		st.status = StatusBlocked
+		st.appendStepWithIDLocked(respStepID, "respond", "blocked", "response blocked by GP-7", rpc.VerdictBlock, false, respStart, s.nowFn())
+		s.setBlockChoiceLocked(st, respStepID, "respond", rpc.GP7, gp7Resp.SanitizedText, draftResponse, nil, nil, nil, nil)
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	}
+
+	safeResponse := draftResponse
+	if gp7Resp.SanitizedText != "" || gp7Resp.Verdict == rpc.VerdictMask {
+		safeResponse = gp7Resp.SanitizedText
+	}
+
+	// Restore run-scoped D-C3 pseudonyms via guard /guard/v1/restore.
+	restoredText, err := s.callGuardRestore(ctx, rpc.RestorePseudonymsReq{
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		Text:        safeResponse,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(respStepID, "respond", "failed", "guard restore failed (fail-closed): "+err.Error(), gp7Resp.Verdict, false, respStart, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	finalResponse := safeResponse
+	if restoredText != "" {
+		finalResponse = restoredText
+	}
+
+	st.mu.Lock()
+	st.responseText = finalResponse
+	st.appendStepWithIDLocked(respStepID, "respond", "succeeded", "GP-7 respond check & pseudonym restore completed", gp7Resp.Verdict, false, respStart, s.nowFn())
+	st.mu.Unlock()
+
+	// --- Stage 9: Record (GP-8 + core audit.append; terminal defer triggers guard.run_end & keys.DestroyRunKey) ---
+	recStart := s.nowFn()
+	recStepID := st.nextStepID("record")
+	gp8Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP8,
+		WorkspaceID: st.workspaceID,
+		RunID:       st.runID,
+		StepID:      recStepID,
+		Provenance:  manifest.ProvenanceModel,
+		Content:     finalResponse,
+	})
+	if err != nil {
+		st.mu.Lock()
+		st.status = statusForError(err)
+		st.appendStepWithIDLocked(recStepID, "record", "failed", "guard GP-8 failed (fail-closed): "+err.Error(), "", false, recStart, s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+
+	st.mu.Lock()
+	if gp8Resp.Verdict == rpc.VerdictBlock {
+		st.guardBlocks++
+	}
+	// OD-134: only emit memory candidates on non-test completed runs when GP-8 does not block.
+	if !st.isTestRun && gp8Resp.Verdict != rpc.VerdictBlock {
+		candidate := gp8Resp.SanitizedText
+		if candidate == "" {
+			candidate = finalResponse
+		}
+		if strings.TrimSpace(candidate) != "" {
+			st.memoryCandidates = append(st.memoryCandidates, candidate)
+		}
+	}
+	st.status = StatusCompleted
+	st.finishedAt = s.nowFn()
+	st.appendStepWithIDLocked(recStepID, "record", "succeeded", "GP-8 record check & audit completed", gp8Resp.Verdict, false, recStart, st.finishedAt)
+	st.mu.Unlock()
+
+	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
+		WorkspaceID:    st.workspaceID,
+		ChainScope:     "workspace",
+		EventKind:      "run.completed",
+		ActorAccountID: st.actorAccountID,
+		ActorKind:      "role",
+		TargetRefs:     []string{st.agentID, st.runID},
+		RunID:          st.runID,
+		Result:         "ok",
+	})
+
+	return s.snapshot(st), nil
+}
+
+// --- Peer RPC Helpers & Terminal Cleanup ---
+
+type guardAdapter struct{ s *Server }
+
+func (g guardAdapter) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error) {
+	return g.s.callGuardCheck(ctx, req)
+}
+
+func (s *Server) callGuardCheck(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error) {
+	if s.guard == nil {
+		return nil, ErrGuardUnavailable
+	}
+	var resp rpc.GuardCheckResp
+	if err := s.guard.PostJSON(ctx, PathGuardCheck, ActionGuardCheck, req, &resp); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrGuardUnavailable, err)
+	}
+	return &resp, nil
+}
+
+func (s *Server) callGuardRestore(ctx context.Context, req rpc.RestorePseudonymsReq) (string, error) {
+	if s.guard == nil {
+		return "", ErrGuardUnavailable
+	}
+	var resp rpc.RestorePseudonymsResp
+	if err := s.guard.PostJSON(ctx, PathGuardRestore, ActionGuardRestore, req, &resp); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		return "", fmt.Errorf("%w: %v", ErrGuardUnavailable, err)
+	}
+	return resp.Text, nil
+}
+
+// cleanupTerminalRun guarantees guard.run_end, keys.DestroyRunKey, sandboxd.cleanup,
+// and run-grant eviction are executed exactly once when a Run reaches a terminal state (QA-19).
+func (s *Server) cleanupTerminalRun(st *runState) {
+	st.mu.Lock()
+	if st.cleanedUp {
+		st.mu.Unlock()
+		return
+	}
+	st.cleanedUp = true
+	runID := st.runID
+	wsID := st.workspaceID
+	keyCreated := st.runKeyCreated
+	sandboxUsed := st.sandboxUsed
+	st.mu.Unlock()
+
+	// Use a detached bounded context so cleanup still completes after emergency-stop cancellation.
+	cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+
+	// 1. Always notify guard run_end so run-scoped pseudonym tables are wiped (QA-19).
+	if s.guard != nil {
+		_ = s.guard.PostJSON(cleanCtx, PathGuardRunEnd, ActionGuardRunEnd, rpc.RunEndNotifyReq{
+			WorkspaceID: wsID,
+			RunID:       runID,
+		}, nil)
+	}
+	// 2. Always destroy ephemeral Run key via keys role (QA-19, DP-04).
+	if s.keys != nil && keyCreated {
+		_, _ = s.keys.DestroyRunKey(cleanCtx, runID)
+	}
+	// 3. Clean up sandbox resources if used.
+	if s.sandboxd != nil && sandboxUsed {
+		_ = s.sandboxd.PostJSON(cleanCtx, PathSandboxCleanup, ActionSandboxCleanup, rpc.SandboxCleanupReq{
+			WorkspaceID: wsID,
+			RunID:       runID,
+		}, nil)
+	}
+	// 4. Evict any this_run grants.
+	s.grants.ClearRunGrants(runID)
+}
+
+func (s *Server) appendAuditBestEffort(ctx context.Context, req rpc.AuditAppendReq) {
+	if s.core == nil {
+		return
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = s.core.PostJSON(auditCtx, PathCoreAudit, ActionCoreAudit, req, nil)
+}
+
+// --- Active Run Tracking & State Helpers ---
+
+func (s *Server) registerActiveRun(runID, wsID, agentID string, cancel context.CancelFunc) {
+	s.mu.Lock()
+	s.activeCancels[runID] = &activeRunHandle{
+		workspaceID: wsID,
+		agentID:     agentID,
+		cancel:      cancel,
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterActiveRun(runID string) {
+	s.mu.Lock()
+	delete(s.activeCancels, runID)
+	s.mu.Unlock()
+}
+
+func (s *Server) isAgentPaused(workspaceID, agentID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.pausedAgents[pauseKey(workspaceID, "*")]; ok {
+		return true
+	}
+	_, ok := s.pausedAgents[pauseKey(workspaceID, agentID)]
+	return ok
+}
+
+func (s *Server) checkCancelledOrPaused(ctx context.Context, st *runState) error {
+	if ctx.Err() != nil {
+		st.mu.Lock()
+		if !isTerminalStatus(st.status) {
+			st.status = StatusStopped
+		}
+		st.mu.Unlock()
+		return ctx.Err()
+	}
+	if s.isAgentPaused(st.workspaceID, st.agentID) {
+		st.mu.Lock()
+		if !isTerminalStatus(st.status) {
+			st.status = StatusStopped
+		}
+		st.mu.Unlock()
+		return ErrAgentPaused
+	}
+	return nil
+}
+
+func (s *Server) setBlockChoiceLocked(
+	st *runState,
+	stepID, stage string,
+	gp rpc.GuardPoint,
+	maskedText, rawText string,
+	modelBlock *rpc.RuntimeBlock,
+	toolCall *rpc.PlannedToolCall,
+	toolBlock *rpc.RuntimeBlock,
+	gp4Proof *rpc.VerdictProof,
+) {
+	now := s.nowFn()
+	toolName := ""
+	dest := ""
+	if toolCall != nil {
+		toolName = toolCall.ToolName
+		dest = toolCall.Destination
+	}
+	st.pendingApproval = &rpc.PendingApproval{
+		ApprovalID:    "blk_" + randomID(),
+		WorkspaceID:   st.workspaceID,
+		RunID:         st.runID,
+		StepID:        stepID,
+		AgentID:       st.agentID,
+		AgentName:     st.spec.AgentName,
+		ToolName:      toolName,
+		Destination:   dest,
+		Reason:        fmt.Sprintf("blocked by guard %s (choose mask_and_send, edit, or cancel)", gp),
+		AllowedScopes: []string{"mask_and_send", "edit", "cancel"},
+		Kind:          "guard_block_choice",
+		Status:        "pending",
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(s.blockChoiceTTL),
+	}
+	st.blockPause = &blockPauseContext{
+		gp:         gp,
+		stage:      stage,
+		maskedText: maskedText,
+		rawText:    rawText,
+		modelBlock: modelBlock,
+		toolCall:   toolCall,
+		toolBlock:  toolBlock,
+		gp4Proof:   gp4Proof,
+	}
+}
+
+func (s *Server) snapshot(st *runState) *rpc.TriggerRunResp {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	end := st.finishedAt
+	if end.IsZero() {
+		end = s.nowFn()
+	}
+	latencyMs := end.Sub(st.startedAt).Milliseconds()
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+
+	var pendingCopy *rpc.PendingApproval
+	if st.pendingApproval != nil {
+		cp := *st.pendingApproval
+		cp.AllowedScopes = slices.Clone(st.pendingApproval.AllowedScopes)
+		cp.ParsedArgs = deepCopyMap(st.pendingApproval.ParsedArgs)
+		pendingCopy = &cp
+	}
+
+	return &rpc.TriggerRunResp{
+		RunID:             st.runID,
+		Status:            st.status,
+		RevisionID:        st.spec.RevisionID,
+		BrainVersionID:    st.spec.BrainVersionID,
+		ResponseText:      st.responseText,
+		Steps:             slices.Clone(st.steps),
+		PendingApproval:   pendingCopy,
+		GuardBlocks:       st.guardBlocks,
+		LatencyMs:         latencyMs,
+		PromptTokens:      st.promptTokens,
+		OutputTokens:      st.outputTokens,
+		ExternalReadMark:  st.externalReadMark,
+		SensitiveReadMark: st.sensitiveReadMark,
+		MemoryCandidates:  slices.Clone(st.memoryCandidates),
+	}
+}
+
+func (st *runState) nextStepID(stage string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.stepSeq++
+	return fmt.Sprintf("step_%d_%s", st.stepSeq, stage)
+}
+
+func (st *runState) appendStepLocked(stage, status, summary string, verdict rpc.GuardVerdict, unknownOutcome bool, start, end time.Time) {
+	st.stepSeq++
+	stepID := fmt.Sprintf("step_%d_%s", st.stepSeq, stage)
+	st.appendStepWithIDLocked(stepID, stage, status, summary, verdict, unknownOutcome, start, end)
+}
+
+func (st *runState) appendStepWithIDLocked(stepID, stage, status, summary string, verdict rpc.GuardVerdict, unknownOutcome bool, start, end time.Time) {
+	st.steps = append(st.steps, rpc.StepRecord{
+		StepID:         stepID,
+		Stage:          stage,
+		Status:         status,
+		Summary:        summary,
+		GuardVerdict:   verdict,
+		UnknownOutcome: unknownOutcome,
+		StartedAt:      start,
+		FinishedAt:     end,
+	})
+}
+
+// --- Pure Helpers ---
+
+func pauseKey(workspaceID, agentID string) string {
+	return workspaceID + "\x00" + agentID
+}
+
+func isTerminalStatus(status string) bool {
+	switch status {
+	case StatusCompleted, StatusFailed, StatusStopped, StatusExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+func statusForError(err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrAgentPaused) {
+		return StatusStopped
+	}
+	return StatusFailed
+}
+
+func collectToolDefs(blocks []rpc.RuntimeBlock) []rpc.ToolDef {
+	var defs []rpc.ToolDef
+	for _, b := range blocks {
+		if !b.Enabled || b.Kind != manifest.BlockKindTool {
+			continue
+		}
+		name := b.Name
+		if name == "" {
+			name = b.BlockID
+		}
+		defs = append(defs, rpc.ToolDef{
+			Name:        name,
+			Description: fmt.Sprintf("tool %s (risk=%s, action_kind=%s)", name, b.RiskTier, b.ActionKind),
+		})
+	}
+	return defs
+}
+
+func findToolBlock(blocks []rpc.RuntimeBlock, toolName string) (rpc.RuntimeBlock, bool) {
+	for _, b := range blocks {
+		if !b.Enabled || b.Kind != manifest.BlockKindTool {
+			continue
+		}
+		if b.Name == toolName || b.BlockID == toolName {
+			return b, true
+		}
+	}
+	return rpc.RuntimeBlock{}, false
+}
+
+func resolveActionDestination(tc rpc.PlannedToolCall, block rpc.RuntimeBlock) string {
+	if strings.TrimSpace(tc.Destination) != "" {
+		return strings.TrimSpace(tc.Destination)
+	}
+	for _, key := range []string{"destination", "to", "recipient", "url", "target"} {
+		if tc.Arguments != nil {
+			if v, ok := tc.Arguments[key].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return strings.TrimSpace(block.Endpoint)
+}
+
+func matchesPolicyList(rules []string, toolName string, actionKind manifest.ActionKind, dest string, allowWildcard bool) bool {
+	normTool := strings.ToLower(strings.TrimSpace(toolName))
+	normKind := strings.ToLower(strings.TrimSpace(string(actionKind)))
+	normDest := strings.ToLower(strings.TrimSpace(dest))
+	for _, raw := range rules {
+		r := strings.ToLower(strings.TrimSpace(raw))
+		if r == "" {
+			continue
+		}
+		if allowWildcard && r == "*" {
+			return true
+		}
+		if r == normTool || r == "tool:"+normTool {
+			return true
+		}
+		if normKind != "" && normKind != string(manifest.ActionKindNone) && (r == normKind || r == "action:"+normKind) {
+			return true
+		}
+		if normDest != "" && (r == normDest || r == "dest:"+normDest) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, item := range list {
+			if _, ok := seen[item]; !ok {
+				seen[item] = struct{}{}
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func cloneToolCalls(in []rpc.PlannedToolCall) []rpc.PlannedToolCall {
+	out := make([]rpc.PlannedToolCall, len(in))
+	for i, tc := range in {
+		out[i] = rpc.PlannedToolCall{
+			ToolName:    tc.ToolName,
+			Destination: tc.Destination,
+			Arguments:   deepCopyMap(tc.Arguments),
+		}
+	}
+	return out
+}
+
+func deepCopyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		return cp
+	}
+	var cp map[string]any
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil
+	}
+	return cp
+}
+
+func randomID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return fmt.Errorf("%w: empty body", ErrInvalidRequest)
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func writeRunError(w http.ResponseWriter, resp *rpc.TriggerRunResp, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrUnknownDecision), errors.Is(err, ErrUnknownTool):
+		status = http.StatusBadRequest
+	case errors.Is(err, ErrRunNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, approval.ErrArgsHashMismatch),
+		errors.Is(err, approval.ErrAlwaysApproveOnly),
+		errors.Is(err, approval.ErrDisallowedScope),
+		errors.Is(err, ErrRunNotPaused),
+		errors.Is(err, ErrApprovalMismatch),
+		errors.Is(err, ErrAgentPaused):
+		status = http.StatusConflict
+	case errors.Is(err, ErrGuardUnavailable), errors.Is(err, ErrKeysUnavailable), errors.Is(err, ErrEgressUnavailable):
+		status = http.StatusServiceUnavailable
+	}
+	payload := map[string]any{"error": err.Error()}
+	if resp != nil {
+		payload["run"] = resp
+	}
+	writeJSON(w, status, payload)
+}

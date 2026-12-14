@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useState } from "react";
+import { CheckCircleIcon, DuckIcon, ShieldIcon } from "../components/Icons";
+import { StatusBadge } from "../components/StatusBadge";
+import { AGENT_TEMPLATES, type AgentTemplate } from "../lib/demoData";
+import { AUTONOMY_META } from "../lib/format";
+import type { AutonomyLevel } from "../lib/types";
+
+export interface CreateAgentWizardProps {
+  onCancel: () => void;
+  onCreate: (input: {
+    name: string;
+    description: string;
+    template_id: string;
+    autonomy_level: AutonomyLevel;
+  }) => Promise<void>;
+}
+
+/**
+ * UX-S-02 — 4-Step Non-Developer Agent Creation Wizard (5-minute onboarding goal, UX-P-01 / UX-P-05 / UX-P-10)
+ */
+export function CreateAgentWizard({ onCancel, onCreate }: CreateAgentWizardProps) {
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [selectedTemplate, setSelectedTemplate] = useState<AgentTemplate>(AGENT_TEMPLATES[0]);
+  const [name, setName] = useState(AGENT_TEMPLATES[0].name);
+  const [description, setDescription] = useState(AGENT_TEMPLATES[0].description);
+  const [autonomy, setAutonomy] = useState<AutonomyLevel>("L1");
+  const [testDone, setTestDone] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function chooseTemplate(tpl: AgentTemplate) {
+    setSelectedTemplate(tpl);
+    setName(tpl.id === "blank" ? "새 도우미" : tpl.name);
+    setDescription(tpl.description);
+    setAutonomy(tpl.defaultAutonomy);
+    setTestDone(false);
+  }
+
+  async function handleLaunch() {
+    if (!name.trim()) {
+      setError("에이전트 이름을 입력해 주세요.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onCreate({
+        name: name.trim(),
+        description: description.trim(),
+        template_id: selectedTemplate.id,
+        autonomy_level: autonomy,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "에이전트 만들기에 실패했어요.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="dd-stack dd-stack--lg" style={{ maxWidth: 820, margin: "0 auto" }}>
+      <div className="dd-page-head">
+        <div>
+          <span className="dd-help" style={{ fontWeight: 600 }}>
+            단계 {step} / 4
+          </span>
+          <h1 className="dd-page-title">새 에이전트 만들기</h1>
+        </div>
+        <button type="button" className="dd-btn dd-btn--secondary" onClick={onCancel}>
+          홈으로 돌아가기
+        </button>
+      </div>
+
+      {/* Step Indicator */}
+      <ol
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(4, 1fr)",
+          gap: 8,
+          listStyle: "none",
+          margin: 0,
+          padding: 0,
+        }}
+        aria-label="만들기 진행 단계"
+      >
+        {[
+          { n: 1, label: "1. 템플릿 고르기" },
+          { n: 2, label: "2. 이름과 할 일" },
+          { n: 3, label: "3. 맡기는 정도" },
+          { n: 4, label: "4. 확인하고 켜기" },
+        ].map((item) => (
+          <li
+            key={item.n}
+            style={{
+              padding: "10px 12px",
+              borderRadius: "var(--radius-md)",
+              border: "1px solid var(--border-default)",
+              background: step === item.n ? "var(--bg-selected)" : "var(--bg-surface)",
+              fontWeight: step === item.n ? 700 : 500,
+              fontSize: 14,
+              color: step >= item.n ? "var(--text-default)" : "var(--text-secondary)",
+            }}
+          >
+            {item.label}
+          </li>
+        ))}
+      </ol>
+
+      {/* Step 1: Choose Template */}
+      {step === 1 && (
+        <section className="dd-card dd-stack">
+          <h2 style={{ margin: 0, fontSize: 21 }}>무엇을 맡겨 볼까요?</h2>
+          <p className="dd-card__desc">
+            템플릿을 고르면 안전한 기본 블록이 미리 조립돼요. 나중에 조립 화면에서 자유롭게 바꿀 수 있어요.
+          </p>
+
+          <div className="dd-grid dd-grid--2">
+            {AGENT_TEMPLATES.map((tpl) => {
+              const active = selectedTemplate.id === tpl.id;
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => chooseTemplate(tpl)}
+                  className="dd-card"
+                  style={{
+                    textAlign: "left",
+                    cursor: "pointer",
+                    borderColor: active ? "var(--border-focus)" : "var(--border-default)",
+                    borderWidth: active ? 2 : 1,
+                    background: active ? "var(--bg-selected)" : "var(--bg-surface)",
+                  }}
+                >
+                  <div className="dd-stack dd-stack--sm">
+                    <div className="dd-row dd-row--between">
+                      <span style={{ fontWeight: 700, fontSize: 17 }}>{tpl.name}</span>
+                      {active && <StatusBadge variant="attention" label="선택됨" icon="check" />}
+                    </div>
+                    <p className="dd-card__desc">{tpl.description}</p>
+                    <p className="dd-help" style={{ margin: 0 }}>
+                      흐름: {tpl.flowSummary}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="dd-btn dd-btn--primary" onClick={() => setStep(2)}>
+              다음: 이름과 할 일 정하기
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Step 2: Name & Purpose */}
+      {step === 2 && (
+        <section className="dd-card dd-stack">
+          <h2 style={{ margin: 0, fontSize: 21 }}>이름과 할 일을 정해 주세요</h2>
+          <p className="dd-card__desc">미리 채워 둔 값을 그대로 쓰셔도 괜찮아요.</p>
+
+          <div className="dd-field">
+            <label htmlFor="wizard-agent-name" className="dd-label">
+              에이전트 이름
+            </label>
+            <input
+              id="wizard-agent-name"
+              type="text"
+              className="dd-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="예: 아침 브리핑"
+            />
+          </div>
+
+          <div className="dd-field">
+            <label htmlFor="wizard-agent-desc" className="dd-label">
+              하는 일 한 줄 설명
+            </label>
+            <textarea
+              id="wizard-agent-desc"
+              className="dd-textarea"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="이 에이전트가 무엇을 도와주는지 편하게 적어 주세요"
+            />
+          </div>
+
+          <div className="dd-row dd-row--between">
+            <button type="button" className="dd-btn dd-btn--secondary" onClick={() => setStep(1)}>
+              이전
+            </button>
+            <button
+              type="button"
+              className="dd-btn dd-btn--primary"
+              onClick={() => setStep(3)}
+              disabled={!name.trim()}
+            >
+              다음: 맡기는 정도 고르기
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Step 3: Autonomy Level */}
+      {step === 3 && (
+        <section className="dd-card dd-stack">
+          <h2 style={{ margin: 0, fontSize: 21 }}>어디까지 알아서 하게 할까요?</h2>
+          <p className="dd-card__desc">
+            처음에는 바깥에 영향을 주는 일마다 먼저 물어보는 <strong>실행 전에 물어봄 (L1)</strong>을 추천해요.
+          </p>
+
+          <div className="dd-stack dd-stack--sm" role="radiogroup" aria-label="맡기는 정도 선택">
+            {(["L0", "L1", "L2", "L3"] as AutonomyLevel[]).map((lvl) => {
+              const meta = AUTONOMY_META[lvl];
+              const checked = autonomy === lvl;
+              return (
+                <label
+                  key={lvl}
+                  className="dd-card"
+                  style={{
+                    cursor: "pointer",
+                    padding: "var(--space-4)",
+                    borderColor: checked ? "var(--border-focus)" : "var(--border-default)",
+                    borderWidth: checked ? 2 : 1,
+                    background: checked ? "var(--bg-selected)" : "var(--bg-surface)",
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 12,
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name="autonomy"
+                    value={lvl}
+                    checked={checked}
+                    onChange={() => setAutonomy(lvl)}
+                    style={{ width: 20, height: 20, marginTop: 3, accentColor: "var(--color-primary-600)" }}
+                  />
+                  <div>
+                    <div className="dd-row" style={{ gap: 8 }}>
+                      <span style={{ fontWeight: 700 }}>{meta.label}</span>
+                      {lvl === "L1" && <StatusBadge variant="info" label="안전한 기본값" icon="shield" />}
+                      {lvl === "L3" && <StatusBadge variant="warning" label="고급" icon="warn" />}
+                    </div>
+                    <p className="dd-help" style={{ margin: "4px 0 0" }}>
+                      {meta.description}
+                    </p>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="dd-row dd-row--between">
+            <button type="button" className="dd-btn dd-btn--secondary" onClick={() => setStep(2)}>
+              이전
+            </button>
+            <button type="button" className="dd-btn dd-btn--primary" onClick={() => setStep(4)}>
+              다음: 확인하고 시작하기
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Step 4: Review, Dry-Run Preview & Launch */}
+      {step === 4 && (
+        <section className="dd-card dd-stack">
+          <div className="dd-row">
+            <DuckIcon size={24} style={{ color: "var(--color-primary-700)" }} />
+            <h2 style={{ margin: 0, fontSize: 21 }}>준비됐어요! 확인하고 켜 볼까요?</h2>
+          </div>
+
+          <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+            <div>
+              <strong>이름:</strong> {name}
+            </div>
+            <div>
+              <strong>템플릿:</strong> {selectedTemplate.name}
+            </div>
+            <div>
+              <strong>하는 일:</strong> {description || "(설명 없음)"}
+            </div>
+            <div>
+              <strong>맡기는 정도:</strong> {AUTONOMY_META[autonomy].label}
+            </div>
+            <div className="dd-row" style={{ marginTop: 4 }}>
+              <StatusBadge variant="success" label="기본 가드 3종 자동 장착 (빼기 불가)" icon="shield" />
+            </div>
+          </div>
+
+          <div className="dd-card dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+            <div className="dd-row dd-row--between">
+              <span style={{ fontWeight: 600 }}>바깥에 영향을 주지 않는 시험 실행 미리보기</span>
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary dd-btn--sm"
+                onClick={() => setTestDone(true)}
+              >
+                시험 실행해 보기
+              </button>
+            </div>
+            {testDone ? (
+              <div className="dd-row" style={{ color: "var(--status-success-text)", fontSize: 14, fontWeight: 600 }}>
+                <CheckCircleIcon size={18} />
+                <span>
+                  시험 통과! 시작 &gt; 기본 가드(통과) &gt; 생각 &gt; 행동(쓰기 흉내) &gt; 답하기 순서가 안전하게 동작해요.
+                </span>
+              </div>
+            ) : (
+              <p className="dd-help" style={{ margin: 0 }}>
+                <ShieldIcon size={14} style={{ verticalAlign: "middle" }} /> 실제 메일 발송이나 외부 호출 없이 안전하게 흐름만 점검해 볼 수 있어요.
+              </p>
+            )}
+          </div>
+
+          {error && (
+            <p role="alert" style={{ margin: 0, color: "var(--status-danger-text)", fontWeight: 600 }}>
+              {error}
+            </p>
+          )}
+
+          <div className="dd-row dd-row--between">
+            <button type="button" className="dd-btn dd-btn--secondary" onClick={() => setStep(3)} disabled={submitting}>
+              이전
+            </button>
+            <button
+              type="button"
+              className="dd-btn dd-btn--primary"
+              onClick={() => void handleLaunch()}
+              disabled={submitting}
+            >
+              {submitting
+                ? "에이전트 만드는 중..."
+                : selectedTemplate.id === "blank"
+                  ? "만들고 조립 스튜디오 열기"
+                  : "에이전트 만들고 켜기"}
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import type {
+  Agent,
+  Approval,
+  ApprovalDecision,
+  ApprovalScope,
+  AuditStatus,
+  AutonomyLevel,
+  BootstrapResponse,
+  BrainData,
+  BrainDiffLine,
+  BrainDiffResponse,
+  BrainVersion,
+  CompareBatch,
+  Connection,
+  CustomMarket,
+  GuardEvent,
+  KnowledgeDoc,
+  MarketPlugin,
+  MemoryItem,
+  Notification,
+  Run,
+  RuntimeBlock,
+  UserSettings,
+} from "./types";
+
+const API_BASE = "/api/v1";
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly reason?: string;
+
+  constructor(status: number, code: string, message: string, reason?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
+export class ReauthRequiredError extends ApiError {
+  constructor(reason: string) {
+    super(403, "reauth_required", reason || "보안을 완화하는 변경에는 본인 재확인이 필요해요.", reason);
+    this.name = "ReauthRequiredError";
+  }
+}
+
+export class BackendUnreachableError extends Error {
+  constructor(message = "서버에 연결할 수 없어요.") {
+    super(message);
+    this.name = "BackendUnreachableError";
+  }
+}
+
+async function request<T>(
+  path: string,
+  options?: {
+    method?: string;
+    body?: unknown;
+    reauthToken?: string;
+  }
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (options?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (options?.reauthToken) {
+    headers["X-Reauth-Token"] = options.reauthToken;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: options?.method ?? "GET",
+      credentials: "include",
+      headers,
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new BackendUnreachableError();
+  }
+
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new BackendUnreachableError(`서버 응답 오류 (${res.status})`);
+  }
+
+  const contentType = res.headers.get("content-type") ?? "";
+  const isJson = contentType.includes("application/json");
+  const payload = isJson ? await res.json().catch(() => ({})) : await res.text().catch(() => "");
+
+  if (!res.ok) {
+    const obj = (typeof payload === "object" && payload !== null ? payload : {}) as Record<string, unknown>;
+    const code = String(obj.code ?? obj.error ?? `http_${res.status}`);
+    const reason = String(obj.reason ?? obj.message ?? obj.detail ?? "");
+    if (res.status === 403 && code === "reauth_required") {
+      throw new ReauthRequiredError(reason || "보호를 줄이는 변경에는 본인 재확인이 필요해요.");
+    }
+    throw new ApiError(res.status, code, reason || `요청 처리에 실패했어요 (${res.status})`, reason);
+  }
+
+  if (res.status === 204) {
+    return {} as T;
+  }
+
+  return payload as T;
+}
+
+function asStringArray(val: unknown): string[] {
+  if (Array.isArray(val)) return val.map((x) => String(x)).filter(Boolean);
+  if (typeof val === "string") {
+    return val
+      .split(/\r?\n|,/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export function normalizeBrainVersion(raw: Record<string, unknown>): BrainVersion {
+  return {
+    id: String(raw.id ?? `brain-v${raw.version_number ?? 1}`),
+    version_number: Number(raw.version_number ?? raw.version ?? 1),
+    version_label: raw.version_label ? String(raw.version_label) : undefined,
+    sha256: raw.sha256 ? String(raw.sha256) : raw.hash ? String(raw.hash) : undefined,
+    hash: raw.hash ? String(raw.hash) : raw.sha256 ? String(raw.sha256) : undefined,
+    label: raw.label ? String(raw.label) : undefined,
+    persona: String(raw.persona ?? ""),
+    skills: asStringArray(raw.skills),
+    policy_do: asStringArray(raw.policy_do),
+    policy_dont: asStringArray(raw.policy_dont),
+    policy_ask_first: asStringArray(raw.policy_ask_first),
+    allowed_domains: asStringArray(raw.allowed_domains),
+    autonomy_level: (raw.autonomy_level as AutonomyLevel | undefined) ?? undefined,
+    raw_text: raw.raw_text !== undefined ? String(raw.raw_text) : undefined,
+    created_at: String(raw.created_at ?? new Date().toISOString()),
+    note: raw.note ? String(raw.note) : undefined,
+  };
+}
+
+export const api = {
+  getBootstrap(): Promise<BootstrapResponse> {
+    return request<BootstrapResponse>("/bootstrap");
+  },
+
+  setup(input: {
+    email: string;
+    password: string;
+    display_name: string;
+    workspace_name: string;
+    preview_ack: true;
+  }): Promise<BootstrapResponse> {
+    return request<BootstrapResponse>("/setup", { method: "POST", body: input });
+  },
+
+  login(input: { email: string; password: string }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/auth/login", { method: "POST", body: input });
+  },
+
+  logout(): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/auth/logout", { method: "POST" });
+  },
+
+  reauth(password: string): Promise<{ reauth_token: string; expires_at: string }> {
+    return request<{ reauth_token: string; expires_at: string }>("/auth/reauth", {
+      method: "POST",
+      body: { password },
+    });
+  },
+
+  listAgents(): Promise<{ agents?: Agent[] } | Agent[]> {
+    return request<{ agents?: Agent[] } | Agent[]>("/agents");
+  },
+
+  createAgent(input: {
+    name: string;
+    description: string;
+    template_id?: string;
+    autonomy_level: AutonomyLevel;
+  }): Promise<Agent> {
+    return request<Agent>("/agents", { method: "POST", body: input });
+  },
+
+  updateAgent(
+    agentId: string,
+    input: {
+      name?: string;
+      description?: string;
+      state?: string;
+      autonomy_level?: AutonomyLevel;
+    }
+  ): Promise<Agent> {
+    return request<Agent>(`/agents/${encodeURIComponent(agentId)}`, {
+      method: "PATCH",
+      body: input,
+    });
+  },
+
+  deleteAgent(agentId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  updateAssembly(
+    agentId: string,
+    input: { blocks: RuntimeBlock[]; save_as_candidate?: boolean; reauth_token?: string }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/assembly`, {
+      method: "PUT",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  promoteRevision(agentId: string, targetRevisionId?: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/revisions/promote`, {
+      method: "POST",
+      body: targetRevisionId ? { target_revision_id: targetRevisionId } : {},
+    });
+  },
+
+  rollbackRevision(agentId: string, targetRevisionId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/revisions/rollback`, {
+      method: "POST",
+      body: { target_revision_id: targetRevisionId },
+    });
+  },
+
+  async getBrain(agentId: string): Promise<{ current?: BrainVersion; versions: BrainVersion[] }> {
+    const raw = await request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/brain`);
+    const rawVersions = Array.isArray(raw.versions)
+      ? raw.versions
+      : Array.isArray(raw.brain_versions)
+        ? raw.brain_versions
+        : [];
+    const versions = rawVersions.map((v) => normalizeBrainVersion(v as Record<string, unknown>));
+    const currentRaw = (raw.current ?? raw.brain ?? raw.live ?? (raw.persona !== undefined ? raw : undefined)) as
+      | Record<string, unknown>
+      | undefined;
+    const current = currentRaw ? normalizeBrainVersion(currentRaw) : versions[0];
+    return { current, versions };
+  },
+
+  saveBrain(
+    agentId: string,
+    input: BrainData & {
+      save_as_candidate?: boolean;
+      reauth_token?: string;
+      note?: string;
+    }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/brain`, {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  async diffBrain(agentId: string, fromVer: string, toVer: string): Promise<BrainDiffResponse> {
+    const raw = await request<Record<string, unknown>>(
+      `/agents/${encodeURIComponent(agentId)}/brain/diff?from=${encodeURIComponent(fromVer)}&to=${encodeURIComponent(toVer)}`
+    );
+    const lines: BrainDiffLine[] = [];
+    if (Array.isArray(raw.lines)) {
+      for (const item of raw.lines as Array<Record<string, unknown>>) {
+        lines.push({
+          field: String(item.field ?? "뇌"),
+          kind:
+            item.kind === "added" || item.kind === "add" || item.type === "added"
+              ? "added"
+              : item.kind === "removed" || item.kind === "remove" || item.type === "removed"
+                ? "removed"
+                : "unchanged",
+          text: String(item.text ?? item.value ?? item.line ?? ""),
+        });
+      }
+    } else if (Array.isArray(raw.changes)) {
+      for (const item of raw.changes as Array<Record<string, unknown>>) {
+        const field = String(item.field ?? "변경");
+        if (item.before !== undefined && item.before !== "") {
+          lines.push({ field, kind: "removed", text: String(item.before) });
+        }
+        if (item.after !== undefined && item.after !== "") {
+          lines.push({ field, kind: "added", text: String(item.after) });
+        }
+      }
+    } else if (typeof raw.diff === "string") {
+      for (const line of raw.diff.split("\n")) {
+        if (line.startsWith("+")) {
+          lines.push({ field: "뇌", kind: "added", text: line.slice(1).trim() });
+        } else if (line.startsWith("-")) {
+          lines.push({ field: "뇌", kind: "removed", text: line.slice(1).trim() });
+        } else if (line.trim()) {
+          lines.push({ field: "뇌", kind: "unchanged", text: line.trim() });
+        }
+      }
+    }
+    return {
+      from_version: String(raw.from ?? raw.from_version ?? fromVer),
+      to_version: String(raw.to ?? raw.to_version ?? toVer),
+      lines,
+      summary: raw.summary ? String(raw.summary) : undefined,
+    };
+  },
+
+  rollbackBrain(
+    agentId: string,
+    input: { version_number: number; reauth_token?: string }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/brain/rollback`, {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  chat(agentId: string, input: { message: string; is_test_run?: boolean }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/chat`, {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  compare(
+    agentId: string,
+    input: { input_text: string; revision_a_id: string; revision_b_id: string }
+  ): Promise<CompareBatch> {
+    return request<CompareBatch>(`/agents/${encodeURIComponent(agentId)}/compare`, {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  pickCompareWinner(
+    agentId: string,
+    batchId: string,
+    winner: "A" | "B"
+  ): Promise<CompareBatch> {
+    return request<CompareBatch>(
+      `/agents/${encodeURIComponent(agentId)}/compare/${encodeURIComponent(batchId)}/pick`,
+      {
+        method: "POST",
+        body: { winner },
+      }
+    );
+  },
+
+  emergencyStop(agentId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/emergency-stop`, {
+      method: "POST",
+    });
+  },
+
+  async listRuns(): Promise<Run[]> {
+    const raw = await request<Run[] | { runs?: Run[] }>("/runs");
+    return Array.isArray(raw) ? raw : raw.runs ?? [];
+  },
+
+  getRun(runId: string): Promise<Run> {
+    return request<Run>(`/runs/${encodeURIComponent(runId)}`);
+  },
+
+  async listApprovals(): Promise<Approval[]> {
+    const raw = await request<Approval[] | { approvals?: Approval[] }>("/approvals");
+    return Array.isArray(raw) ? raw : raw.approvals ?? [];
+  },
+
+  decideApproval(
+    approvalId: string,
+    input: { decision: ApprovalDecision; scope: ApprovalScope; reauth_token?: string }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  async getMarketplace(): Promise<{ plugins: MarketPlugin[]; custom_markets: CustomMarket[] }> {
+    const raw = await request<MarketPlugin[] | { plugins?: MarketPlugin[]; marketplace?: MarketPlugin[]; custom_markets?: CustomMarket[] }>(
+      "/marketplace"
+    );
+    if (Array.isArray(raw)) {
+      return { plugins: raw, custom_markets: [] };
+    }
+    return {
+      plugins: raw.plugins ?? raw.marketplace ?? [],
+      custom_markets: raw.custom_markets ?? [],
+    };
+  },
+
+  addCustomMarket(input: {
+    name: string;
+    url: string;
+    public_key_hex: string;
+    reauth_token: string;
+  }): Promise<CustomMarket> {
+    return request<CustomMarket>("/marketplace/custom", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  installPlugin(input: { plugin_id: string; agent_id: string; consented: true }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/install", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  uninstallPlugin(input: { plugin_id: string }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/uninstall", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  ratePlugin(input: { plugin_id: string; score: number; review: string }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/rate", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  getSecurityOverview(): Promise<{
+    guard_events?: GuardEvent[];
+    audit_status?: AuditStatus;
+    sandbox_status?: BootstrapResponse["sandbox_status"];
+  }> {
+    return request("/security/overview");
+  },
+
+  verifyAuditChain(): Promise<AuditStatus> {
+    return request<AuditStatus>("/security/audit/verify", { method: "POST" });
+  },
+
+  async listConnections(): Promise<Connection[]> {
+    const raw = await request<Connection[] | { connections?: Connection[] }>("/connections");
+    return Array.isArray(raw) ? raw : raw.connections ?? [];
+  },
+
+  addConnection(input: {
+    service_name: string;
+    host: string;
+    scope: string;
+    secret_value: string;
+  }): Promise<Connection> {
+    return request<Connection>("/connections", { method: "POST", body: input });
+  },
+
+  deleteConnection(connectionId: string, deleteMemories: boolean): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/connections/${encodeURIComponent(connectionId)}?delete_memories=${deleteMemories ? "true" : "false"}`,
+      { method: "DELETE" }
+    );
+  },
+
+  async listKnowledge(): Promise<KnowledgeDoc[]> {
+    const raw = await request<KnowledgeDoc[] | { knowledge?: KnowledgeDoc[]; documents?: KnowledgeDoc[] }>("/knowledge");
+    return Array.isArray(raw) ? raw : raw.knowledge ?? raw.documents ?? [];
+  },
+
+  uploadKnowledge(input: { filename: string; content: string }): Promise<KnowledgeDoc> {
+    return request<KnowledgeDoc>("/knowledge", { method: "POST", body: input });
+  },
+
+  deleteKnowledge(docId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/knowledge/${encodeURIComponent(docId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async listMemories(): Promise<MemoryItem[]> {
+    const raw = await request<MemoryItem[] | { memories?: MemoryItem[] }>("/memories");
+    return Array.isArray(raw) ? raw : raw.memories ?? [];
+  },
+
+  deleteMemory(memoryId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/memories/${encodeURIComponent(memoryId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async listNotifications(): Promise<Notification[]> {
+    const raw = await request<Notification[] | { notifications?: Notification[] }>("/notifications");
+    return Array.isArray(raw) ? raw : raw.notifications ?? [];
+  },
+
+  markAllNotificationsRead(): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/notifications/read-all", { method: "POST" });
+  },
+
+  updateSettings(input: {
+    theme: string;
+    sound_enabled: boolean;
+    quiet_hours_enabled: boolean;
+    quiet_start: string;
+    quiet_end: string;
+  }): Promise<UserSettings> {
+    return request<UserSettings>("/settings", { method: "PUT", body: input });
+  },
+
+  subscribeEvents(onEvent: (eventType: string, data: Record<string, unknown>) => void): () => void {
+    if (typeof window === "undefined" || typeof EventSource === "undefined") {
+      return () => undefined;
+    }
+
+    const source = new EventSource(`${API_BASE}/events/stream`, { withCredentials: true });
+    const parseAndEmit = (type: string) => (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        onEvent(String(parsed.type ?? type), parsed);
+      } catch {
+        onEvent(type, { raw: String(ev.data) });
+      }
+    };
+
+    source.onmessage = parseAndEmit("message");
+    const knownEvents = [
+      "notification",
+      "approval_created",
+      "approval_updated",
+      "run_updated",
+      "guard_event",
+      "brain_updated",
+      "assembly_updated",
+    ];
+    for (const evName of knownEvents) {
+      source.addEventListener(evName, parseAndEmit(evName) as EventListener);
+    }
+
+    source.onerror = () => {
+      // Browser EventSource automatically retries with backoff; keep silent on disconnect.
+    };
+
+    return () => {
+      source.close();
+    };
+  },
+};

@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Command duckduck is the single-binary runtime entrypoint for the DuckDuck personal
+// AI agent platform (ADR-001, F-828, OD-166).
+//
+// Deployment modes:
+//   - Production / container multi-process isolation (ADR-001):
+//       duckduck keygen --keydir /run/duckduck/keys
+//       duckduck --role keys     --keydir ... --socket /run/duckduck/keys.sock --data-dir /var/lib/duckduck/keys
+//       duckduck --role guard    --keydir ... --socket /run/duckduck/guard.sock --keys-socket ...
+//       duckduck --role egress   --keydir ... --socket /run/duckduck/egress.sock --keys-socket ...
+//       duckduck --role sandboxd --keydir ... --socket /run/duckduck/sandboxd.sock --keys-socket ... --egress-socket ...
+//       duckduck --role engine   --keydir ... --socket /run/duckduck/engine.sock --keys-socket ... --guard-socket ... --egress-socket ... --sandboxd-socket ... --core-socket ...
+//       duckduck --role core     --keydir ... --socket /run/duckduck/core.sock --listen 127.0.0.1:8080 --static-dir web/dist ...
+//
+//   - Local all-in-one dev supervisor (runs all 6 F-828 isolated role servers):
+//       duckduck up --listen 127.0.0.1:8080 --data-dir .duckduck-data --static-dir web/dist
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	keyscore "github.com/0xmhha/duckduck/internal/contracts/keysclient/core"
+	keysegress "github.com/0xmhha/duckduck/internal/contracts/keysclient/egress"
+	keysengine "github.com/0xmhha/duckduck/internal/contracts/keysclient/engine"
+	keysguard "github.com/0xmhha/duckduck/internal/contracts/keysclient/guard"
+	keyssandbox "github.com/0xmhha/duckduck/internal/contracts/keysclient/sandboxd"
+	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/roles/core"
+	"github.com/0xmhha/duckduck/internal/roles/egress"
+	"github.com/0xmhha/duckduck/internal/roles/engine"
+	"github.com/0xmhha/duckduck/internal/roles/guard"
+	"github.com/0xmhha/duckduck/internal/roles/keys"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd"
+)
+
+const versionString = "0.1.0-preview"
+
+var allRoles = []serviceauth.Role{
+	serviceauth.RoleKeys,
+	serviceauth.RoleGuard,
+	serviceauth.RoleEgress,
+	serviceauth.RoleSandboxd,
+	serviceauth.RoleEngine,
+	serviceauth.RoleCore,
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.LUTC)
+
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "version", "--version", "-v":
+			fmt.Printf("duckduck %s\n", versionString)
+			return
+		case "keygen":
+			if err := runKeygen(args[1:]); err != nil {
+				log.Fatalf("duckduck keygen: %v", err)
+			}
+			return
+		case "up":
+			if err := runUp(args[1:]); err != nil {
+				log.Fatalf("duckduck up: %v", err)
+			}
+			return
+		case "help", "--help", "-h":
+			printUsage()
+			return
+		}
+	}
+
+	// Single-role mode when --role is passed, otherwise default to `up` if no flags.
+	if hasRoleFlag(args) {
+		if err := runSingleRole(args); err != nil {
+			log.Fatalf("duckduck: %v", err)
+		}
+		return
+	}
+
+	if err := runUp(args); err != nil {
+		log.Fatalf("duckduck up: %v", err)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`DuckDuck Personal AI Agent Platform (AGPL-3.0-only)
+
+Usage:
+  duckduck up [flags]               Start all 6 isolated F-828 roles locally (dev supervisor)
+  duckduck --role <role> [flags]    Start a single isolated process role:
+                                    keys | guard | egress | sandboxd | engine | core
+  duckduck keygen --keydir <dir>    Generate per-role Ed25519 identity keys (0600) + public_keys.json
+  duckduck version                  Print version information`)
+}
+
+func hasRoleFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--role" || a == "-role" || strings.HasPrefix(a, "--role=") || strings.HasPrefix(a, "-role=") {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Per-role Ed25519 F-828 key persistence ---
+
+type publicKeyBundleFile struct {
+	Version int               `json:"version"`
+	Keys    map[string]string `json:"keys"` // role -> base64url raw Ed25519 public key
+}
+
+func generateKeyDir(keyDir string, force bool) (*serviceauth.KeyBundle, error) {
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create keydir: %w", err)
+	}
+	pubPath := filepath.Join(keyDir, "public_keys.json")
+	if !force {
+		if _, err := os.Stat(pubPath); err == nil {
+			return loadAllKeys(keyDir)
+		}
+	}
+	kb, err := serviceauth.GenerateDevKeyBundle()
+	if err != nil {
+		return nil, err
+	}
+	pubFile := publicKeyBundleFile{
+		Version: 1,
+		Keys:    make(map[string]string, len(allRoles)),
+	}
+	for _, role := range allRoles {
+		privEnc := base64.RawURLEncoding.EncodeToString(kb.Private[role])
+		privPath := filepath.Join(keyDir, string(role)+".key")
+		if err := os.WriteFile(privPath, []byte(privEnc+"\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("write %s key: %w", role, err)
+		}
+		pubFile.Keys[string(role)] = base64.RawURLEncoding.EncodeToString(kb.Public[role])
+	}
+	rawPub, err := json.MarshalIndent(pubFile, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(pubPath, append(rawPub, '\n'), 0o644); err != nil {
+		return nil, fmt.Errorf("write public_keys.json: %w", err)
+	}
+	return kb, nil
+}
+
+func loadAllKeys(keyDir string) (*serviceauth.KeyBundle, error) {
+	pubMap, err := loadPublicKeys(keyDir)
+	if err != nil {
+		return nil, err
+	}
+	kb := &serviceauth.KeyBundle{
+		Private: make(map[serviceauth.Role]ed25519.PrivateKey, len(allRoles)),
+		Public:  pubMap,
+	}
+	for _, role := range allRoles {
+		priv, err := loadPrivateKey(keyDir, role)
+		if err != nil {
+			return nil, err
+		}
+		kb.Private[role] = priv
+	}
+	return kb, nil
+}
+
+func loadRoleIdentity(keyDir string, role serviceauth.Role) (*serviceauth.Identity, error) {
+	pubMap, err := loadPublicKeys(keyDir)
+	if err != nil {
+		return nil, err
+	}
+	priv, err := loadPrivateKey(keyDir, role)
+	if err != nil {
+		return nil, err
+	}
+	return &serviceauth.Identity{
+		Self:     role,
+		PrivKey:  priv,
+		PeerKeys: pubMap,
+	}, nil
+}
+
+func loadPublicKeys(keyDir string) (map[serviceauth.Role]ed25519.PublicKey, error) {
+	raw, err := os.ReadFile(filepath.Join(keyDir, "public_keys.json"))
+	if err != nil {
+		return nil, fmt.Errorf("read public_keys.json: %w", err)
+	}
+	var pf publicKeyBundleFile
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		return nil, fmt.Errorf("parse public_keys.json: %w", err)
+	}
+	out := make(map[serviceauth.Role]ed25519.PublicKey, len(pf.Keys))
+	for r, b64 := range pf.Keys {
+		dec, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(b64))
+		if err != nil || len(dec) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid public key for role %q", r)
+		}
+		out[serviceauth.Role(r)] = ed25519.PublicKey(dec)
+	}
+	return out, nil
+}
+
+func loadPrivateKey(keyDir string, role serviceauth.Role) (ed25519.PrivateKey, error) {
+	raw, err := os.ReadFile(filepath.Join(keyDir, string(role)+".key"))
+	if err != nil {
+		return nil, fmt.Errorf("read %s private key: %w", role, err)
+	}
+	dec, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(dec) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("invalid ed25519 private key for role %q", role)
+	}
+	return ed25519.PrivateKey(dec), nil
+}
+
+func runKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	keyDir := fs.String("keydir", ".duckduck-data/identities", "directory to write per-role Ed25519 keys")
+	force := fs.Bool("force", false, "overwrite existing identity keys")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if _, err := generateKeyDir(*keyDir, *force); err != nil {
+		return err
+	}
+	fmt.Printf("generated 6-role F-828 Ed25519 identities in %s\n", *keyDir)
+	return nil
+}
+
+// --- Single Isolated Role Process Mode (ADR-001) ---
+
+func runSingleRole(args []string) error {
+	fs := flag.NewFlagSet("role", flag.ContinueOnError)
+	roleName := fs.String("role", "", "isolated process role (keys|guard|egress|sandboxd|engine|core)")
+	keyDir := fs.String("keydir", "/run/duckduck/identities", "directory with <role>.key and public_keys.json")
+	socketPath := fs.String("socket", "", "UDS socket path for this role (defaults to /run/duckduck/<role>.sock)")
+	dataDir := fs.String("data-dir", ".duckduck-data", "persistent data directory")
+	pgDataDir := fs.String("pg-data-dir", "", "PostgreSQL data directory (asserted separate from keys/ledger)")
+	listenAddr := fs.String("listen", "127.0.0.1:8080", "public HTTP listen address (core role only)")
+	staticDir := fs.String("static-dir", defaultStaticDir(), "SPA static asset directory (core role only)")
+	auditRegistry := fs.String("audit-registry", defaultAuditRegistry(), "path to spec/registries/audit_events.json (core role only)")
+	devAllowRunc := fs.Bool("sandbox-dev-runc", false, "opt-in hardened Docker runc driver for local dev (OD-166)")
+	dockerBin := fs.String("docker-bin", "", "optional custom docker binary path")
+	secureCookies := fs.Bool("secure-cookies", false, "set Secure flag on session cookies (enable behind TLS)")
+
+	keysSock := fs.String("keys-socket", "/run/duckduck/keys.sock", "peer keys UDS socket")
+	guardSock := fs.String("guard-socket", "/run/duckduck/guard.sock", "peer guard UDS socket")
+	egressSock := fs.String("egress-socket", "/run/duckduck/egress.sock", "peer egress UDS socket")
+	sandboxdSock := fs.String("sandboxd-socket", "/run/duckduck/sandboxd.sock", "peer sandboxd UDS socket")
+	engineSock := fs.String("engine-socket", "/run/duckduck/engine.sock", "peer engine UDS socket")
+	coreSock := fs.String("core-socket", "/run/duckduck/core.sock", "peer core internal UDS socket")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	role := serviceauth.Role(strings.ToLower(strings.TrimSpace(*roleName)))
+	if *socketPath == "" {
+		*socketPath = filepath.Join("/run/duckduck", string(role)+".sock")
+	}
+
+	id, err := loadRoleIdentity(*keyDir, role)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	switch role {
+	case serviceauth.RoleKeys:
+		srv, err := keys.NewServer(keys.Config{
+			Identity:  id,
+			DataDir:   filepath.Join(*dataDir, "keys"),
+			PGDataDir: *pgDataDir,
+		})
+		if err != nil {
+			return err
+		}
+		if err := srv.StartUDS(*socketPath); err != nil {
+			_ = srv.Close()
+			return err
+		}
+		log.Printf("[keys] listening on UDS %s", *socketPath)
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+
+	case serviceauth.RoleGuard:
+		kc := keysguard.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second))
+		srv, err := guard.NewServer(guard.Config{
+			Identity:   id,
+			KeysClient: kc,
+		})
+		if err != nil {
+			return err
+		}
+		log.Printf("[guard] listening on UDS %s", *socketPath)
+		return srv.ListenAndServeUDS(ctx, *socketPath)
+
+	case serviceauth.RoleEgress:
+		kc := keysegress.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second))
+		srv, err := egress.NewServer(egress.Config{
+			Identity:   id,
+			KeysClient: kc,
+		})
+		if err != nil {
+			return err
+		}
+		log.Printf("[egress] listening on UDS %s", *socketPath)
+		return srv.ListenAndServeUDS(ctx, *socketPath)
+
+	case serviceauth.RoleSandboxd:
+		kc := keyssandbox.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second))
+		egUDS := serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second)
+		srv, err := sandboxd.NewServer(sandboxd.Config{
+			Identity:     id,
+			KeysClient:   kc,
+			EgressUDS:    egUDS,
+			DevAllowRunc: *devAllowRunc,
+			DockerBin:    *dockerBin,
+		})
+		if err != nil {
+			return err
+		}
+		log.Printf("[sandboxd] listening on UDS %s (isolation=%s)", *socketPath, srv.Driver().Mode())
+		return srv.ListenAndServeUDS(ctx, *socketPath)
+
+	case serviceauth.RoleEngine:
+		srv, err := engine.NewServer(engine.Config{
+			Identity:       id,
+			KeysClient:     keysengine.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
+			GuardClient:    serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
+			EgressClient:   serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 120*time.Second),
+			SandboxdClient: serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
+			CoreClient:     serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 15*time.Second),
+		})
+		if err != nil {
+			return err
+		}
+		log.Printf("[engine] listening on UDS %s", *socketPath)
+		return srv.ListenAndServeUDS(ctx, *socketPath)
+
+	case serviceauth.RoleCore:
+		srv, err := core.NewServer(core.Config{
+			Identity:          id,
+			KeysClient:        keyscore.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
+			GuardClient:       serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
+			EgressClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second),
+			SandboxdClient:    serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
+			EngineClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEngine, *engineSock, 120*time.Second),
+			DataDir:           filepath.Join(*dataDir, "core"),
+			PGDataDir:         *pgDataDir,
+			StaticDir:         *staticDir,
+			AuditRegistryPath: *auditRegistry,
+			SecureCookies:     *secureCookies,
+		})
+		if err != nil {
+			return err
+		}
+		errCh := make(chan error, 2)
+		go func() {
+			log.Printf("[core] internal F-828 RPC listening on UDS %s", *socketPath)
+			errCh <- srv.ServeInternalUDS(*socketPath)
+		}()
+		go func() {
+			log.Printf("[core] public API & Web UI listening on http://%s (static=%q)", *listenAddr, *staticDir)
+			errCh <- srv.ListenAndServe(*listenAddr)
+		}()
+		select {
+		case <-ctx.Done():
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return srv.Close(shutCtx)
+		case err := <-errCh:
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Close(shutCtx)
+			return err
+		}
+
+	default:
+		return fmt.Errorf("unknown --role %q (expected keys|guard|egress|sandboxd|engine|core)", *roleName)
+	}
+}
+
+// --- Local Dev All-6-Roles Supervisor Mode (`duckduck up`) ---
+
+func runUp(args []string) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	listenAddr := fs.String("listen", "127.0.0.1:8080", "public HTTP listen address")
+	dataDir := fs.String("data-dir", ".duckduck-data", "persistent local data directory")
+	staticDir := fs.String("static-dir", defaultStaticDir(), "SPA static directory (web/dist)")
+	auditRegistry := fs.String("audit-registry", defaultAuditRegistry(), "path to spec/registries/audit_events.json")
+	transport := fs.String("transport", "uds", "inter-role transport: uds (6 0600 sockets) or inproc (F-828 signed HTTP in-process)")
+	socketDir := fs.String("socket-dir", "", "directory for UDS sockets (defaults to <data-dir>/sockets)")
+	devAllowRunc := fs.Bool("sandbox-dev-runc", false, "opt-in hardened Docker runc driver for local dev (OD-166)")
+	dockerBin := fs.String("docker-bin", "", "optional custom docker binary path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absData, 0o700); err != nil {
+		return err
+	}
+
+	keyDir := filepath.Join(absData, "identities")
+	kb, err := generateKeyDir(keyDir, false)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mode := strings.ToLower(strings.TrimSpace(*transport))
+	switch mode {
+	case "uds":
+		sockDir := *socketDir
+		if sockDir == "" {
+			sockDir = filepath.Join(absData, "sockets")
+		}
+		return runUpUDS(ctx, kb, absData, sockDir, *listenAddr, *staticDir, *auditRegistry, *devAllowRunc, *dockerBin)
+	case "inproc":
+		return runUpInProc(ctx, kb, absData, *listenAddr, *staticDir, *auditRegistry, *devAllowRunc, *dockerBin)
+	default:
+		return fmt.Errorf("invalid --transport %q (expected uds or inproc)", *transport)
+	}
+}
+
+func runUpUDS(
+	ctx context.Context,
+	kb *serviceauth.KeyBundle,
+	dataDir, sockDir, listenAddr, staticDir, auditRegistry string,
+	devAllowRunc bool,
+	dockerBin string,
+) error {
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return err
+	}
+
+	sockKeys := filepath.Join(sockDir, "keys.sock")
+	sockGuard := filepath.Join(sockDir, "guard.sock")
+	sockEgress := filepath.Join(sockDir, "egress.sock")
+	sockSandboxd := filepath.Join(sockDir, "sandboxd.sock")
+	sockEngine := filepath.Join(sockDir, "engine.sock")
+	sockCore := filepath.Join(sockDir, "core.sock")
+
+	// 1. Start isolated keys role first.
+	keysSrv, err := keys.NewServer(keys.Config{
+		Identity: kb.IdentityFor(serviceauth.RoleKeys),
+		DataDir:  filepath.Join(dataDir, "keys"),
+	})
+	if err != nil {
+		return fmt.Errorf("init keys: %w", err)
+	}
+	if err := keysSrv.StartUDS(sockKeys); err != nil {
+		_ = keysSrv.Close()
+		return fmt.Errorf("start keys UDS: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = keysSrv.Shutdown(shutCtx)
+	}()
+
+	// 2. Initialize guard, egress, sandboxd, engine, core with strictly role-scoped UDS clients.
+	guardID := kb.IdentityFor(serviceauth.RoleGuard)
+	guardSrv, err := guard.NewServer(guard.Config{
+		Identity:   guardID,
+		KeysClient: keysguard.New(serviceauth.NewUDSClient(guardID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+	})
+	if err != nil {
+		return fmt.Errorf("init guard: %w", err)
+	}
+
+	egressID := kb.IdentityFor(serviceauth.RoleEgress)
+	egressSrv, err := egress.NewServer(egress.Config{
+		Identity:   egressID,
+		KeysClient: keysegress.New(serviceauth.NewUDSClient(egressID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+	})
+	if err != nil {
+		return fmt.Errorf("init egress: %w", err)
+	}
+
+	sandboxID := kb.IdentityFor(serviceauth.RoleSandboxd)
+	sandboxSrv, err := sandboxd.NewServer(sandboxd.Config{
+		Identity:     sandboxID,
+		KeysClient:   keyssandbox.New(serviceauth.NewUDSClient(sandboxID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		EgressUDS:    serviceauth.NewUDSClient(sandboxID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
+		DevAllowRunc: devAllowRunc,
+		DockerBin:    dockerBin,
+	})
+	if err != nil {
+		return fmt.Errorf("init sandboxd: %w", err)
+	}
+
+	engineID := kb.IdentityFor(serviceauth.RoleEngine)
+	engineSrv, err := engine.NewServer(engine.Config{
+		Identity:       engineID,
+		KeysClient:     keysengine.New(serviceauth.NewUDSClient(engineID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardClient:    serviceauth.NewUDSClient(engineID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		EgressClient:   serviceauth.NewUDSClient(engineID, serviceauth.RoleEgress, sockEgress, 120*time.Second),
+		SandboxdClient: serviceauth.NewUDSClient(engineID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
+		CoreClient:     serviceauth.NewUDSClient(engineID, serviceauth.RoleCore, sockCore, 15*time.Second),
+	})
+	if err != nil {
+		return fmt.Errorf("init engine: %w", err)
+	}
+
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+	coreSrv, err := core.NewServer(core.Config{
+		Identity:          coreID,
+		KeysClient:        keyscore.New(serviceauth.NewUDSClient(coreID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardClient:       serviceauth.NewUDSClient(coreID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		EgressClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
+		SandboxdClient:    serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
+		EngineClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
+		DataDir:           filepath.Join(dataDir, "core"),
+		StaticDir:         staticDir,
+		AuditRegistryPath: auditRegistry,
+	})
+	if err != nil {
+		return fmt.Errorf("init core: %w", err)
+	}
+
+	subCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 6)
+	launch := func(name string, fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("%s: %w", name, err)
+			}
+		}()
+	}
+
+	launch("guard", func() error { return guardSrv.ListenAndServeUDS(subCtx, sockGuard) })
+	launch("egress", func() error { return egressSrv.ListenAndServeUDS(subCtx, sockEgress) })
+	launch("sandboxd", func() error { return sandboxSrv.ListenAndServeUDS(subCtx, sockSandboxd) })
+	launch("engine", func() error { return engineSrv.ListenAndServeUDS(subCtx, sockEngine) })
+	launch("core-uds", func() error { return coreSrv.ServeInternalUDS(sockCore) })
+	launch("core-http", func() error { return coreSrv.ListenAndServe(listenAddr) })
+
+	log.Printf("DuckDuck %s ready on http://%s (6 F-828 roles over UDS in %s, sandbox=%s)",
+		versionString, listenAddr, sockDir, sandboxSrv.Driver().Mode())
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+		log.Printf("shutting down DuckDuck cleanly...")
+	case err := <-errCh:
+		runErr = err
+		log.Printf("role server exited with error: %v", err)
+	}
+
+	cancelAll()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutCancel()
+	_ = coreSrv.Close(shutCtx)
+	wg.Wait()
+	return runErr
+}
+
+func runUpInProc(
+	ctx context.Context,
+	kb *serviceauth.KeyBundle,
+	dataDir, listenAddr, staticDir, auditRegistry string,
+	devAllowRunc bool,
+	dockerBin string,
+) error {
+	keysSrv, err := keys.NewServer(keys.Config{
+		Identity: kb.IdentityFor(serviceauth.RoleKeys),
+		DataDir:  filepath.Join(dataDir, "keys"),
+	})
+	if err != nil {
+		return fmt.Errorf("init keys: %w", err)
+	}
+	defer func() { _ = keysSrv.Close() }()
+
+	keysRT := &handlerRoundTripper{handler: keysSrv.Handler()}
+
+	guardID := kb.IdentityFor(serviceauth.RoleGuard)
+	guardSrv, err := guard.NewServer(guard.Config{
+		Identity:   guardID,
+		KeysClient: keysguard.New(serviceauth.NewInProcessClient(guardID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+	})
+	if err != nil {
+		return fmt.Errorf("init guard: %w", err)
+	}
+	guardRT := &handlerRoundTripper{handler: guardSrv.Handler()}
+
+	egressID := kb.IdentityFor(serviceauth.RoleEgress)
+	egressSrv, err := egress.NewServer(egress.Config{
+		Identity:   egressID,
+		KeysClient: keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+	})
+	if err != nil {
+		return fmt.Errorf("init egress: %w", err)
+	}
+	egressRT := &handlerRoundTripper{handler: egressSrv.Handler()}
+
+	sandboxID := kb.IdentityFor(serviceauth.RoleSandboxd)
+	sandboxSrv, err := sandboxd.NewServer(sandboxd.Config{
+		Identity:     sandboxID,
+		KeysClient:   keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		EgressUDS:    serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		DevAllowRunc: devAllowRunc,
+		DockerBin:    dockerBin,
+	})
+	if err != nil {
+		return fmt.Errorf("init sandboxd: %w", err)
+	}
+	sandboxRT := &handlerRoundTripper{handler: sandboxSrv.Handler()}
+
+	coreRT := &handlerRoundTripper{}
+
+	engineID := kb.IdentityFor(serviceauth.RoleEngine)
+	engineSrv, err := engine.NewServer(engine.Config{
+		Identity:       engineID,
+		KeysClient:     keysengine.New(serviceauth.NewInProcessClient(engineID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardClient:    serviceauth.NewInProcessClient(engineID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		EgressClient:   serviceauth.NewInProcessClient(engineID, serviceauth.RoleEgress, "http://egress.local", egressRT, 120*time.Second),
+		SandboxdClient: serviceauth.NewInProcessClient(engineID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
+		CoreClient:     serviceauth.NewInProcessClient(engineID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
+	})
+	if err != nil {
+		return fmt.Errorf("init engine: %w", err)
+	}
+	engineRT := &handlerRoundTripper{handler: engineSrv.Handler()}
+
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+	coreSrv, err := core.NewServer(core.Config{
+		Identity:          coreID,
+		KeysClient:        keyscore.New(serviceauth.NewInProcessClient(coreID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardClient:       serviceauth.NewInProcessClient(coreID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		EgressClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		SandboxdClient:    serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
+		EngineClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 120*time.Second),
+		DataDir:           filepath.Join(dataDir, "core"),
+		StaticDir:         staticDir,
+		AuditRegistryPath: auditRegistry,
+	})
+	if err != nil {
+		return fmt.Errorf("init core: %w", err)
+	}
+	coreRT.set(coreSrv.Handler())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- coreSrv.ListenAndServe(listenAddr)
+	}()
+
+	log.Printf("DuckDuck %s ready on http://%s (6 F-828 roles in-process transport, sandbox=%s)",
+		versionString, listenAddr, sandboxSrv.Driver().Mode())
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return coreSrv.Close(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}
+
+// handlerRoundTripper dispatches full HTTP requests (including F-828 Ed25519 tokens
+// and JSON serialization) directly into an isolated role's http.Handler without socket I/O.
+type handlerRoundTripper struct {
+	mu      sync.RWMutex
+	handler http.Handler
+}
+
+func (h *handlerRoundTripper) set(handler http.Handler) {
+	h.mu.Lock()
+	h.handler = handler
+	h.mu.Unlock()
+}
+
+func (h *handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	h.mu.RLock()
+	target := h.handler
+	h.mu.RUnlock()
+	if target == nil {
+		return nil, errors.New("inproc transport: target role handler not initialized")
+	}
+	rec := &bufResponseWriter{
+		header: make(http.Header),
+		code:   http.StatusOK,
+	}
+	target.ServeHTTP(rec, req)
+	return &http.Response{
+		StatusCode:    rec.code,
+		Status:        fmt.Sprintf("%d %s", rec.code, http.StatusText(rec.code)),
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        rec.header,
+		Body:          io.NopCloser(bytes.NewReader(rec.buf.Bytes())),
+		ContentLength: int64(rec.buf.Len()),
+		Request:       req,
+	}, nil
+}
+
+type bufResponseWriter struct {
+	header http.Header
+	buf    bytes.Buffer
+	code   int
+	wrote  bool
+}
+
+func (w *bufResponseWriter) Header() http.Header { return w.header }
+func (w *bufResponseWriter) WriteHeader(code int) {
+	if !w.wrote {
+		w.code = code
+		w.wrote = true
+	}
+}
+func (w *bufResponseWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.buf.Write(p)
+}
+
+func defaultStaticDir() string {
+	if info, err := os.Stat("web/dist"); err == nil && info.IsDir() {
+		return "web/dist"
+	}
+	return ""
+}
+
+func defaultAuditRegistry() string {
+	p := filepath.Join("spec", "registries", "audit_events.json")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
+}

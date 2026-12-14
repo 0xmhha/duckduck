@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# DuckDuck 6-Role Isolated Self-Host Topology (ADR-001, ADR-014, ADR-015, F-828, OD-166)
+#
+# Network security invariants enforced by Compose networks:
+#   - `internal_net` (`internal: true`): NO outbound internet route for keys, guard, sandboxd, engine, core, postgres.
+#   - `egress_net`: ONLY the `egress` role attaches to external outbound internet (ADR-014).
+#   - `public_net`: ONLY the `core` role exposes the Web UI / API port (bound to 127.0.0.1:8080 by default).
+#   - Inter-role RPCs flow over 0600 Unix Domain Sockets in `/run/duckduck` authenticated with F-828 Ed25519 keys.
+#   - Linux production hosts SHOULD install gVisor (`runsc`) so `sandboxd` runs in `isolated` mode (ADR-004).
+
+services:
+  keygen:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["keygen", "--keydir", "/run/duckduck/identities"]
+    volumes:
+      - run_identities:/run/duckduck/identities
+    networks:
+      - internal_net
+    restart: "no"
+
+  postgres-main:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: duckduck
+      POSTGRES_USER: duckduck_admin
+      POSTGRES_PASSWORD: ${DUCKDUCK_PG_PASSWORD:?set DUCKDUCK_PG_PASSWORD in .env}
+    volumes:
+      - pg_main_data:/var/lib/postgresql/data
+      - ../migrations/main:/docker-entrypoint-initdb.d:ro
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U duckduck_admin -d duckduck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres-guard:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: duckduck_guard
+      POSTGRES_USER: duckduck_guard_admin
+      POSTGRES_PASSWORD: ${DUCKDUCK_GUARD_PG_PASSWORD:?set DUCKDUCK_GUARD_PG_PASSWORD in .env}
+    volumes:
+      - pg_guard_data:/var/lib/postgresql/data
+      - ../migrations/guard:/docker-entrypoint-initdb.d:ro
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U duckduck_guard_admin -d duckduck_guard"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  keys:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+    command:
+      - "--role=keys"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/keys.sock"
+      - "--data-dir=/var/lib/duckduck/keys"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+      - keys_data:/var/lib/duckduck/keys
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+
+  guard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - keys
+      - postgres-guard
+    command:
+      - "--role=guard"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/guard.sock"
+      - "--keys-socket=/run/duckduck/sockets/keys.sock"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+
+  egress:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - keys
+    command:
+      - "--role=egress"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/egress.sock"
+      - "--keys-socket=/run/duckduck/sockets/keys.sock"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+      - egress_net
+
+  sandboxd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - keys
+      - egress
+    command:
+      - "--role=sandboxd"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/sandboxd.sock"
+      - "--keys-socket=/run/duckduck/sockets/keys.sock"
+      - "--egress-socket=/run/duckduck/sockets/egress.sock"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+
+  engine:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - keys
+      - guard
+      - egress
+      - sandboxd
+      - postgres-main
+    command:
+      - "--role=engine"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/engine.sock"
+      - "--keys-socket=/run/duckduck/sockets/keys.sock"
+      - "--guard-socket=/run/duckduck/sockets/guard.sock"
+      - "--egress-socket=/run/duckduck/sockets/egress.sock"
+      - "--sandboxd-socket=/run/duckduck/sockets/sandboxd.sock"
+      - "--core-socket=/run/duckduck/sockets/core.sock"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+
+  core:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - keys
+      - guard
+      - egress
+      - sandboxd
+      - engine
+      - postgres-main
+    command:
+      - "--role=core"
+      - "--keydir=/run/duckduck/identities"
+      - "--socket=/run/duckduck/sockets/core.sock"
+      - "--listen=0.0.0.0:8080"
+      - "--data-dir=/var/lib/duckduck/core"
+      - "--static-dir=/app/web/dist"
+      - "--audit-registry=/app/spec/registries/audit_events.json"
+      - "--keys-socket=/run/duckduck/sockets/keys.sock"
+      - "--guard-socket=/run/duckduck/sockets/guard.sock"
+      - "--egress-socket=/run/duckduck/sockets/egress.sock"
+      - "--sandboxd-socket=/run/duckduck/sockets/sandboxd.sock"
+      - "--engine-socket=/run/duckduck/sockets/engine.sock"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - run_identities:/run/duckduck/identities:ro
+      - run_sockets:/run/duckduck/sockets
+      - core_data:/var/lib/duckduck/core
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal_net
+      - public_net
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: true
+  egress_net:
+    driver: bridge
+  public_net:
+    driver: bridge
+
+volumes:
+  run_identities:
+  run_sockets:
+  keys_data:
+  core_data:
+  pg_main_data:
+  pg_guard_data:

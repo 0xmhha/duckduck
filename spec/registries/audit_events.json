@@ -1,0 +1,1503 @@
+{
+  "$comment": "// SPDX-License-Identifier: Apache-2.0",
+  "registry": "duckduck.audit_events",
+  "version": "1.0.0",
+  "source_spec": "F-815 동작 12 (OD-161, OD-162, OD-168)",
+  "count": 166,
+  "events": [
+    {
+      "code": "account_created",
+      "display_name_ko": "계정 만듦",
+      "source_features": ["F-801", "F-824"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "User or initial administrator account created."
+    },
+    {
+      "code": "profile_changed",
+      "display_name_ko": "프로필 바꿈",
+      "source_features": ["F-801"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Account profile metadata updated."
+    },
+    {
+      "code": "email_changed",
+      "display_name_ko": "이메일 바꿈",
+      "source_features": ["F-801"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Account email address changed after re-authentication."
+    },
+    {
+      "code": "signup_invite_created",
+      "display_name_ko": "가입 초대 링크 만듦",
+      "source_features": ["F-801"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator generated a single-use signup invite link."
+    },
+    {
+      "code": "signup_invite_used",
+      "display_name_ko": "가입 초대 링크 씀",
+      "source_features": ["F-801"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Signup invite link consumed to register a new account."
+    },
+    {
+      "code": "sign_in",
+      "display_name_ko": "로그인",
+      "source_features": ["F-803", "F-817"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "User or operator authentication sign-in attempt recorded."
+    },
+    {
+      "code": "mfa_changed",
+      "display_name_ko": "다중 인증 바꿈(끄기, 수단 바꾸기, 복구 코드 다시 만들기)",
+      "source_features": ["F-803"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Multi-factor authentication disabled, method changed, or recovery codes regenerated."
+    },
+    {
+      "code": "connection_paused",
+      "display_name_ko": "다중 인증을 꺼서 연결이 멈춤",
+      "source_features": ["F-803", "F-813"],
+      "domain": "connection",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "External service connection paused because account MFA was disabled."
+    },
+    {
+      "code": "preview_notice_acknowledged",
+      "display_name_ko": "미리보기 안내 확인",
+      "source_features": ["F-803", "F-813", "F-824"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Developer preview safety notice acknowledged during setup, first login, or first external connection."
+    },
+    {
+      "code": "admin_account_reset",
+      "display_name_ko": "관리자가 계정을 재설정함",
+      "source_features": ["F-803", "F-824"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator reset an account's credentials or MFA."
+    },
+    {
+      "code": "session_revoked",
+      "display_name_ko": "세션 끊음",
+      "source_features": ["F-804"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Active user session explicitly revoked or logged out."
+    },
+    {
+      "code": "refresh_token_reused",
+      "display_name_ko": "쓴 갱신 토큰이 다시 옴",
+      "source_features": ["F-804"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Replay of an already-rotated refresh token detected, triggering session family revocation."
+    },
+    {
+      "code": "reauth_completed",
+      "display_name_ko": "본인 재확인",
+      "source_features": ["F-805"],
+      "domain": "auth",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Step-up user re-authentication completed for a privileged or relaxing action."
+    },
+    {
+      "code": "owner_approval_requested",
+      "display_name_ko": "소유자 승인 요청",
+      "source_features": ["F-805"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace owner re-authentication approval requested for a non-owner relaxing change."
+    },
+    {
+      "code": "owner_approval_decided",
+      "display_name_ko": "소유자 승인이나 거절",
+      "source_features": ["F-805"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace owner approved or rejected a pending owner-approval request."
+    },
+    {
+      "code": "owner_approval_expired",
+      "display_name_ko": "소유자 승인 요청 만료",
+      "source_features": ["F-805"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Pending workspace owner-approval request expired without decision."
+    },
+    {
+      "code": "site_grant_created",
+      "display_name_ko": "사이트에 기한 있는 허락을 줌",
+      "source_features": ["F-805"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Time-limited site approval grant (D-52) created after user re-authentication."
+    },
+    {
+      "code": "workspace_created",
+      "display_name_ko": "workspace 만듦",
+      "source_features": ["F-806"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Personal or team workspace created with dedicated encryption keys."
+    },
+    {
+      "code": "member_invited",
+      "display_name_ko": "구성원 초대",
+      "source_features": ["F-807"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Invitation issued to add a member to a team workspace."
+    },
+    {
+      "code": "invite_accepted",
+      "display_name_ko": "초대 수락",
+      "source_features": ["F-807"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Invited user accepted a team workspace invitation."
+    },
+    {
+      "code": "member_removed",
+      "display_name_ko": "구성원 내보냄",
+      "source_features": ["F-807", "F-820"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Member removed from a workspace due to admin action or account withdrawal."
+    },
+    {
+      "code": "role_changed",
+      "display_name_ko": "역할 바꿈",
+      "source_features": ["F-807", "F-808"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace member role changed."
+    },
+    {
+      "code": "ownership_transferred",
+      "display_name_ko": "소유자 넘김",
+      "source_features": ["F-808"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace ownership transferred to another member."
+    },
+    {
+      "code": "access_denied",
+      "display_name_ko": "권한이 없어 요청 거부",
+      "source_features": ["F-808"],
+      "domain": "workspace",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Request rejected by role-based access control."
+    },
+    {
+      "code": "screen_relay_viewed",
+      "display_name_ko": "화면 중계 열람",
+      "source_features": ["F-808", "F-525"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Authorized user viewed live sandbox browser screen relay."
+    },
+    {
+      "code": "workspace_boundary_violation",
+      "display_name_ko": "다른 workspace 데이터 접근을 막음",
+      "source_features": ["F-809"],
+      "domain": "workspace",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Attempted cross-workspace data access blocked by boundary enforcement."
+    },
+    {
+      "code": "key_created",
+      "display_name_ko": "키 만듦",
+      "source_features": ["F-810"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Platform, account, or workspace cryptographic key created."
+    },
+    {
+      "code": "key_rotated",
+      "display_name_ko": "키 바꿈",
+      "source_features": ["F-810", "F-815"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Cryptographic key rotated and wrapped materials re-keyed."
+    },
+    {
+      "code": "key_destroyed",
+      "display_name_ko": "키 폐기",
+      "source_features": ["F-810", "F-819", "F-820"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Cryptographic key permanently destroyed for crypto-shredding or key lifecycle end."
+    },
+    {
+      "code": "admin_limit_changed",
+      "display_name_ko": "관리자 상한 바꿈",
+      "source_features": ["F-811"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace administrator upper caps (autonomy, egress, providers) updated."
+    },
+    {
+      "code": "secret_stored",
+      "display_name_ko": "Secret 저장",
+      "source_features": ["F-812"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Secret stored in the encrypted secret vault under a reference name."
+    },
+    {
+      "code": "secret_released",
+      "display_name_ko": "Secret 내줌",
+      "source_features": ["F-812"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Secret released to an authorized egress or sandbox injection component."
+    },
+    {
+      "code": "secret_destroyed",
+      "display_name_ko": "Secret 폐기",
+      "source_features": ["F-812"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Secret permanently destroyed in the secret vault."
+    },
+    {
+      "code": "connection_created",
+      "display_name_ko": "외부 계정 연결",
+      "source_features": ["F-813"],
+      "domain": "connection",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "External service account connected with user-selected scopes."
+    },
+    {
+      "code": "connection_scope_changed",
+      "display_name_ko": "연결 범위 바꿈",
+      "source_features": ["F-813"],
+      "domain": "connection",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Authorized scopes on an external service connection narrowed or expanded."
+    },
+    {
+      "code": "connection_removed",
+      "display_name_ko": "연결 끊음",
+      "source_features": ["F-813", "F-820"],
+      "domain": "connection",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "External service connection disconnected and associated credentials/copies wiped."
+    },
+    {
+      "code": "connection_expired",
+      "display_name_ko": "다시 연결 필요로 멈춤",
+      "source_features": ["F-813"],
+      "domain": "connection",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "External service connection expired or revoked upstream and requires reconnection."
+    },
+    {
+      "code": "model_provider_changed",
+      "display_name_ko": "Model 제공자 연결이나 조건 바꿈",
+      "source_features": ["F-814"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "LLM or embedding model provider configuration or terms record updated."
+    },
+    {
+      "code": "model_provider_removed",
+      "display_name_ko": "Model 제공자 등록 지움",
+      "source_features": ["F-814"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Model provider registration deleted."
+    },
+    {
+      "code": "retention_cut",
+      "display_name_ko": "보존 기한 구간 삭제",
+      "source_features": ["F-815", "F-821"],
+      "domain": "retention",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Retention boundary event anchoring first/last hashes before pruning expired audit log range."
+    },
+    {
+      "code": "audit_log_downloaded",
+      "display_name_ko": "감사 로그 내려받음",
+      "source_features": ["F-816"],
+      "domain": "audit",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Audit log extract exported or downloaded by an authorized user."
+    },
+    {
+      "code": "operator_access_requested",
+      "display_name_ko": "운영자 접근 요청",
+      "source_features": ["F-817"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "both",
+      "description": "Operator requested time-bounded break-glass read access to workspace data."
+    },
+    {
+      "code": "operator_access_granted",
+      "display_name_ko": "운영자 접근 허락",
+      "source_features": ["F-817"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace owner granted operator read access for a bounded period."
+    },
+    {
+      "code": "operator_content_viewed",
+      "display_name_ko": "운영자 열람",
+      "source_features": ["F-817"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Operator accessed workspace content under an active grant."
+    },
+    {
+      "code": "operator_access_revoked",
+      "display_name_ko": "운영자 접근 허락 거둠",
+      "source_features": ["F-817"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace owner revoked an active operator access grant."
+    },
+    {
+      "code": "export_requested",
+      "display_name_ko": "내보내기 요청",
+      "source_features": ["F-818"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace data export archive requested."
+    },
+    {
+      "code": "export_ready",
+      "display_name_ko": "내보내기 묶음 준비됨",
+      "source_features": ["F-818"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace data export archive assembled and ready for download."
+    },
+    {
+      "code": "export_downloaded",
+      "display_name_ko": "내보내기 묶음 받음",
+      "source_features": ["F-818"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace data export archive downloaded by the requesting user."
+    },
+    {
+      "code": "export_expired",
+      "display_name_ko": "내보내기 묶음 만료",
+      "source_features": ["F-818"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace data export archive expired and was purged."
+    },
+    {
+      "code": "deletion_requested",
+      "display_name_ko": "지우기 요청",
+      "source_features": ["F-819"],
+      "domain": "retention",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace or data deletion requested."
+    },
+    {
+      "code": "deletion_started",
+      "display_name_ko": "지우기 시작",
+      "source_features": ["F-819"],
+      "domain": "retention",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Deletion coordinator began cascading removal across domain handlers."
+    },
+    {
+      "code": "deletion_cancelled",
+      "display_name_ko": "지우기 취소",
+      "source_features": ["F-819"],
+      "domain": "retention",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Scheduled workspace deletion cancelled during grace period."
+    },
+    {
+      "code": "deletion_completed",
+      "display_name_ko": "지우기 끝남",
+      "source_features": ["F-819"],
+      "domain": "retention",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Deletion coordinator confirmed complete erasure and recorded completion."
+    },
+    {
+      "code": "withdrawal_started",
+      "display_name_ko": "탈퇴 시작",
+      "source_features": ["F-820"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Account withdrawal grace period initiated."
+    },
+    {
+      "code": "withdrawal_cancelled",
+      "display_name_ko": "탈퇴 취소",
+      "source_features": ["F-820"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Pending account withdrawal cancelled by the user."
+    },
+    {
+      "code": "withdrawal_completed",
+      "display_name_ko": "탈퇴 끝남",
+      "source_features": ["F-820"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Account withdrawal completed and account key destroyed."
+    },
+    {
+      "code": "usage_limit_changed",
+      "display_name_ko": "사용량 한도 바꿈",
+      "source_features": ["F-822"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Workspace or installation usage quota threshold updated."
+    },
+    {
+      "code": "usage_limit_reached",
+      "display_name_ko": "한도에 닿아 멈춤",
+      "source_features": ["F-822"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace reached usage quota and halted new runs."
+    },
+    {
+      "code": "workspace_throttled",
+      "display_name_ko": "운영자가 workspace 사용 속도를 늦춤",
+      "source_features": ["F-823"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Operator applied rate-limiting throttle to a workspace."
+    },
+    {
+      "code": "workspace_stopped",
+      "display_name_ko": "운영자가 workspace를 멈춤",
+      "source_features": ["F-823"],
+      "domain": "workspace",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Operator suspended workspace execution for abuse mitigation."
+    },
+    {
+      "code": "account_suspended",
+      "display_name_ko": "운영자가 계정을 정지함",
+      "source_features": ["F-823"],
+      "domain": "auth",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Operator suspended an account."
+    },
+    {
+      "code": "operator_action_lifted",
+      "display_name_ko": "운영자 조치 풂",
+      "source_features": ["F-823"],
+      "domain": "platform",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Operator lifted a previously applied throttle or suspension."
+    },
+    {
+      "code": "false_positive_report_status_changed",
+      "display_name_ko": "오탐 신고 처리 상태 바꿈",
+      "source_features": ["F-823"],
+      "domain": "guard",
+      "workspace_scope": "scoped",
+      "chain_routing": "conditional",
+      "description": "Status of a guard false-positive report updated during review."
+    },
+    {
+      "code": "installation_setup_completed",
+      "display_name_ko": "설치 초기 설정 끝남",
+      "source_features": ["F-824"],
+      "domain": "platform",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Initial installation wizard completed and setup code consumed."
+    },
+    {
+      "code": "isolation_check_run",
+      "display_name_ko": "격리 확인 다시 돌림",
+      "source_features": ["F-824"],
+      "domain": "sandbox",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation sandbox isolation availability check executed."
+    },
+    {
+      "code": "payment_method_connected",
+      "display_name_ko": "결제 수단 연결",
+      "source_features": ["F-825"],
+      "domain": "payment",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Payment processor connection established for a workspace."
+    },
+    {
+      "code": "payment_token_issued",
+      "display_name_ko": "결제 토큰 발급",
+      "source_features": ["F-825"],
+      "domain": "payment",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Single-use payment token bound to an approved merchant and amount issued."
+    },
+    {
+      "code": "payment_token_used",
+      "display_name_ko": "결제 토큰 사용",
+      "source_features": ["F-825"],
+      "domain": "payment",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Single-use payment token injected at egress for the approved merchant."
+    },
+    {
+      "code": "payment_token_discarded",
+      "display_name_ko": "결제 토큰 버림",
+      "source_features": ["F-825"],
+      "domain": "payment",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Unused or expired single-use payment token discarded."
+    },
+    {
+      "code": "payment_method_disconnected",
+      "display_name_ko": "결제 수단 끊음",
+      "source_features": ["F-825"],
+      "domain": "payment",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Payment processor connection removed from a workspace."
+    },
+    {
+      "code": "work_environment_created",
+      "display_name_ko": "작업 환경 만듦",
+      "source_features": ["F-826"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Isolated per-workspace browser work environment initialized."
+    },
+    {
+      "code": "work_environment_used",
+      "display_name_ko": "작업 환경 씀",
+      "source_features": ["F-826"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace browser work environment attached to a run."
+    },
+    {
+      "code": "work_environment_deleted",
+      "display_name_ko": "작업 환경 지움",
+      "source_features": ["F-826"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace browser work environment and saved login state purged."
+    },
+    {
+      "code": "customer_key_enabled",
+      "display_name_ko": "사용자 보유 키 켬",
+      "source_features": ["F-827"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Customer-managed encryption key enabled for a workspace."
+    },
+    {
+      "code": "customer_key_disabled",
+      "display_name_ko": "사용자 보유 키 끔",
+      "source_features": ["F-827"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Customer-managed encryption key disabled for a workspace."
+    },
+    {
+      "code": "customer_key_unlocked",
+      "display_name_ko": "사용자 보유 키로 잠금 풂",
+      "source_features": ["F-827"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace unlocked with customer-managed encryption key."
+    },
+    {
+      "code": "customer_key_locked",
+      "display_name_ko": "사용자 보유 키 잠금",
+      "source_features": ["F-827"],
+      "domain": "platform",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace locked under customer-managed encryption key."
+    },
+    {
+      "code": "service_identity_revoked",
+      "display_name_ko": "구성 요소 신원 취소",
+      "source_features": ["F-828"],
+      "domain": "platform",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Internal service role identity token revoked."
+    },
+    {
+      "code": "service_key_rotated",
+      "display_name_ko": "서비스 사이 인증 키 바꿈",
+      "source_features": ["F-828"],
+      "domain": "platform",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Inter-service Ed25519 authentication signing key rotated."
+    },
+    {
+      "code": "service_auth_rejections_spiked",
+      "display_name_ko": "서비스 사이 인증 거부가 몰림",
+      "source_features": ["F-828"],
+      "domain": "platform",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Burst of internal service-to-service authentication failures detected."
+    },
+    {
+      "code": "agent_deleted",
+      "display_name_ko": "agent 지움",
+      "source_features": ["F-103"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent deleted and cascading cleanup triggered across dependent assets."
+    },
+    {
+      "code": "agent_status_changed",
+      "display_name_ko": "agent 상태 바꿈",
+      "source_features": ["F-104"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent lifecycle state transitioned (draft, disabled, enabled, deleting)."
+    },
+    {
+      "code": "agent_settings_changed",
+      "display_name_ko": "agent 설정 바꿈",
+      "source_features": ["F-104"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent configuration metadata modified."
+    },
+    {
+      "code": "assembly_validated",
+      "display_name_ko": "조립 검증",
+      "source_features": ["F-125"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent block assembly validated against kind-slot table and relaxation rules."
+    },
+    {
+      "code": "plugin_order_request_ignored",
+      "display_name_ko": "Plugin의 순서 요청을 무시함",
+      "source_features": ["F-132"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin attempt to assert or alter block execution priority was ignored per R-08."
+    },
+    {
+      "code": "agent_revision_created",
+      "display_name_ko": "agent 판 만듦",
+      "source_features": ["F-141"],
+      "domain": "assembly",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Immutable agent revision snapshot created combining assembly, brain version, and pinned plugin digests."
+    },
+    {
+      "code": "brain_integrity_failed",
+      "display_name_ko": "Brain 무결성 확인 실패",
+      "source_features": ["F-204", "F-212"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Stored Brain version SHA-256 content hash failed integrity verification."
+    },
+    {
+      "code": "brain_version_created",
+      "display_name_ko": "Brain 버전 만듦",
+      "source_features": ["F-208"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "New immutable Brain version saved with canonical content digest."
+    },
+    {
+      "code": "brain_reverted",
+      "display_name_ko": "Brain 되돌림",
+      "source_features": ["F-213"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Brain rolled back by creating a new version copied from an earlier snapshot."
+    },
+    {
+      "code": "brain_version_content_erased",
+      "display_name_ko": "Brain 버전 내용 지움",
+      "source_features": ["F-214"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Brain version content erased upon deletion request while retaining version number and digest tombstone."
+    },
+    {
+      "code": "policy_relaxation_checked",
+      "display_name_ko": "Policy 완화 확인",
+      "source_features": ["F-215"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Structural security relaxation check evaluated for a Brain policy edit."
+    },
+    {
+      "code": "autonomy_level_changed",
+      "display_name_ko": "자율 수준 바꿈",
+      "source_features": ["F-216"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent configured autonomy level (L0-L3) modified."
+    },
+    {
+      "code": "eval_case_imported",
+      "display_name_ko": "평가 사례 가져옴",
+      "source_features": ["F-218"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Evaluation test case imported into an agent's eval set."
+    },
+    {
+      "code": "regression_not_blocked",
+      "display_name_ko": "회귀를 막지 않고 저장",
+      "source_features": ["F-219"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User explicitly saved a Brain version despite eval regression warning."
+    },
+    {
+      "code": "brain_proposal_created",
+      "display_name_ko": "Brain 제안 만듦",
+      "source_features": ["F-220"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Suggested Brain improvement proposal created."
+    },
+    {
+      "code": "brain_proposal_accepted",
+      "display_name_ko": "Brain 제안 받아들임",
+      "source_features": ["F-220"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User accepted a Brain improvement proposal into a new version."
+    },
+    {
+      "code": "brain_proposal_discarded",
+      "display_name_ko": "Brain 제안 버림",
+      "source_features": ["F-220"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User discarded a Brain improvement proposal."
+    },
+    {
+      "code": "brain_copied",
+      "display_name_ko": "Brain 복사",
+      "source_features": ["F-221"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Brain configuration copied to another agent or template."
+    },
+    {
+      "code": "workspace_policy_saved",
+      "display_name_ko": "workspace Policy 저장",
+      "source_features": ["F-223"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace-wide instruction layer policy saved."
+    },
+    {
+      "code": "workspace_policy_relaxed",
+      "display_name_ko": "workspace Policy 완화",
+      "source_features": ["F-223"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace-wide policy relaxed after owner re-authentication."
+    },
+    {
+      "code": "workspace_policy_reverted",
+      "display_name_ko": "workspace Policy 되돌림",
+      "source_features": ["F-223"],
+      "domain": "brain",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace-wide policy reverted to a prior version."
+    },
+    {
+      "code": "trigger_forgery_detected",
+      "display_name_ko": "Trigger 위조 감지",
+      "source_features": ["F-303"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Invalid signature or forged external event trigger rejected at intake."
+    },
+    {
+      "code": "run_state_changed",
+      "display_name_ko": "Run 상태 바뀜",
+      "source_features": ["F-306"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Run transitioned across lifecycle states (queued, running, waiting_approval, blocked, completed, failed, stopped, expired)."
+    },
+    {
+      "code": "guard_block_choice_made",
+      "display_name_ko": "차단 뒤 선택",
+      "source_features": ["F-310"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User selected a resolution option after a run was blocked by a guard."
+    },
+    {
+      "code": "approval_requested",
+      "display_name_ko": "승인 요청",
+      "source_features": ["F-313"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Interactive approval card issued for a gated action."
+    },
+    {
+      "code": "approval_decided",
+      "display_name_ko": "승인이나 거절",
+      "source_features": ["F-313", "F-724", "F-725"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User approved or rejected a pending action approval request."
+    },
+    {
+      "code": "approval_scope_rejected",
+      "display_name_ko": "고를 수 없는 승인 범위를 거부함",
+      "source_features": ["F-313"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Disallowed approval scope (e.g. non-once scope on always-approve action) rejected."
+    },
+    {
+      "code": "approval_expired",
+      "display_name_ko": "승인 만료",
+      "source_features": ["F-314"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Pending action approval timed out without user response and action was skipped."
+    },
+    {
+      "code": "takeover_started",
+      "display_name_ko": "사람이 이어받기 시작",
+      "source_features": ["F-317", "F-524"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User initiated direct browser takeover session for interactive input."
+    },
+    {
+      "code": "run_stopped_externally",
+      "display_name_ko": "Run을 밖에서 멈춤",
+      "source_features": ["F-319"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Run halted due to external signal, budget cap, service block, or user cancellation."
+    },
+    {
+      "code": "action_undone",
+      "display_name_ko": "Action 되돌림",
+      "source_features": ["F-323"],
+      "domain": "run",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Compensating action executed to undo a reversible write action."
+    },
+    {
+      "code": "emergency_stop",
+      "display_name_ko": "비상 정지",
+      "source_features": ["F-324"],
+      "domain": "run",
+      "workspace_scope": "scoped",
+      "chain_routing": "fanout_scoped",
+      "description": "Emergency stop invoked halting active runs and pausing target agent(s) or workspace(s)."
+    },
+    {
+      "code": "pause_lifted",
+      "display_name_ko": "멈춤 풂",
+      "source_features": ["F-324"],
+      "domain": "run",
+      "workspace_scope": "scoped",
+      "chain_routing": "fanout_scoped",
+      "description": "Agent or workspace pause lifted so new runs may resume."
+    },
+    {
+      "code": "canary_detected",
+      "display_name_ko": "canary 값 감지",
+      "source_features": ["F-413"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Canary value detected in outbound content indicating potential data exfiltration."
+    },
+    {
+      "code": "guard_blocked",
+      "display_name_ko": "가드 차단",
+      "source_features": ["F-421"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Platform or plugin guard blocked data crossing a guard point (GP-1..GP-9)."
+    },
+    {
+      "code": "plugin_secret_output_detected",
+      "display_name_ko": "Plugin 출력에서 Secret 감지",
+      "source_features": ["F-436"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Secret pattern detected in plugin tool result at GP-6."
+    },
+    {
+      "code": "allowed_destination_added",
+      "display_name_ko": "허용 목적지 더함",
+      "source_features": ["F-440"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Domain added to egress destination allowlist."
+    },
+    {
+      "code": "allowed_destination_removed",
+      "display_name_ko": "허용 목적지 뺌",
+      "source_features": ["F-440"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Domain removed from egress destination allowlist."
+    },
+    {
+      "code": "guard_release_granted",
+      "display_name_ko": "가드 풀어 주기",
+      "source_features": ["F-450"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User granted an allowed guard block override after re-authentication."
+    },
+    {
+      "code": "false_positive_report_deleted",
+      "display_name_ko": "오탐 신고 지움",
+      "source_features": ["F-451"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Guard false-positive report deleted."
+    },
+    {
+      "code": "sensitive_rule_relaxed",
+      "display_name_ko": "민감 규칙 완화",
+      "source_features": ["F-461"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Sensitive data guard detection rule relaxed."
+    },
+    {
+      "code": "blocked_detail_choice_made",
+      "display_name_ko": "막힌 내용 보기 선택",
+      "source_features": ["F-471"],
+      "domain": "guard",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User recorded inspection choice on a guard-blocked incident in Security Center."
+    },
+    {
+      "code": "sandbox_limit_changed",
+      "display_name_ko": "Sandbox 상한 바꿈",
+      "source_features": ["F-501"],
+      "domain": "sandbox",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Platform sandbox resource limits updated."
+    },
+    {
+      "code": "isolation_runtime_changed",
+      "display_name_ko": "격리 실행 방식 바꿈",
+      "source_features": ["F-502"],
+      "domain": "sandbox",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation sandbox isolation runtime driver state changed."
+    },
+    {
+      "code": "sandbox_force_killed",
+      "display_name_ko": "Sandbox 강제 종료",
+      "source_features": ["F-505", "F-551"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Sandbox container forcibly terminated due to dangerous behavior or limit breach."
+    },
+    {
+      "code": "profile_version_changed",
+      "display_name_ko": "Sandbox 프로필 버전 바꿈",
+      "source_features": ["F-551"],
+      "domain": "sandbox",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Platform sandbox security profile version updated on deployment."
+    },
+    {
+      "code": "browser_login_captured",
+      "display_name_ko": "브라우저 로그인 상태 저장",
+      "source_features": ["F-523"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Browser login state captured into encrypted D-87 storage after takeover."
+    },
+    {
+      "code": "browser_login_injected",
+      "display_name_ko": "브라우저 로그인 상태 넣음",
+      "source_features": ["F-523"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Stored browser login state injected into an isolated workspace browser."
+    },
+    {
+      "code": "browser_login_destroyed",
+      "display_name_ko": "브라우저 로그인 상태 폐기",
+      "source_features": ["F-523"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Stored browser login state permanently destroyed."
+    },
+    {
+      "code": "sandbox_artifacts_deleted",
+      "display_name_ko": "Sandbox 산출물 지움",
+      "source_features": ["F-552"],
+      "domain": "sandbox",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Temporary sandbox execution artifacts and behavior logs purged."
+    },
+    {
+      "code": "plugin_permission_expanded",
+      "display_name_ko": "Plugin 권한 넓힘",
+      "source_features": ["F-605", "F-651"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin consent or external service scope expanded for an agent."
+    },
+    {
+      "code": "plugin_tool_called",
+      "display_name_ko": "Plugin Tool 호출",
+      "source_features": ["F-610"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin tool invocation checked and executed or rejected at pre-execution gate."
+    },
+    {
+      "code": "plugin_integrity_failed",
+      "display_name_ko": "Plugin 무결성 확인 실패",
+      "source_features": ["F-610"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin signature, package digest, or pinned tool definition integrity check failed."
+    },
+    {
+      "code": "plugin_undeclared_domain_blocked",
+      "display_name_ko": "Plugin이 밝히지 않은 도메인을 막음",
+      "source_features": ["F-612"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Outbound request from a plugin to an undeclared domain blocked by Egress proxy."
+    },
+    {
+      "code": "plugin_storage_item_withheld",
+      "display_name_ko": "Plugin 저장 항목을 내주지 않음",
+      "source_features": ["F-615"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin storage item (D-71) withheld due to sensitivity class or revocation restriction."
+    },
+    {
+      "code": "namespace_registered",
+      "display_name_ko": "namespace 등록",
+      "source_features": ["F-620"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Publisher reverse-domain namespace verified and registered."
+    },
+    {
+      "code": "namespace_transferred",
+      "display_name_ko": "namespace 넘김",
+      "source_features": ["F-620"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Verified plugin namespace transferred to a new owner."
+    },
+    {
+      "code": "publisher_rights_transferred",
+      "display_name_ko": "Publisher 권리 넘김",
+      "source_features": ["F-620"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Publisher account maintenance rights transferred."
+    },
+    {
+      "code": "plugin_version_state_changed",
+      "display_name_ko": "Plugin 버전 상태 바뀜",
+      "source_features": ["F-621", "F-661"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Plugin version lifecycle state changed (published, deprecated, suspended, revoked)."
+    },
+    {
+      "code": "human_review_decided",
+      "display_name_ko": "사람 검토 판정",
+      "source_features": ["F-626"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Human security reviewer recorded an approval or rejection verdict on a plugin submission."
+    },
+    {
+      "code": "quarantine_shortened",
+      "display_name_ko": "격리 기간 줄임",
+      "source_features": ["F-628"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Plugin release quarantine hold shortened by reviewer override."
+    },
+    {
+      "code": "plugin_auto_suspended",
+      "display_name_ko": "Plugin 자동 중지",
+      "source_features": ["F-629"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Plugin version automatically suspended after post-publish rescan failure or digest mismatch."
+    },
+    {
+      "code": "plugin_report_received",
+      "display_name_ko": "Plugin 신고 받음",
+      "source_features": ["F-643"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Abuse or security report filed against a plugin version."
+    },
+    {
+      "code": "plugin_report_handled",
+      "display_name_ko": "Plugin 신고 처리",
+      "source_features": ["F-643"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Reviewer processed and took action on a plugin report."
+    },
+    {
+      "code": "plugin_report_closed",
+      "display_name_ko": "Plugin 신고 닫음",
+      "source_features": ["F-643"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Plugin report investigation closed."
+    },
+    {
+      "code": "plugin_installed",
+      "display_name_ko": "Plugin 설치",
+      "source_features": ["F-650"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Signed plugin version verified and installed into a workspace."
+    },
+    {
+      "code": "plugin_removed",
+      "display_name_ko": "Plugin 제거",
+      "source_features": ["F-652"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Plugin uninstalled from a workspace and associated consent/storage records cleaned up."
+    },
+    {
+      "code": "install_policy_relaxed",
+      "display_name_ko": "설치 정책 완화",
+      "source_features": ["F-653"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Workspace administrator relaxed plugin installation policy."
+    },
+    {
+      "code": "developer_mode_enabled",
+      "display_name_ko": "개발자 모드 켬",
+      "source_features": ["F-654"],
+      "domain": "plugin",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Developer mode enabled for local unverified plugin testing in a workspace."
+    },
+    {
+      "code": "publisher_takeover_action_taken",
+      "display_name_ko": "Publisher 탈취 대응 조치",
+      "source_features": ["F-662"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Emergency containment action executed for suspected publisher account takeover."
+    },
+    {
+      "code": "takeover_signal_threshold_changed",
+      "display_name_ko": "탈취 신호 기준 바꿈",
+      "source_features": ["F-662"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Publisher takeover anomaly detection thresholds adjusted."
+    },
+    {
+      "code": "custom_market_added",
+      "display_name_ko": "사용자 지정 마켓 더함",
+      "source_features": ["F-663"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator registered a signed custom marketplace catalog."
+    },
+    {
+      "code": "custom_market_removed",
+      "display_name_ko": "사용자 지정 마켓 뺌",
+      "source_features": ["F-663"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator removed a custom marketplace, suspending its plugins."
+    },
+    {
+      "code": "market_key_change_confirmed",
+      "display_name_ko": "마켓 키 바뀜 확인",
+      "source_features": ["F-663"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator verified and confirmed a rotated marketplace signing key fingerprint."
+    },
+    {
+      "code": "install_check_completed",
+      "display_name_ko": "설치 점검 끝남",
+      "source_features": ["F-663"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Local automated verification (static, text, dynamic) completed for a custom marketplace plugin."
+    },
+    {
+      "code": "recall_list_disabled",
+      "display_name_ko": "공식 회수 목록 받기 끔",
+      "source_features": ["F-663", "F-824"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator disabled fetching the official revocation list after re-authentication."
+    },
+    {
+      "code": "recall_list_enabled",
+      "display_name_ko": "공식 회수 목록 받기 다시 켬",
+      "source_features": ["F-663", "F-824"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Installation administrator re-enabled fetching the official revocation list."
+    },
+    {
+      "code": "rating_manipulation_decided",
+      "display_name_ko": "평가 조작 판정",
+      "source_features": ["F-672"],
+      "domain": "marketplace",
+      "workspace_scope": "platform",
+      "chain_routing": "platform_only",
+      "description": "Anti-manipulation review finalized a verdict on flagged plugin ratings."
+    },
+    {
+      "code": "knowledge_added",
+      "display_name_ko": "지식 자료 더함",
+      "source_features": ["F-901"],
+      "domain": "knowledge",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Knowledge document uploaded or connected into workspace storage."
+    },
+    {
+      "code": "knowledge_deleted",
+      "display_name_ko": "지식 자료 지움",
+      "source_features": ["F-905"],
+      "domain": "knowledge",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Knowledge document and derived chunks/vectors permanently deleted."
+    },
+    {
+      "code": "knowledge_permission_changed",
+      "display_name_ko": "지식 자료 권한 바꿈",
+      "source_features": ["F-905"],
+      "domain": "knowledge",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent access permissions on a knowledge document updated."
+    },
+    {
+      "code": "memory_confirmed",
+      "display_name_ko": "기억 확인",
+      "source_features": ["F-908", "F-909"],
+      "domain": "memory",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "User confirmed a held or newly recorded agent memory entry."
+    },
+    {
+      "code": "memory_deleted",
+      "display_name_ko": "기억 지움",
+      "source_features": ["F-909", "F-913"],
+      "domain": "memory",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent memory item deleted directly or via Forget request (F-913)."
+    },
+    {
+      "code": "memory_held",
+      "display_name_ko": "기억 보류",
+      "source_features": ["F-909"],
+      "domain": "memory",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent memory entry placed on hold pending user review."
+    },
+    {
+      "code": "memory_contamination_remediated",
+      "display_name_ko": "오염된 기억 정리",
+      "source_features": ["F-910"],
+      "domain": "memory",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Suspicious or contaminated agent memory quarantined or purged."
+    },
+    {
+      "code": "memory_moved",
+      "display_name_ko": "기억 옮김",
+      "source_features": ["F-912"],
+      "domain": "memory",
+      "workspace_scope": "workspace",
+      "chain_routing": "workspace_only",
+      "description": "Agent memory entry migrated across scope or agent context."
+    }
+  ]
+}

@@ -1,0 +1,2943 @@
+# SPDX-License-Identifier: Apache-2.0
+openapi: 3.1.0
+info:
+  title: DuckDuck Public API
+  version: 1.0.0
+  summary: REST and SSE API specification for DuckDuck Agent Platform (/api/v1).
+  description: |
+    Public OpenAPI 3.1 contract for DuckDuck (`ADR-008`, `ADR-013`).
+    All endpoints operate under an authenticated account and active workspace context
+    unless explicitly marked unauthenticated (initial setup and authentication endpoints).
+    Privileged or relaxing operations require a single-use `X-Reauth-Token` (`F-805`).
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: /api/v1
+    description: DuckDuck API v1 base path
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+
+tags:
+  - name: Setup
+    description: Initial installation setup wizard (F-824).
+  - name: Auth
+    description: Registration, sign-in, session management, and step-up re-authentication (F-801..F-805).
+  - name: Workspaces
+    description: Workspace creation, context switching, and role inspection (F-806..F-808).
+  - name: Agents
+    description: Agent lifecycle CRUD and deletion (F-101..F-104, OD-164).
+  - name: Assembly
+    description: Lego block slot assembly, priority ordering, and validation (F-120..F-140).
+  - name: Revisions
+    description: Immutable agent revisions, labels (live/candidate/latest), promote, and rollback (F-141..F-145).
+  - name: Evaluation
+    description: Side-effect-free test runs and blind A/B comparisons (F-150, F-151, OD-43).
+  - name: Brain
+    description: Brain form/text editing, immutable versions, diff, hot-apply, and rollback (F-201..F-216).
+  - name: Runs
+    description: Run execution, chat intake, step timeline, emergency stop, and SSE stream (F-301..F-324, ADR-008).
+  - name: Approvals
+    description: Interactive action approvals and time-limited site scopes (F-312..F-314, F-724, OD-45).
+  - name: Guard
+    description: Security Center guard block incidents, rules/allowlists, and false-positive reports (F-421..F-470).
+  - name: Sandbox
+    description: Honest sandbox isolation status and re-probe (F-502, OD-166).
+  - name: Marketplace
+    description: Signed catalogs, plugin discovery, verification, installation, ratings, and revocations (F-623..F-671).
+  - name: Connections
+    description: External service account connections and scope control (F-813, F-605).
+  - name: Knowledge & Memory
+    description: Knowledge documents, agent memories, and cascading Forget requests (F-901..F-913).
+  - name: Audit
+    description: Hash-chained audit log verification and query (F-815, F-816).
+  - name: Notifications
+    description: Notification inbox and DND/sound settings using sound.notify.duckduck (F-710..F-723).
+
+paths:
+  # ---------------------------------------------------------------------------
+  # Setup (F-824)
+  # ---------------------------------------------------------------------------
+  /setup/status:
+    get:
+      tags: [Setup]
+      operationId: getSetupStatus
+      summary: Check initial installation setup status and sandbox availability
+      security: []
+      responses:
+        "200":
+          description: Setup state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupStatus"
+
+  /setup/complete:
+    post:
+      tags: [Setup]
+      operationId: completeSetup
+      summary: Complete initial installation setup using setup code D-79
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetupCompleteRequest"
+      responses:
+        "201":
+          description: Initial administrator account and personal workspace created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupCompleteResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  # ---------------------------------------------------------------------------
+  # Auth (F-801..F-805)
+  # ---------------------------------------------------------------------------
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerAccount
+      summary: Register a new account via invite link or open signup
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Account created with initial personal workspace
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSessionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Authenticate with email, password, and optional MFA token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated session established
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSessionResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Revoke current authenticated session
+      responses:
+        "204":
+          description: Session revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate refresh token and issue a fresh session
+      responses:
+        "200":
+          description: Session rotated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSessionResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/reauth:
+    post:
+      tags: [Auth]
+      operationId: reauthenticate
+      summary: Issue a 5-minute single-use re-authentication token (D-78, F-805)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReauthRequest"
+      responses:
+        "200":
+          description: Single-use re-authentication token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReauthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentAccount
+      summary: Retrieve current authenticated account profile and active workspace
+      responses:
+        "200":
+          description: Account profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountProfile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ---------------------------------------------------------------------------
+  # Workspaces (F-806..F-808)
+  # ---------------------------------------------------------------------------
+  /workspaces:
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaces
+      summary: List workspaces accessible to the authenticated account
+      responses:
+        "200":
+          description: Workspace list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces]
+                properties:
+                  workspaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Workspace"
+    post:
+      tags: [Workspaces]
+      operationId: createWorkspace
+      summary: Create a new workspace with dedicated encryption keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWorkspaceRequest"
+      responses:
+        "201":
+          description: Workspace created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Workspace"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /workspaces/{workspaceId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceID"
+    get:
+      tags: [Workspaces]
+      operationId: getWorkspace
+      summary: Get workspace details and current member role
+      responses:
+        "200":
+          description: Workspace metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Workspace"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /workspaces/{workspaceId}/switch:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceID"
+    post:
+      tags: [Workspaces]
+      operationId: switchWorkspace
+      summary: Switch active workspace context for the current session
+      responses:
+        "200":
+          description: Active workspace switched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Workspace"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  # ---------------------------------------------------------------------------
+  # Agents CRUD + Delete (F-101..F-104, OD-164)
+  # ---------------------------------------------------------------------------
+  /agents:
+    get:
+      tags: [Agents]
+      operationId: listAgents
+      summary: List agents in the active workspace
+      responses:
+        "200":
+          description: Agent list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [agents]
+                properties:
+                  agents:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Agent"
+    post:
+      tags: [Agents]
+      operationId: createAgent
+      summary: Create a new agent (blank or from template)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAgentRequest"
+      responses:
+        "201":
+          description: Agent created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /agents/{agentId}:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Agents]
+      operationId: getAgent
+      summary: Get agent details, lifecycle state, pause flag, and revision labels
+      responses:
+        "200":
+          description: Agent details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [Agents]
+      operationId: updateAgent
+      summary: Update agent display metadata or lifecycle state (draft/enabled/disabled)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAgentRequest"
+      responses:
+        "200":
+          description: Agent updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+    delete:
+      tags: [Agents]
+      operationId: deleteAgent
+      summary: Permanently delete an agent and cascade-delete owned records (F-103)
+      parameters:
+        - $ref: "#/components/parameters/ReauthToken"
+      responses:
+        "204":
+          description: Agent deleted
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ---------------------------------------------------------------------------
+  # Assembly / Blocks / Priority (F-120..F-140)
+  # ---------------------------------------------------------------------------
+  /agents/{agentId}/assembly:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Assembly]
+      operationId: getAssembly
+      summary: Retrieve current assembly working copy and kind-slot table version
+      responses:
+        "200":
+          description: Assembly working copy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assembly"
+
+  /agents/{agentId}/assembly/blocks:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    post:
+      tags: [Assembly]
+      operationId: attachAssemblyBlock
+      summary: Attach an installed block to an allowed slot per kind-slot table (F-121)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AttachBlockRequest"
+      responses:
+        "201":
+          description: Block attached at lowest priority in slot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assembly"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /agents/{agentId}/assembly/blocks/{blockInstanceId}:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: blockInstanceId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Assembly]
+      operationId: detachAssemblyBlock
+      summary: Remove a block instance from the assembly working copy (F-122)
+      responses:
+        "200":
+          description: Updated assembly working copy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assembly"
+
+  /agents/{agentId}/assembly/priority:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    put:
+      tags: [Assembly]
+      operationId: reorderSlotPriority
+      summary: Reorder user-controlled block execution priority within a slot (R-08, F-130)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReorderPriorityRequest"
+      responses:
+        "200":
+          description: Priority order updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assembly"
+
+  /agents/{agentId}/assembly/apply:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Assembly]
+      operationId: applyAssembly
+      summary: Validate working copy and snapshot into a new immutable Agent revision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyAssemblyRequest"
+      responses:
+        "201":
+          description: New agent revision created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRevision"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  # ---------------------------------------------------------------------------
+  # Revisions / Labels / Promote / Rollback (F-141..F-145)
+  # ---------------------------------------------------------------------------
+  /agents/{agentId}/revisions:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Revisions]
+      operationId: listRevisions
+      summary: List immutable agent revisions and current live/candidate/latest labels
+      responses:
+        "200":
+          description: Revision list with labels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevisionListResponse"
+
+  /agents/{agentId}/revisions/{revisionId}:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Revisions]
+      operationId: getRevision
+      summary: Inspect an immutable agent revision snapshot
+      responses:
+        "200":
+          description: Revision snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRevision"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /agents/{agentId}/revisions/promote:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Revisions]
+      operationId: promoteRevision
+      summary: Promote the candidate revision label to live (F-143)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                revision_id:
+                  type: string
+                  description: Optional explicit candidate revision ID to assert before promotion.
+      responses:
+        "200":
+          description: Candidate promoted to live
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRevision"
+
+  /agents/{agentId}/revisions/{revisionId}/rollback:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Revisions]
+      operationId: rollbackRevision
+      summary: Create a new revision copied from a historical revision (rejects revoked plugins per SR-07)
+      responses:
+        "201":
+          description: Rollback revision created and applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRevision"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  # ---------------------------------------------------------------------------
+  # Test-Run & Blind A/B Compare (F-150, F-151, OD-43)
+  # ---------------------------------------------------------------------------
+  /agents/{agentId}/test-runs:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    post:
+      tags: [Evaluation]
+      operationId: createTestRun
+      summary: Execute a side-effect-free test run (simulates all write actions, executes guarded reads)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TestRunRequest"
+      responses:
+        "201":
+          description: Test run initiated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+
+  /agents/{agentId}/comparisons:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    post:
+      tags: [Evaluation]
+      operationId: createComparison
+      summary: Launch a blind A/B comparison between two revisions or brain versions (F-151)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateComparisonRequest"
+      responses:
+        "201":
+          description: Blind A/B comparison created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Comparison"
+
+  /agents/{agentId}/comparisons/{comparisonId}:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: comparisonId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Evaluation]
+      operationId: getComparison
+      summary: Retrieve anonymized blind A/B comparison outputs and scores
+      responses:
+        "200":
+          description: Comparison details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Comparison"
+
+  /agents/{agentId}/comparisons/{comparisonId}/vote:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: comparisonId
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [Evaluation]
+      operationId: voteComparison
+      summary: Submit blind preference vote and reveal candidate A/B mapping
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [winner]
+              properties:
+                winner:
+                  type: string
+                  enum: [A, B, tie]
+      responses:
+        "200":
+          description: Vote recorded and labels revealed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Comparison"
+
+  # ---------------------------------------------------------------------------
+  # Brain Form / Text / Versions / Diff / Hot-Apply / Rollback (F-201..F-216)
+  # ---------------------------------------------------------------------------
+  /agents/{agentId}/brain:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Brain]
+      operationId: getBrain
+      summary: Retrieve current live Brain version and working copy (form and text views)
+      responses:
+        "200":
+          description: Current Brain state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrainVersion"
+    put:
+      tags: [Brain]
+      operationId: updateBrain
+      summary: Save a new immutable Brain version from form or advanced text editor (F-203, F-208)
+      parameters:
+        - $ref: "#/components/parameters/ReauthToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBrainRequest"
+      responses:
+        "200":
+          description: New immutable Brain version saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrainVersion"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /agents/{agentId}/brain/versions:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Brain]
+      operationId: listBrainVersions
+      summary: List immutable Brain versions with SHA-256 content hashes
+      responses:
+        "200":
+          description: Brain version history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [versions]
+                properties:
+                  versions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BrainVersion"
+
+  /agents/{agentId}/brain/diff:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: to
+        in: query
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Brain]
+      operationId: diffBrainVersions
+      summary: Compute structural and line diff between two Brain versions (F-212, OD-164)
+      responses:
+        "200":
+          description: Brain version diff including relaxation analysis
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrainDiff"
+
+  /agents/{agentId}/brain/hot-apply:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Brain]
+      operationId: hotApplyBrain
+      summary: Hot-apply a Brain version immediately to live without restarting in-flight runs (R-09)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version_id]
+              properties:
+                version_id:
+                  type: string
+      responses:
+        "200":
+          description: Brain version hot-applied to live
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrainVersion"
+
+  /agents/{agentId}/brain/versions/{versionId}/rollback:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Brain]
+      operationId: rollbackBrainVersion
+      summary: Roll back Brain by creating a new immutable version from a prior version (F-213)
+      responses:
+        "201":
+          description: Rollback Brain version created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BrainVersion"
+
+  # ---------------------------------------------------------------------------
+  # Runs / Chat / Steps / Emergency-Stop / SSE Stream (F-301..F-324, ADR-008)
+  # ---------------------------------------------------------------------------
+  /agents/{agentId}/runs:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    get:
+      tags: [Runs]
+      operationId: listRuns
+      summary: List runs for an agent
+      responses:
+        "200":
+          description: Run list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs]
+                properties:
+                  runs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Run"
+    post:
+      tags: [Runs]
+      operationId: triggerRun
+      summary: Trigger a new run pinned to the agent's live revision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TriggerRunRequest"
+      responses:
+        "201":
+          description: Run queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /agents/{agentId}/chat:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    post:
+      tags: [Runs]
+      operationId: sendChatMessage
+      summary: Submit a user chat message and initiate a conversational run (F-702, F-722)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatMessageRequest"
+      responses:
+        "201":
+          description: Message accepted and run created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+
+  /runs/{runId}:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+    get:
+      tags: [Runs]
+      operationId: getRun
+      summary: Inspect run status, pinned revision, and external/sensitive read marks
+      responses:
+        "200":
+          description: Run details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /runs/{runId}/steps:
+    parameters:
+      - $ref: "#/components/parameters/RunID"
+    get:
+      tags: [Runs]
+      operationId: listRunSteps
+      summary: List ordered step timeline records for a run (F-726)
+      responses:
+        "200":
+          description: Step timeline
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [steps]
+                properties:
+                  steps:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RunStep"
+
+  /agents/{agentId}/emergency-stop:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+    post:
+      tags: [Runs]
+      operationId: emergencyStopAgent
+      summary: Halt all active runs immediately and set agent pause state (F-324)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        "200":
+          description: Emergency stop activated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmergencyStopResponse"
+
+  /agents/{agentId}/pause/lift:
+    parameters:
+      - $ref: "#/components/parameters/AgentID"
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Runs]
+      operationId: liftAgentPause
+      summary: Lift agent pause state so new runs can be accepted (F-324, OD-125)
+      responses:
+        "200":
+          description: Agent pause lifted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+
+  /events/stream:
+    get:
+      tags: [Runs]
+      operationId: streamEvents
+      summary: Subscribe to realtime SSE events with Last-Event-ID gapless resume (ADR-008, OD-168)
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Monotonic per-account outbox sequence ID for replay resume.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Server-Sent Events stream (`text/event-stream`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  # ---------------------------------------------------------------------------
+  # Approvals / Scopes (F-312..F-314, F-724, OD-45)
+  # ---------------------------------------------------------------------------
+  /approvals:
+    get:
+      tags: [Approvals]
+      operationId: listApprovals
+      summary: List pending and historical action approval cards
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, approved, rejected, expired]
+      responses:
+        "200":
+          description: Approval list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals]
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Approval"
+
+  /approvals/{approvalId}/decide:
+    parameters:
+      - name: approvalId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Approvals]
+      operationId: decideApproval
+      summary: Approve or reject a pending action with an allowed approval scope (OD-45)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveActionRequest"
+      responses:
+        "200":
+          description: Approval decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalDecision"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /approvals/scopes:
+    get:
+      tags: [Approvals]
+      operationId: listApprovalScopes
+      summary: List active time-limited site approval grants (D-52)
+      responses:
+        "200":
+          description: Active site grants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SiteGrant"
+
+  /approvals/scopes/{grantId}:
+    parameters:
+      - name: grantId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Approvals]
+      operationId: revokeApprovalScope
+      summary: Revoke a time-limited site approval grant
+      responses:
+        "204":
+          description: Site grant revoked
+
+  # ---------------------------------------------------------------------------
+  # Guard Blocks / Rules (F-421..F-470, UX-S-08)
+  # ---------------------------------------------------------------------------
+  /guard/blocks:
+    get:
+      tags: [Guard]
+      operationId: listGuardBlocks
+      summary: List guard block events for Security Center (UX-S-08)
+      responses:
+        "200":
+          description: Guard block records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [blocks]
+                properties:
+                  blocks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GuardBlockIncident"
+
+  /guard/blocks/{blockId}/choice:
+    parameters:
+      - name: blockId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    post:
+      tags: [Guard]
+      operationId: submitGuardBlockChoice
+      summary: Submit user resolution choice or permitted override for a guard block (F-310, F-450)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [choice]
+              properties:
+                choice:
+                  type: string
+                  enum: [cancel, edit_and_retry, override_once]
+      responses:
+        "200":
+          description: Choice applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GuardBlockIncident"
+
+  /guard/rules:
+    get:
+      tags: [Guard]
+      operationId: getGuardRules
+      summary: Inspect active guard policy summary and layered egress allowlists
+      responses:
+        "200":
+          description: Active guard rules and allowlists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GuardRulesResponse"
+
+  /guard/rules/allowlist:
+    put:
+      tags: [Guard]
+      operationId: updateEgressAllowlist
+      summary: Update workspace outbound egress allowlist (requires re-auth when expanding)
+      parameters:
+        - $ref: "#/components/parameters/ReauthToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allowed_destinations]
+              properties:
+                allowed_destinations:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: Allowlist updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GuardRulesResponse"
+
+  /guard/false-positives:
+    post:
+      tags: [Guard]
+      operationId: submitFalsePositiveReport
+      summary: Report a guard false positive via the isolated reporting path (F-451)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rule_id, guard_point, note]
+              properties:
+                rule_id:
+                  type: string
+                guard_point:
+                  type: string
+                  enum: [GP-1, GP-2, GP-3, GP-4, GP-5, GP-6, GP-7, GP-8, GP-9]
+                note:
+                  type: string
+                  maxLength: 1000
+      responses:
+        "201":
+          description: False-positive report submitted
+
+  # ---------------------------------------------------------------------------
+  # Sandbox Status (F-502, OD-166)
+  # ---------------------------------------------------------------------------
+  /sandbox/status:
+    get:
+      tags: [Sandbox]
+      operationId: getSandboxStatus
+      summary: Report active sandbox isolation driver and capability availability (F-502, OD-166)
+      responses:
+        "200":
+          description: Sandbox isolation status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStatus"
+
+  /sandbox/probe:
+    post:
+      tags: [Sandbox]
+      operationId: probeSandbox
+      summary: Re-run installation sandbox isolation probe (installation admin only)
+      responses:
+        "200":
+          description: Updated sandbox isolation status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxStatus"
+
+  # ---------------------------------------------------------------------------
+  # Marketplace Catalogs / Plugins / Verify / Install / Ratings / Revocation
+  # ---------------------------------------------------------------------------
+  /marketplace/catalogs:
+    get:
+      tags: [Marketplace]
+      operationId: listCatalogs
+      summary: List configured official and custom signed marketplace catalogs (F-663)
+      responses:
+        "200":
+          description: Catalog list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [catalogs]
+                properties:
+                  catalogs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketplaceCatalog"
+    post:
+      tags: [Marketplace]
+      operationId: addCustomCatalog
+      summary: Register a signed custom marketplace catalog with key fingerprint verification
+      parameters:
+        - $ref: "#/components/parameters/ReauthToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddCatalogRequest"
+      responses:
+        "201":
+          description: Custom marketplace catalog registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketplaceCatalog"
+
+  /marketplace/catalogs/{catalogId}:
+    parameters:
+      - name: catalogId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    delete:
+      tags: [Marketplace]
+      operationId: removeCustomCatalog
+      summary: Remove a custom marketplace catalog and suspend its installed plugins
+      responses:
+        "204":
+          description: Custom catalog removed
+
+  /marketplace/plugins:
+    get:
+      tags: [Marketplace]
+      operationId: listMarketplacePlugins
+      summary: Search and list plugins across enabled marketplaces (`id@market`)
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [trigger, knowledge, model, tool, guard, channel]
+        - name: catalog
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Marketplace plugin listings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketplaceListResponse"
+
+  /marketplace/plugins/{pluginRef}:
+    parameters:
+      - name: pluginRef
+        in: path
+        required: true
+        description: Marketplace-qualified plugin reference (`id@market`).
+        schema:
+          type: string
+    get:
+      tags: [Marketplace]
+      operationId: getMarketplacePlugin
+      summary: Retrieve plugin listing, platform-computed permission summary, verification report, and local ratings
+      responses:
+        "200":
+          description: Plugin listing detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketplacePlugin"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /marketplace/plugins/verify:
+    post:
+      tags: [Marketplace]
+      operationId: verifyPluginPackage
+      summary: Run static, text (GP-9), and sandbox dynamic verification pipeline on a candidate manifest/package
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [manifest]
+              properties:
+                manifest:
+                  type: object
+                market:
+                  type: string
+      responses:
+        "200":
+          description: Verification report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerificationReport"
+
+  /marketplace/plugins/install:
+    post:
+      tags: [Marketplace]
+      operationId: installPlugin
+      summary: Install a verified signed plugin version into the active workspace with explicit consent (F-650, F-651)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InstallPluginRequest"
+      responses:
+        "201":
+          description: Plugin installed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstalledPlugin"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /marketplace/plugins/{installId}:
+    parameters:
+      - name: installId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Marketplace]
+      operationId: uninstallPlugin
+      summary: Uninstall a plugin and clean up installation, consent, and D-71 storage records (F-652)
+      responses:
+        "204":
+          description: Plugin uninstalled
+
+  /marketplace/plugins/{pluginRef}/ratings:
+    parameters:
+      - name: pluginRef
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [Marketplace]
+      operationId: submitPluginRating
+      summary: Submit a local rating and GP-9-checked review for an installed plugin (F-670)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [score]
+              properties:
+                score:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                review:
+                  type: string
+                  maxLength: 2000
+      responses:
+        "201":
+          description: Rating recorded locally
+
+  /marketplace/revocations:
+    get:
+      tags: [Marketplace]
+      operationId: getRevocations
+      summary: Inspect cached signed revocation list, digest entries, and sync freshness (F-661)
+      responses:
+        "200":
+          description: Revocation list state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevocationStatusResponse"
+
+  /marketplace/revocations/refresh:
+    post:
+      tags: [Marketplace]
+      operationId: refreshRevocations
+      summary: Force immediate refresh and Ed25519 verification of signed revocation lists
+      responses:
+        "200":
+          description: Revocation lists refreshed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevocationStatusResponse"
+
+  # ---------------------------------------------------------------------------
+  # Connections (F-813, F-605)
+  # ---------------------------------------------------------------------------
+  /connections:
+    get:
+      tags: [Connections]
+      operationId: listConnections
+      summary: List external service connections and selected scopes (never returns D-C4 secrets)
+      responses:
+        "200":
+          description: Connection list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ServiceConnection"
+    post:
+      tags: [Connections]
+      operationId: createConnection
+      summary: Connect an external service account with user-selected scopes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateConnectionRequest"
+      responses:
+        "201":
+          description: Connection created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceConnection"
+
+  /connections/{connectionId}/scopes:
+    parameters:
+      - name: connectionId
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: "#/components/parameters/ReauthToken"
+    patch:
+      tags: [Connections]
+      operationId: updateConnectionScopes
+      summary: Narrow or expand scopes for an external service connection (expansion requires re-auth)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scopes]
+              properties:
+                scopes:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: Scopes updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceConnection"
+
+  /connections/{connectionId}:
+    parameters:
+      - name: connectionId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Connections]
+      operationId: deleteConnection
+      summary: Disconnect an external service and wipe credentials and synced copies (F-813)
+      parameters:
+        - name: delete_memories
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "204":
+          description: Connection deleted
+
+  # ---------------------------------------------------------------------------
+  # Knowledge / Memory / Forget (F-901..F-913)
+  # ---------------------------------------------------------------------------
+  /knowledge:
+    get:
+      tags: [Knowledge & Memory]
+      operationId: listKnowledge
+      summary: List workspace knowledge documents and temporary materials
+      responses:
+        "200":
+          description: Knowledge list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [documents]
+                properties:
+                  documents:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/KnowledgeDocument"
+    post:
+      tags: [Knowledge & Memory]
+      operationId: createKnowledge
+      summary: Register or upload a knowledge document (tagged provenance=external)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateKnowledgeRequest"
+      responses:
+        "201":
+          description: Knowledge document indexed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgeDocument"
+
+  /knowledge/{documentId}:
+    parameters:
+      - name: documentId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Knowledge & Memory]
+      operationId: deleteKnowledge
+      summary: Permanently delete a knowledge document and derived encrypted vectors
+      responses:
+        "204":
+          description: Knowledge document deleted
+
+  /memory:
+    get:
+      tags: [Knowledge & Memory]
+      operationId: listMemories
+      summary: List agent memories with provenance labels and review status
+      parameters:
+        - name: agent_id
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Memory list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [memories]
+                properties:
+                  memories:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MemoryItem"
+
+  /memory/{memoryId}:
+    parameters:
+      - name: memoryId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Knowledge & Memory]
+      operationId: deleteMemory
+      summary: Permanently delete an individual memory entry
+      responses:
+        "204":
+          description: Memory deleted
+
+  /memory/forget:
+    post:
+      tags: [Knowledge & Memory]
+      operationId: forgetMemory
+      summary: Execute cascading Forget request across memories, conversations, and derived indexes (F-913, OD-28)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForgetRequest"
+      responses:
+        "200":
+          description: Cascading erasure completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgetResponse"
+
+  # ---------------------------------------------------------------------------
+  # Audit Verify (F-815, F-816)
+  # ---------------------------------------------------------------------------
+  /audit/events:
+    get:
+      tags: [Audit]
+      operationId: listAuditEvents
+      summary: Query pseudonymized hash-chained audit events
+      parameters:
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [workspace, platform]
+        - name: event_kind
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: Audit event list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEvent"
+
+  /audit/verify:
+    post:
+      tags: [Audit]
+      operationId: verifyAuditChain
+      summary: Recompute dd-audit-chain-v1 hash chains and verify signed chain tips (F-815)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope:
+                  type: string
+                  enum: [workspace, platform, all]
+                  default: workspace
+      responses:
+        "200":
+          description: Verification report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditVerifyResponse"
+
+  # ---------------------------------------------------------------------------
+  # Notifications / Settings (F-710..F-723)
+  # ---------------------------------------------------------------------------
+  /notifications:
+    get:
+      tags: [Notifications]
+      operationId: listNotifications
+      summary: List inbox notifications ordered with pinned urgent/approval items first
+      parameters:
+        - name: unread_only
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Notification inbox
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notifications]
+                properties:
+                  notifications:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Notification"
+
+  /notifications/{notificationId}/read:
+    parameters:
+      - name: notificationId
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [Notifications]
+      operationId: markNotificationRead
+      summary: Mark a notification as read across all synced devices
+      responses:
+        "204":
+          description: Marked as read
+
+  /notifications/settings:
+    get:
+      tags: [Notifications]
+      operationId: getNotificationSettings
+      summary: Get notification, Do Not Disturb, and sound.notify.duckduck settings (D-73)
+      responses:
+        "200":
+          description: Notification settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettings"
+    put:
+      tags: [Notifications]
+      operationId: updateNotificationSettings
+      summary: Update notification, Do Not Disturb, and sound preferences
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NotificationSettings"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationSettings"
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: ddk_session
+      description: HttpOnly SameSite=Lax session cookie.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Bearer session or API access token.
+
+  parameters:
+    WorkspaceID:
+      name: workspaceId
+      in: path
+      required: true
+      schema:
+        type: string
+    AgentID:
+      name: agentId
+      in: path
+      required: true
+      schema:
+        type: string
+    RunID:
+      name: runId
+      in: path
+      required: true
+      schema:
+        type: string
+    ReauthToken:
+      name: X-Reauth-Token
+      in: header
+      required: false
+      description: Single-use 5-minute step-up re-authentication token obtained via POST /auth/reauth (F-805).
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Validation or schema error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Authentication or re-authentication required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Insufficient workspace role or missing re-auth token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Requested resource not found in active workspace
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: Resource conflict or invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+
+    SetupStatus:
+      type: object
+      required: [completed, developer_preview, sandbox_driver]
+      properties:
+        completed:
+          type: boolean
+        developer_preview:
+          type: boolean
+        sandbox_driver:
+          type: string
+          enum: [isolated, container_runc_dev, no_isolation]
+        official_market_enabled:
+          type: boolean
+
+    SetupCompleteRequest:
+      type: object
+      required: [setup_code, email, password, display_name, preview_notice_acknowledged]
+      properties:
+        setup_code:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 12
+        display_name:
+          type: string
+        preview_notice_acknowledged:
+          type: boolean
+        official_market_enabled:
+          type: boolean
+          default: true
+
+    SetupCompleteResponse:
+      type: object
+      required: [account_id, workspace_id, recovery_codes]
+      properties:
+        account_id:
+          type: string
+        workspace_id:
+          type: string
+        recovery_codes:
+          type: array
+          items:
+            type: string
+
+    RegisterRequest:
+      type: object
+      required: [email, password, display_name]
+      properties:
+        invite_token:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 12
+        display_name:
+          type: string
+        preview_notice_acknowledged:
+          type: boolean
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+        totp_code:
+          type: string
+
+    AuthSessionResponse:
+      type: object
+      required: [account, active_workspace_id]
+      properties:
+        account:
+          $ref: "#/components/schemas/AccountProfile"
+        active_workspace_id:
+          type: string
+        access_token:
+          type: string
+
+    ReauthRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+        totp_code:
+          type: string
+
+    ReauthResponse:
+      type: object
+      required: [reauth_token, expires_at]
+      properties:
+        reauth_token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    AccountProfile:
+      type: object
+      required: [id, email, display_name]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        mfa_enabled:
+          type: boolean
+        is_install_admin:
+          type: boolean
+
+    Workspace:
+      type: object
+      required: [id, name, kind, role]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [personal, team]
+        role:
+          type: string
+          enum: [owner, admin, builder, member]
+        created_at:
+          type: string
+          format: date-time
+
+    CreateWorkspaceRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        kind:
+          type: string
+          enum: [personal, team]
+          default: personal
+
+    Agent:
+      type: object
+      required: [id, workspace_id, name, state, paused, autonomy_level]
+      properties:
+        id:
+          type: string
+        workspace_id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        state:
+          type: string
+          enum: [draft, disabled, enabled, deleting]
+        paused:
+          type: boolean
+        autonomy_level:
+          type: string
+          enum: [L0, L1, L2, L3]
+        live_revision_id:
+          type: string
+        candidate_revision_id:
+          type: string
+        latest_revision_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateAgentRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 1000
+        template_id:
+          type: string
+        autonomy_level:
+          type: string
+          enum: [L0, L1, L2, L3]
+          default: L1
+
+    UpdateAgentRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        state:
+          type: string
+          enum: [draft, disabled, enabled]
+
+    AssemblyBlockInstance:
+      type: object
+      required: [instance_id, plugin_ref, plugin_version, digest_sha256, block_id, kind, slot, priority, enabled]
+      properties:
+        instance_id:
+          type: string
+        plugin_ref:
+          type: string
+        plugin_version:
+          type: string
+        digest_sha256:
+          type: string
+        block_id:
+          type: string
+        kind:
+          type: string
+          enum: [trigger, knowledge, model, tool, guard, channel]
+        slot:
+          type: string
+          enum: [trigger, intake_guard, context, think, action_guard, act, result, respond]
+        priority:
+          type: integer
+          minimum: 1
+        enabled:
+          type: boolean
+
+    Assembly:
+      type: object
+      required: [agent_id, kind_slot_table_version, blocks]
+      properties:
+        agent_id:
+          type: string
+        kind_slot_table_version:
+          type: integer
+        has_unsaved_changes:
+          type: boolean
+        blocks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssemblyBlockInstance"
+
+    AttachBlockRequest:
+      type: object
+      required: [plugin_ref, block_id, slot]
+      properties:
+        plugin_ref:
+          type: string
+        block_id:
+          type: string
+        slot:
+          type: string
+          enum: [trigger, intake_guard, context, think, action_guard, act, result, respond]
+        config:
+          type: object
+
+    ReorderPriorityRequest:
+      type: object
+      required: [slot, ordered_instance_ids]
+      properties:
+        slot:
+          type: string
+        ordered_instance_ids:
+          type: array
+          items:
+            type: string
+
+    ApplyAssemblyRequest:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [hot_apply, candidate]
+        note:
+          type: string
+
+    AgentRevision:
+      type: object
+      required: [id, agent_id, revision_number, brain_version_id, labels, created_at]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        revision_number:
+          type: integer
+        brain_version_id:
+          type: string
+        kind_slot_table_version:
+          type: integer
+        labels:
+          type: array
+          items:
+            type: string
+            enum: [live, candidate, latest]
+        blocks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssemblyBlockInstance"
+        created_at:
+          type: string
+          format: date-time
+
+    RevisionListResponse:
+      type: object
+      required: [revisions, labels]
+      properties:
+        revisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRevision"
+        labels:
+          type: object
+          properties:
+            live:
+              type: string
+            candidate:
+              type: string
+            latest:
+              type: string
+
+    TestRunRequest:
+      type: object
+      required: [input]
+      properties:
+        input:
+          type: string
+        revision_id:
+          type: string
+
+    CreateComparisonRequest:
+      type: object
+      required: [left_revision_id, right_revision_id, prompt]
+      properties:
+        left_revision_id:
+          type: string
+        right_revision_id:
+          type: string
+        prompt:
+          type: string
+
+    Comparison:
+      type: object
+      required: [id, agent_id, status, blind]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        status:
+          type: string
+          enum: [running, ready, voted]
+        blind:
+          type: boolean
+        option_a_output:
+          type: string
+        option_b_output:
+          type: string
+        winner:
+          type: string
+          enum: [A, B, tie]
+        revealed_mapping:
+          type: object
+          properties:
+            A:
+              type: string
+            B:
+              type: string
+
+    BrainVersion:
+      type: object
+      required: [id, agent_id, version_number, content_sha256, autonomy_level, created_at]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        version_number:
+          type: integer
+        content_sha256:
+          type: string
+        persona:
+          type: string
+        skills:
+          type: array
+          items:
+            type: string
+        policy:
+          type: string
+        raw_text:
+          type: string
+        autonomy_level:
+          type: string
+          enum: [L0, L1, L2, L3]
+        label:
+          type: string
+          enum: [live, candidate, latest, historical]
+        erased:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    UpdateBrainRequest:
+      type: object
+      required: [mode, apply_mode]
+      properties:
+        mode:
+          type: string
+          enum: [form, text]
+        apply_mode:
+          type: string
+          enum: [hot_apply, candidate]
+        persona:
+          type: string
+        skills:
+          type: array
+          items:
+            type: string
+        policy:
+          type: string
+        raw_text:
+          type: string
+        autonomy_level:
+          type: string
+          enum: [L0, L1, L2, L3]
+
+    BrainDiff:
+      type: object
+      required: [from_version_id, to_version_id, is_relaxing, hunks]
+      properties:
+        from_version_id:
+          type: string
+        to_version_id:
+          type: string
+        is_relaxing:
+          type: boolean
+        relaxing_reasons:
+          type: array
+          items:
+            type: string
+        hunks:
+          type: array
+          items:
+            type: object
+            properties:
+              section:
+                type: string
+              diff:
+                type: string
+
+    TriggerRunRequest:
+      type: object
+      required: [input]
+      properties:
+        input:
+          type: string
+        trigger_kind:
+          type: string
+          enum: [user_request, schedule, watch, external_event]
+          default: user_request
+        idempotency_key:
+          type: string
+        metadata:
+          type: object
+
+    ChatMessageRequest:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        attachment_ids:
+          type: array
+          items:
+            type: string
+
+    Run:
+      type: object
+      required: [id, agent_id, revision_id, status, created_at]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        revision_id:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, waiting_approval, waiting_takeover, blocked, stopping, completed, failed, stopped, expired]
+        external_read_mark:
+          type: boolean
+        sensitive_read_mark:
+          type: boolean
+        test_run:
+          type: boolean
+        response_text:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+
+    RunStep:
+      type: object
+      required: [id, run_id, sequence, slot, status]
+      properties:
+        id:
+          type: string
+        run_id:
+          type: string
+        sequence:
+          type: integer
+        slot:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, waiting_approval, waiting_takeover, blocked, succeeded, failed, skipped]
+        unknown_outcome:
+          type: boolean
+        risk_tier:
+          type: string
+          enum: [read, reversible_write, irreversible_write]
+        summary:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+
+    EmergencyStopResponse:
+      type: object
+      required: [agent_id, paused, stopped_run_ids]
+      properties:
+        agent_id:
+          type: string
+        paused:
+          type: boolean
+        stopped_run_ids:
+          type: array
+          items:
+            type: string
+
+    Approval:
+      type: object
+      required: [id, run_id, step_id, agent_id, tool_name, risk_tier, action_kind, always_approve, status, expires_at]
+      properties:
+        id:
+          type: string
+        run_id:
+          type: string
+        step_id:
+          type: string
+        agent_id:
+          type: string
+        tool_name:
+          type: string
+        destination:
+          type: string
+        risk_tier:
+          type: string
+          enum: [read, reversible_write, irreversible_write]
+        action_kind:
+          type: string
+        always_approve:
+          type: boolean
+        allowed_scopes:
+          type: array
+          items:
+            type: string
+            enum: [once, this_run, site_until, always]
+        masked_arguments:
+          type: object
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired]
+        expires_at:
+          type: string
+          format: date-time
+
+    ApproveActionRequest:
+      type: object
+      required: [decision, scope]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject]
+        scope:
+          type: string
+          enum: [once, this_run, site_until, always]
+        expires_at:
+          type: string
+          format: date-time
+          description: Expiration timestamp when scope is site_until (capped at 7 days per OD-88).
+
+    ApprovalDecision:
+      type: object
+      required: [approval_id, status, scope, decided_at]
+      properties:
+        approval_id:
+          type: string
+        status:
+          type: string
+          enum: [approved, rejected]
+        scope:
+          type: string
+          enum: [once, this_run, site_until, always]
+        site_grant_id:
+          type: string
+        decided_at:
+          type: string
+          format: date-time
+
+    SiteGrant:
+      type: object
+      required: [id, agent_id, tool_name, site, destination, action_kind, expires_at]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        tool_name:
+          type: string
+        site:
+          type: string
+        destination:
+          type: string
+        action_kind:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    GuardBlockIncident:
+      type: object
+      required: [id, run_id, guard_point, rule_id, verdict, created_at]
+      properties:
+        id:
+          type: string
+        run_id:
+          type: string
+        guard_point:
+          type: string
+          enum: [GP-1, GP-2, GP-3, GP-4, GP-5, GP-6, GP-7, GP-8, GP-9]
+        rule_id:
+          type: string
+        destination:
+          type: string
+        verdict:
+          type: string
+          enum: [block, mask]
+        override_allowed:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    GuardRulesResponse:
+      type: object
+      required: [allowed_destinations, rule_bundle_version]
+      properties:
+        allowed_destinations:
+          type: array
+          items:
+            type: string
+        rule_bundle_version:
+          type: string
+
+    SandboxStatus:
+      type: object
+      required: [driver, available, container_plugins_enabled, web_read_enabled]
+      properties:
+        driver:
+          type: string
+          enum: [isolated, container_runc_dev, no_isolation]
+        available:
+          type: boolean
+        container_plugins_enabled:
+          type: boolean
+        web_read_enabled:
+          type: boolean
+        reason_code:
+          type: string
+        probed_at:
+          type: string
+          format: date-time
+
+    MarketplaceCatalog:
+      type: object
+      required: [id, name, official, catalog_url, key_fingerprint, catalog_version]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        official:
+          type: boolean
+        catalog_url:
+          type: string
+        key_fingerprint:
+          type: string
+        catalog_version:
+          type: integer
+        last_synced_at:
+          type: string
+          format: date-time
+
+    AddCatalogRequest:
+      type: object
+      required: [name, catalog_url, public_key, expected_fingerprint]
+      properties:
+        name:
+          type: string
+        catalog_url:
+          type: string
+          format: uri
+        public_key:
+          type: string
+        expected_fingerprint:
+          type: string
+
+    MarketplacePlugin:
+      type: object
+      required: [plugin_ref, id, market, name, version, publisher, runtime, status, digest_sha256]
+      properties:
+        plugin_ref:
+          type: string
+          description: Market-qualified reference (`id@market`).
+        id:
+          type: string
+        market:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        publisher:
+          type: string
+        description:
+          type: string
+        runtime:
+          type: string
+          enum: [declarative, container, remote_mcp, wasm]
+        status:
+          type: string
+          enum: [published, deprecated, suspended, revoked]
+        digest_sha256:
+          type: string
+        permission_summary:
+          type: array
+          items:
+            type: string
+        average_rating:
+          type: number
+        rating_count:
+          type: integer
+
+    MarketplaceListResponse:
+      type: object
+      required: [plugins]
+      properties:
+        plugins:
+          type: array
+          items:
+            $ref: "#/components/schemas/MarketplacePlugin"
+        next_cursor:
+          type: string
+
+    VerificationReport:
+      type: object
+      required: [passed, checks, digest_sha256]
+      properties:
+        passed:
+          type: boolean
+        digest_sha256:
+          type: string
+        checks:
+          type: array
+          items:
+            type: object
+            required: [name, status]
+            properties:
+              name:
+                type: string
+              status:
+                type: string
+                enum: [pass, fail, not_tested, not_applicable]
+              detail:
+                type: string
+
+    InstallPluginRequest:
+      type: object
+      required: [plugin_ref, version, digest_sha256, consented_permissions]
+      properties:
+        plugin_ref:
+          type: string
+        version:
+          type: string
+        digest_sha256:
+          type: string
+        consented_permissions:
+          type: array
+          items:
+            type: string
+
+    InstalledPlugin:
+      type: object
+      required: [install_id, plugin_ref, version, digest_sha256, status, installed_at]
+      properties:
+        install_id:
+          type: string
+        plugin_ref:
+          type: string
+        version:
+          type: string
+        digest_sha256:
+          type: string
+        status:
+          type: string
+          enum: [published, deprecated, suspended, revoked]
+        installed_at:
+          type: string
+          format: date-time
+
+    RevocationStatusResponse:
+      type: object
+      required: [official_revocation_enabled, list_version, entries]
+      properties:
+        official_revocation_enabled:
+          type: boolean
+        list_version:
+          type: integer
+        expires_at:
+          type: string
+          format: date-time
+        entries:
+          type: array
+          items:
+            type: object
+            required: [status]
+            properties:
+              id:
+                type: string
+              version:
+                type: string
+              digest_sha256:
+                type: string
+              status:
+                type: string
+                enum: [deprecated, suspended, revoked]
+              reason_category:
+                type: string
+                enum: [security, rights, not_working, author_request]
+
+    ServiceConnection:
+      type: object
+      required: [id, service_name, method, scopes, status]
+      properties:
+        id:
+          type: string
+        service_name:
+          type: string
+        method:
+          type: string
+          enum: [delegated_auth, api_key]
+        scopes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [active, paused, expired]
+
+    CreateConnectionRequest:
+      type: object
+      required: [plugin_ref, connection_id, method, scopes]
+      properties:
+        plugin_ref:
+          type: string
+        connection_id:
+          type: string
+        method:
+          type: string
+          enum: [delegated_auth, api_key]
+        scopes:
+          type: array
+          items:
+            type: string
+        credential_payload:
+          type: string
+          description: Write-only secret material stored directly into D-14 vault and never echoed.
+
+    KnowledgeDocument:
+      type: object
+      required: [id, title, data_class, provenance, temporary, created_at]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        data_class:
+          type: string
+          enum: [D-C0, D-C1, D-C2, D-C3]
+        provenance:
+          type: string
+          enum: [external]
+        temporary:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    CreateKnowledgeRequest:
+      type: object
+      required: [title, content]
+      properties:
+        title:
+          type: string
+        content:
+          type: string
+        temporary:
+          type: boolean
+          default: false
+
+    MemoryItem:
+      type: object
+      required: [id, agent_id, content, provenance, status, created_at]
+      properties:
+        id:
+          type: string
+        agent_id:
+          type: string
+        content:
+          type: string
+        provenance:
+          type: string
+          enum: [owner, platform, external, model]
+        status:
+          type: string
+          enum: [active, held]
+        created_at:
+          type: string
+          format: date-time
+
+    ForgetRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        agent_id:
+          type: string
+        include_conversations:
+          type: boolean
+          default: true
+
+    ForgetResponse:
+      type: object
+      required: [deleted_memories, deleted_messages]
+      properties:
+        deleted_memories:
+          type: integer
+        deleted_messages:
+          type: integer
+
+    AuditEvent:
+      type: object
+      required: [seq, chain_scope, event_kind, actor_kind, actor_pseudonym, outcome, recorded_at, event_hash]
+      properties:
+        seq:
+          type: integer
+        chain_scope:
+          type: string
+          enum: [workspace, platform]
+        event_kind:
+          type: string
+        actor_kind:
+          type: string
+          enum: [user, agent, plugin, platform, operator]
+        actor_pseudonym:
+          type: string
+        target_ref:
+          type: string
+        run_id:
+          type: string
+        outcome:
+          type: string
+          enum: [success, denied, failed]
+        recorded_at:
+          type: string
+          format: date-time
+        event_hash:
+          type: string
+
+    AuditVerifyResponse:
+      type: object
+      required: [valid, verified_events, broken_links]
+      properties:
+        valid:
+          type: boolean
+        verified_events:
+          type: integer
+        chain_tip_hash:
+          type: string
+        broken_links:
+          type: array
+          items:
+            type: object
+            properties:
+              chain_scope:
+                type: string
+              seq:
+                type: integer
+              reason:
+                type: string
+
+    Notification:
+      type: object
+      required: [id, event_kind, importance, play_sound, sound_token, sticky_banner, pinned, read, title, created_at]
+      properties:
+        id:
+          type: string
+        event_kind:
+          type: string
+        importance:
+          type: string
+          enum: [urgent, normal, low]
+        play_sound:
+          type: boolean
+        sound_token:
+          type: string
+          enum: [sound.notify.duckduck]
+        sticky_banner:
+          type: boolean
+        pinned:
+          type: boolean
+        read:
+          type: boolean
+        title:
+          type: string
+        agent_id:
+          type: string
+        run_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    NotificationSettings:
+      type: object
+      required: [sound_enabled, sound_token, dnd_enabled, dnd_allow_urgent]
+      properties:
+        sound_enabled:
+          type: boolean
+        sound_token:
+          type: string
+          enum: [sound.notify.duckduck]
+        dnd_enabled:
+          type: boolean
+        dnd_start:
+          type: string
+          example: "22:00"
+        dnd_end:
+          type: string
+          example: "07:00"
+        dnd_allow_urgent:
+          type: boolean

@@ -1,0 +1,539 @@
+{
+  "$comment": "// SPDX-License-Identifier: Apache-2.0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://duckduck.dev/schemas/duckduck.plugin.v1.schema.json",
+  "title": "DuckDuck Plugin Manifest v1",
+  "description": "JSON Schema (Draft 2020-12) for DuckDuck Plugin Manifest v1 (F-601..F-605, F-120, OD-11, OD-13, OD-36, OD-94).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "version",
+    "publisher",
+    "description",
+    "runtime",
+    "blocks"
+  ],
+  "properties": {
+    "manifest_version": {
+      "type": "string",
+      "description": "Manifest schema version identifier.",
+      "enum": ["1", "1.0", "v1"],
+      "default": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "description": "Unique plugin identifier in reverse-domain namespace/slug format (e.g. io.duckduck.core/web-reader).",
+      "minLength": 5,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable plugin display name shown in marketplace listings and assembly.",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "version": {
+      "type": "string",
+      "description": "Immutable SemVer 2.0.0 version string.",
+      "minLength": 5,
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "publisher": {
+      "type": "string",
+      "description": "Verified publisher display name or namespace owner identifier.",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "description": {
+      "type": "string",
+      "description": "Plain-text description of what the plugin does and does not do (treated as external provenance).",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "summary": {
+      "type": "string",
+      "description": "Short one-line summary for marketplace listings.",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "license": {
+      "type": "string",
+      "description": "SPDX license expression for the plugin package.",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source": {
+      "type": "string",
+      "format": "uri",
+      "description": "Source repository URI (required for container runtime verification provenance per F-601).",
+      "pattern": "^https://"
+    },
+    "market": {
+      "type": "string",
+      "description": "Origin marketplace identifier (e.g. official or custom market slug).",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "runtime": {
+      "$ref": "#/$defs/PluginRuntime"
+    },
+    "blocks": {
+      "type": "array",
+      "description": "Composable Lego blocks exposed by this plugin. Priority is never declared here (R-08).",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/BlockSpec"
+      }
+    },
+    "permissions": {
+      "$ref": "#/$defs/Permissions"
+    },
+    "connections": {
+      "type": "array",
+      "description": "External service connection declarations required by secrets/tools (F-605).",
+      "items": {
+        "$ref": "#/$defs/ConnectionSpec"
+      }
+    },
+    "signature": {
+      "type": "string",
+      "description": "Ed25519 signature over canonical manifest payload encoded as 128-char hex or base64 (64 raw bytes).",
+      "oneOf": [
+        {
+          "pattern": "^[0-9a-fA-F]{128}$"
+        },
+        {
+          "pattern": "^[A-Za-z0-9+/_-]{86}={0,2}$"
+        }
+      ]
+    },
+    "digest_sha256": {
+      "type": "string",
+      "description": "SHA-256 content digest of the plugin package (64 lowercase hex characters, optional sha256: prefix).",
+      "pattern": "^(sha256:)?[0-9a-f]{64}$"
+    },
+    "compatibility": {
+      "$ref": "#/$defs/Compatibility"
+    },
+    "data_handling": {
+      "type": "string",
+      "description": "Disclosure of data categories handled, external transmission, operator, and retention (F-601).",
+      "maxLength": 2000
+    },
+    "privacy_policy_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 48
+      },
+      "uniqueItems": true
+    },
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 48
+      },
+      "uniqueItems": true
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "OD-94: A plugin declaring any guard kind block MUST NOT declare non-empty network_destinations, connections, or remote_mcp runtime.",
+      "if": {
+        "properties": {
+          "blocks": {
+            "contains": {
+              "type": "object",
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "const": "guard"
+                }
+              }
+            }
+          }
+        },
+        "required": ["blocks"]
+      },
+      "then": {
+        "properties": {
+          "runtime": {
+            "not": {
+              "const": "remote_mcp"
+            }
+          },
+          "permissions": {
+            "type": "object",
+            "properties": {
+              "network_destinations": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          },
+          "connections": {
+            "type": "array",
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "PluginRuntime": {
+      "type": "string",
+      "description": "Execution runtime for plugin artifacts (OD-13).",
+      "enum": ["declarative", "container", "remote_mcp", "wasm"]
+    },
+    "BlockKind": {
+      "type": "string",
+      "description": "Closed set of composable block kinds (OD-11). Skills and Policies are Brain components, not Blocks.",
+      "enum": ["trigger", "knowledge", "model", "tool", "guard", "channel"]
+    },
+    "Slot": {
+      "type": "string",
+      "description": "Flow slots where plugin blocks may attach (F-120). The record slot is strictly platform-only (OD-36).",
+      "enum": [
+        "trigger",
+        "intake_guard",
+        "context",
+        "think",
+        "action_guard",
+        "act",
+        "result",
+        "respond"
+      ]
+    },
+    "RiskTier": {
+      "type": "string",
+      "description": "Action risk classification (F-603, OD-08).",
+      "enum": ["read", "reversible_write", "irreversible_write"]
+    },
+    "AutonomyLevel": {
+      "type": "string",
+      "description": "Maximum autonomy level allowed for a block/tool without interactive approval (OD-07).",
+      "enum": ["L0", "L1", "L2", "L3"]
+    },
+    "ActionKind": {
+      "type": "string",
+      "description": "Action kind mark used by F-311 always-approve evaluation (D-93).",
+      "enum": [
+        "none",
+        "money_out",
+        "permanent_delete",
+        "permission_or_secret_change",
+        "plugin_install",
+        "external_send",
+        "unknown_write"
+      ]
+    },
+    "DataClass": {
+      "type": "string",
+      "description": "Maximum data sensitivity class allowed in permissions.data_classes. D-C4 secrets are forbidden here and must use permissions.secrets (F-604).",
+      "enum": ["D-C0", "D-C1", "D-C2", "D-C3"]
+    },
+    "BlockSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "kind", "slot", "description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique block identifier within the plugin.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable block name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "kind": {
+          "$ref": "#/$defs/BlockKind"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "description": {
+          "type": "string",
+          "description": "Plain-text block description (external provenance).",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "risk_tier": {
+          "$ref": "#/$defs/RiskTier"
+        },
+        "max_autonomy_level": {
+          "$ref": "#/$defs/AutonomyLevel"
+        },
+        "action_kind": {
+          "$ref": "#/$defs/ActionKind"
+        },
+        "http_endpoint": {
+          "type": "string",
+          "format": "uri",
+          "description": "HTTPS endpoint invoked via Egress proxy for declarative blocks.",
+          "pattern": "^https://"
+        },
+        "http_method": {
+          "type": "string",
+          "description": "HTTP method used with http_endpoint for declarative blocks.",
+          "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+        },
+        "mcp_command": {
+          "type": "array",
+          "description": "Command and arguments executed inside sandboxed container runtime speaking MCP over stdio.",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "provides": {
+          "type": "array",
+          "description": "Logical capability tags used to detect overlapping blocks in the same slot (F-602).",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "uniqueItems": true
+        },
+        "idempotency_key": {
+          "type": "string",
+          "description": "Idempotency support declaration (supported:<arg_name>, unsupported, or not_needed) per F-603.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "dry_run": {
+          "type": "string",
+          "description": "Dry-run support declaration per F-603.",
+          "enum": ["supported", "unsupported"]
+        },
+        "compensation": {
+          "type": "string",
+          "description": "Compensating action tool reference within the same plugin, or none (F-603).",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "relay": {
+          "type": "string",
+          "description": "Intermediary readability disclosure for messaging channel blocks (OD-53, F-602).",
+          "enum": ["readable", "end_to_end", "unknown"]
+        },
+        "service_domains": {
+          "type": "array",
+          "description": "Official API service domains targeted by an integration tool (OD-46, F-603).",
+          "items": {
+            "$ref": "#/$defs/NetworkDestination"
+          },
+          "uniqueItems": true
+        },
+        "input_schema": {
+          "type": "object",
+          "description": "JSON Schema describing block/tool input arguments."
+        },
+        "output_schema": {
+          "type": "object",
+          "description": "JSON Schema describing block/tool structured output."
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "F-120 Kind-Slot Table: trigger -> trigger",
+          "if": { "properties": { "kind": { "const": "trigger" } }, "required": ["kind"] },
+          "then": { "properties": { "slot": { "const": "trigger" } } }
+        },
+        {
+          "$comment": "F-120 Kind-Slot Table: knowledge -> context",
+          "if": { "properties": { "kind": { "const": "knowledge" } }, "required": ["kind"] },
+          "then": { "properties": { "slot": { "const": "context" } } }
+        },
+        {
+          "$comment": "F-120 Kind-Slot Table: model -> think",
+          "if": { "properties": { "kind": { "const": "model" } }, "required": ["kind"] },
+          "then": { "properties": { "slot": { "const": "think" } } }
+        },
+        {
+          "$comment": "F-120 Kind-Slot Table: tool -> act",
+          "if": { "properties": { "kind": { "const": "tool" } }, "required": ["kind"] },
+          "then": { "properties": { "slot": { "const": "act" } } }
+        },
+        {
+          "$comment": "F-120 Kind-Slot Table: channel -> respond",
+          "if": { "properties": { "kind": { "const": "channel" } }, "required": ["kind"] },
+          "then": { "properties": { "slot": { "const": "respond" } } }
+        },
+        {
+          "$comment": "F-120 Kind-Slot Table: guard -> intake_guard | action_guard | result | respond",
+          "if": { "properties": { "kind": { "const": "guard" } }, "required": ["kind"] },
+          "then": {
+            "properties": {
+              "slot": {
+                "enum": ["intake_guard", "action_guard", "result", "respond"]
+              },
+              "http_endpoint": {
+                "not": {}
+              },
+              "service_domains": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NetworkDestination": {
+      "type": "string",
+      "description": "Allowed outbound DNS hostname or subdomain wildcard (*.example.com). Bare *, IP addresses, localhost, and metadata endpoints are forbidden (SR-22, F-604).",
+      "minLength": 4,
+      "maxLength": 253,
+      "pattern": "^(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}(:[1-9][0-9]{0,4})?$"
+    },
+    "Permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declared plugin permission boundary. Undeclared permissions default to none (SR-34, F-604).",
+      "properties": {
+        "network_destinations": {
+          "type": "array",
+          "description": "Outbound domain allowlist enforced by the Egress proxy (GP-5).",
+          "items": {
+            "$ref": "#/$defs/NetworkDestination"
+          },
+          "uniqueItems": true
+        },
+        "data_classes": {
+          "type": "array",
+          "description": "Data sensitivity classes the plugin is permitted to receive (D-C4 secrets are excluded).",
+          "items": {
+            "$ref": "#/$defs/DataClass"
+          },
+          "uniqueItems": true
+        },
+        "secrets": {
+          "type": "array",
+          "description": "Named secret references injected exclusively by the Egress proxy (SR-48, F-615).",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9._-]{0,63}$"
+          },
+          "uniqueItems": true
+        },
+        "storage_mb": {
+          "type": "integer",
+          "description": "Requested per-workspace plugin storage quota in MiB (D-71).",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "memory_mb": {
+          "type": "integer",
+          "description": "Requested sandbox container memory limit in MiB (capped by platform limits per SR-50).",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "timeout_sec": {
+          "type": "integer",
+          "description": "Maximum execution timeout per invocation in seconds.",
+          "minimum": 0,
+          "maximum": 300
+        }
+      }
+    },
+    "ConnectionSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connection_id", "service_name", "method", "secret_ref", "domains", "scopes"],
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "service_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "method": {
+          "type": "string",
+          "enum": ["delegated_auth", "api_key", "browser_session"]
+        },
+        "secret_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "domains": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/NetworkDestination"
+          },
+          "uniqueItems": true
+        },
+        "scopes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["scope_id", "label", "tools"],
+            "properties": {
+              "scope_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "description": { "type": "string", "maxLength": 500 },
+              "tools": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "type": "string",
+          "description": "Supported DuckDuck Plugin API version range (e.g. >=1.0.0 <2.0.0)."
+        },
+        "mcp_protocol": {
+          "type": "array",
+          "description": "Supported MCP protocol revision dates (e.g. 2024-11-05, 2025-03-26).",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "flow": {
+          "type": "string",
+          "description": "Expected Flow/Kind-Slot table revision."
+        }
+      }
+    }
+  }
+}
