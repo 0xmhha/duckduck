@@ -168,6 +168,45 @@ func (idx *InMemoryEncryptedVectorIndex) ChunkCount(workspaceID string) int {
 	return len(idx.byWS[workspaceID])
 }
 
+// ExportChunks returns a deep copy of all encrypted vector chunks for snapshot persistence.
+func (idx *InMemoryEncryptedVectorIndex) ExportChunks() map[string][]*EncryptedChunk {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	out := make(map[string][]*EncryptedChunk, len(idx.byWS))
+	for wsID, list := range idx.byWS {
+		cpList := make([]*EncryptedChunk, len(list))
+		for i, c := range list {
+			cp := *c
+			cp.WrappedDEK = append([]byte(nil), c.WrappedDEK...)
+			cp.CiphertextBody = append([]byte(nil), c.CiphertextBody...)
+			cpList[i] = &cp
+		}
+		out[wsID] = cpList
+	}
+	return out
+}
+
+// ImportChunks restores persisted encrypted vector chunks.
+func (idx *InMemoryEncryptedVectorIndex) ImportChunks(byWS map[string][]*EncryptedChunk) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	restored := make(map[string][]*EncryptedChunk, len(byWS))
+	for wsID, list := range byWS {
+		cpList := make([]*EncryptedChunk, 0, len(list))
+		for _, c := range list {
+			if c == nil {
+				continue
+			}
+			cp := *c
+			cp.WrappedDEK = append([]byte(nil), c.WrappedDEK...)
+			cp.CiphertextBody = append([]byte(nil), c.CiphertextBody...)
+			cpList = append(cpList, &cp)
+		}
+		restored[wsID] = cpList
+	}
+	idx.byWS = restored
+}
+
 // Search decrypts workspace chunks app-side using dek and scores them with hybrid
 // cosine similarity + BM25 lexical ranking (ADR-037, SP-02).
 func (idx *InMemoryEncryptedVectorIndex) Search(_ context.Context, workspaceID, query string, dek []byte, topK int) ([]SearchHit, error) {
@@ -291,13 +330,31 @@ type MemoryItem struct {
 	SourceConnectionID string              `json:"source_connection_id,omitempty"`
 	ExpiresAt          time.Time           `json:"expires_at"`
 	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at,omitempty"`
 }
 
-type storedMemory struct {
-	Meta           MemoryItem // Content stripped at rest; stored encrypted in CiphertextBody
-	WrappedDEK     []byte
-	KeyVersion     int
-	CiphertextBody []byte
+// StoredMemory holds an at-rest encrypted memory record (Content is stripped from Meta).
+type StoredMemory struct {
+	Meta           MemoryItem `json:"meta"`
+	WrappedDEK     []byte     `json:"wrapped_dek,omitempty"`
+	KeyVersion     int        `json:"key_version"`
+	CiphertextBody []byte     `json:"ciphertext_body"`
+}
+
+// WorkspaceDEKRecord persists either the keys-wrapped workspace DEK or local fallback DEK
+// (stored inside core_state.enc which is itself AES-256-GCM encrypted).
+type WorkspaceDEKRecord struct {
+	WrappedDEK []byte `json:"wrapped_dek,omitempty"`
+	KeyVersion int    `json:"key_version"`
+	LocalDEK   []byte `json:"local_dek,omitempty"`
+}
+
+// Snapshot holds serializable encrypted knowledge documents, vector chunks, memories, and wrapped workspace DEKs.
+type Snapshot struct {
+	WorkspaceDEKs map[string]WorkspaceDEKRecord       `json:"workspace_deks,omitempty"`
+	Documents     map[string]map[string]*Document     `json:"documents,omitempty"`
+	Chunks        map[string][]*EncryptedChunk        `json:"chunks,omitempty"`
+	Memories      map[string]map[string]*StoredMemory `json:"memories,omitempty"`
 }
 
 // ForgetReceipt reports the result of an F-913 forget request, always including OD-69 audit retention notice.
@@ -321,10 +378,10 @@ type Service struct {
 	clock func() time.Time
 
 	mu       sync.RWMutex
-	wsDEKs   map[string][]byte               // workspaceID -> cached 32-byte workspace DEK
-	wsWrap   map[string]wrappedDEKMeta       // workspaceID -> wrapped DEK metadata
-	docs     map[string]map[string]*Document // workspaceID -> docID -> Document
-	memories map[string]map[string]*storedMemory // workspaceID -> memID -> encrypted memory
+	wsDEKs   map[string][]byte                    // workspaceID -> cached 32-byte workspace DEK
+	wsWrap   map[string]wrappedDEKMeta            // workspaceID -> wrapped DEK metadata
+	docs     map[string]map[string]*Document      // workspaceID -> docID -> Document
+	memories map[string]map[string]*StoredMemory  // workspaceID -> memID -> encrypted memory
 }
 
 type wrappedDEKMeta struct {
@@ -349,7 +406,7 @@ func NewService(cfg Config) *Service {
 		wsDEKs:   make(map[string][]byte),
 		wsWrap:   make(map[string]wrappedDEKMeta),
 		docs:     make(map[string]map[string]*Document),
-		memories: make(map[string]map[string]*storedMemory),
+		memories: make(map[string]map[string]*StoredMemory),
 	}
 }
 
@@ -539,9 +596,9 @@ func (s *Service) AddMemory(ctx context.Context, wsID, agentID, agentName, conte
 
 	s.mu.Lock()
 	if s.memories[wsID] == nil {
-		s.memories[wsID] = make(map[string]*storedMemory)
+		s.memories[wsID] = make(map[string]*StoredMemory)
 	}
-	s.memories[wsID][memID] = &storedMemory{
+	s.memories[wsID][memID] = &StoredMemory{
 		Meta:           meta,
 		WrappedDEK:     wrapped,
 		KeyVersion:     keyVer,
@@ -580,7 +637,7 @@ func (s *Service) ListMemories(ctx context.Context, wsID, agentID string) ([]*Me
 	now := s.clock().UTC()
 
 	s.mu.RLock()
-	rawList := make([]*storedMemory, 0, len(s.memories[wsID]))
+	rawList := make([]*StoredMemory, 0, len(s.memories[wsID]))
 	for _, sm := range s.memories[wsID] {
 		if agentID != "" && sm.Meta.AgentID != agentID {
 			continue
@@ -604,6 +661,80 @@ func (s *Service) ListMemories(ctx context.Context, wsID, agentID string) ([]*Me
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out, nil
+}
+
+// UpdateMemory re-encrypts an existing memory item with the workspace DEK & deterministic AAD,
+// re-evaluating sensitivity/expiry rules and updating its content & UpdatedAt timestamp.
+func (s *Service) UpdateMemory(ctx context.Context, wsID, memoryID, newContent string) (*MemoryItem, error) {
+	trimmed := strings.TrimSpace(newContent)
+	if trimmed == "" {
+		return nil, ErrEmptyContent
+	}
+
+	s.mu.RLock()
+	var existingMeta MemoryItem
+	exists := false
+	if s.memories[wsID] != nil {
+		if sm := s.memories[wsID][memoryID]; sm != nil {
+			existingMeta = sm.Meta
+			exists = true
+		}
+	}
+	s.mu.RUnlock()
+	if !exists {
+		return nil, ErrMemoryNotFound
+	}
+
+	subject := existingMeta.Subject
+	if subject == "" {
+		subject = "self"
+	}
+	dataClass := manifest.DataClassC1
+	if subject == "third_party" || looksLikeThirdPartyPII(trimmed) {
+		subject = "third_party"
+		dataClass = manifest.DataClassC3
+	} else if containsSensitivePII(trimmed) {
+		dataClass = manifest.DataClassC3
+	}
+
+	now := s.clock().UTC()
+	ttl := ExpiryOwnerDefault
+	if existingMeta.Provenance == manifest.ProvenanceExternal || dataClass == manifest.DataClassC3 {
+		ttl = ExpiryExternalOrC3
+	}
+
+	dek, wrapped, keyVer, err := s.workspaceDEK(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	ct, err := envelope.EncryptBody("app.agent_memory", "workspace", wsID, memoryID, dek, map[string]string{"content": trimmed})
+	if err != nil {
+		return nil, fmt.Errorf("knowledge: encrypt updated memory: %w", err)
+	}
+
+	updatedMeta := existingMeta
+	updatedMeta.Subject = subject
+	updatedMeta.DataClass = dataClass
+	updatedMeta.ExpiresAt = now.Add(ttl)
+	updatedMeta.UpdatedAt = now
+	updatedMeta.Content = "" // never store plaintext content in Meta at rest
+
+	s.mu.Lock()
+	if s.memories[wsID] == nil || s.memories[wsID][memoryID] == nil {
+		s.mu.Unlock()
+		return nil, ErrMemoryNotFound
+	}
+	s.memories[wsID][memoryID] = &StoredMemory{
+		Meta:           updatedMeta,
+		WrappedDEK:     wrapped,
+		KeyVersion:     keyVer,
+		CiphertextBody: ct,
+	}
+	s.mu.Unlock()
+
+	ret := updatedMeta
+	ret.Content = trimmed
+	return &ret, nil
 }
 
 // DeleteMemory immediately physically deletes a single memory item (F-913 UI Forget).
@@ -680,7 +811,9 @@ func IsForgetRequest(msg string) bool {
 }
 
 // Forget executes a natural-language F-913 forget request, deleting matching memories
-// (or all recent memories for the agent when the phrase is generic like "이거 잊어줘")
+// when specific keywords are provided (returning deleted_count=0 if none match — NEVER
+// wiping unrelated memories as a fallback), or deleting ONLY the single most recent
+// memory when no specific keyword is given (e.g., "이거 잊어줘", "방금 거 잊어줘"),
 // and returning an OD-69 receipt explaining that Run audit records remain.
 func (s *Service) Forget(ctx context.Context, wsID, agentID, rawMessage string) (ForgetReceipt, error) {
 	items, err := s.ListMemories(ctx, wsID, agentID)
@@ -701,26 +834,136 @@ func (s *Service) Forget(ctx context.Context, wsID, agentID, rawMessage string) 
 				}
 			}
 		}
-	}
-	// If generic ("이거 잊어줘", "forget this") or no keyword matched specific subset, forget all memories of this agent.
-	if len(toDelete) == 0 && len(items) > 0 {
-		for _, item := range items {
-			toDelete = append(toDelete, item.ID)
-		}
+	} else if len(items) > 0 {
+		// Generic phrase ("이거 잊어줘", "방금 거 잊어줘"): delete ONLY the single most recent memory of this agent.
+		toDelete = append(toDelete, items[0].ID)
 	}
 
-	s.mu.Lock()
-	wsMems := s.memories[wsID]
-	for _, id := range toDelete {
-		delete(wsMems, id)
+	if len(toDelete) > 0 {
+		s.mu.Lock()
+		wsMems := s.memories[wsID]
+		for _, id := range toDelete {
+			delete(wsMems, id)
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	return ForgetReceipt{
 		DeletedIDs:     toDelete,
 		DeletedCount:   len(toDelete),
 		RetainedNotice: RetainedAuditNoticeKo,
 	}, nil
+}
+
+// ExportSnapshot returns a deep copy of all encrypted documents, vector chunks, memories, and workspace DEK metadata.
+func (s *Service) ExportSnapshot() Snapshot {
+	s.mu.RLock()
+	snap := Snapshot{
+		WorkspaceDEKs: make(map[string]WorkspaceDEKRecord),
+		Documents:     make(map[string]map[string]*Document, len(s.docs)),
+		Memories:      make(map[string]map[string]*StoredMemory, len(s.memories)),
+	}
+	seenWS := make(map[string]struct{})
+	for wsID := range s.wsWrap {
+		seenWS[wsID] = struct{}{}
+	}
+	for wsID := range s.wsDEKs {
+		seenWS[wsID] = struct{}{}
+	}
+	for wsID := range seenWS {
+		meta := s.wsWrap[wsID]
+		rec := WorkspaceDEKRecord{KeyVersion: meta.keyVer}
+		if len(meta.wrapped) > 0 {
+			rec.WrappedDEK = append([]byte(nil), meta.wrapped...)
+		} else if dek := s.wsDEKs[wsID]; len(dek) > 0 {
+			if rec.KeyVersion <= 0 {
+				rec.KeyVersion = 1
+			}
+			rec.LocalDEK = append([]byte(nil), dek...)
+		}
+		snap.WorkspaceDEKs[wsID] = rec
+	}
+	for wsID, docMap := range s.docs {
+		cpMap := make(map[string]*Document, len(docMap))
+		for id, d := range docMap {
+			cp := *d
+			cpMap[id] = &cp
+		}
+		snap.Documents[wsID] = cpMap
+	}
+	for wsID, memMap := range s.memories {
+		cpMap := make(map[string]*StoredMemory, len(memMap))
+		for id, sm := range memMap {
+			cp := *sm
+			cp.WrappedDEK = append([]byte(nil), sm.WrappedDEK...)
+			cp.CiphertextBody = append([]byte(nil), sm.CiphertextBody...)
+			cpMap[id] = &cp
+		}
+		snap.Memories[wsID] = cpMap
+	}
+	s.mu.RUnlock()
+
+	if memIdx, ok := s.index.(*InMemoryEncryptedVectorIndex); ok {
+		snap.Chunks = memIdx.ExportChunks()
+	}
+	return snap
+}
+
+// ImportSnapshot restores persisted encrypted documents, vector chunks, memories, and workspace DEK metadata.
+func (s *Service) ImportSnapshot(snap Snapshot) {
+	s.mu.Lock()
+	if snap.WorkspaceDEKs != nil {
+		s.wsDEKs = make(map[string][]byte)
+		s.wsWrap = make(map[string]wrappedDEKMeta, len(snap.WorkspaceDEKs))
+		for wsID, rec := range snap.WorkspaceDEKs {
+			s.wsWrap[wsID] = wrappedDEKMeta{
+				wrapped: append([]byte(nil), rec.WrappedDEK...),
+				keyVer:  rec.KeyVersion,
+			}
+			if len(rec.WrappedDEK) == 0 && len(rec.LocalDEK) == envelope.DEKSize {
+				s.wsDEKs[wsID] = append([]byte(nil), rec.LocalDEK...)
+			}
+		}
+	}
+	if snap.Documents != nil {
+		docs := make(map[string]map[string]*Document, len(snap.Documents))
+		for wsID, docMap := range snap.Documents {
+			cpMap := make(map[string]*Document, len(docMap))
+			for id, d := range docMap {
+				if d == nil {
+					continue
+				}
+				cp := *d
+				cpMap[id] = &cp
+			}
+			docs[wsID] = cpMap
+		}
+		s.docs = docs
+	}
+	if snap.Memories != nil {
+		mems := make(map[string]map[string]*StoredMemory, len(snap.Memories))
+		for wsID, memMap := range snap.Memories {
+			cpMap := make(map[string]*StoredMemory, len(memMap))
+			for id, sm := range memMap {
+				if sm == nil {
+					continue
+				}
+				cp := *sm
+				cp.WrappedDEK = append([]byte(nil), sm.WrappedDEK...)
+				cp.CiphertextBody = append([]byte(nil), sm.CiphertextBody...)
+				cpMap[id] = &cp
+			}
+			mems[wsID] = cpMap
+		}
+		s.memories = mems
+	}
+	s.mu.Unlock()
+
+	if snap.Chunks != nil {
+		if memIdx, ok := s.index.(*InMemoryEncryptedVectorIndex); ok {
+			memIdx.ImportChunks(snap.Chunks)
+		}
+	}
 }
 
 func (s *Service) workspaceDEK(ctx context.Context, wsID string) ([]byte, []byte, int, error) {
@@ -730,7 +973,37 @@ func (s *Service) workspaceDEK(ctx context.Context, wsID string) ([]byte, []byte
 		s.mu.RUnlock()
 		return dek, meta.wrapped, meta.keyVer, nil
 	}
+	existingWrap, hasWrap := s.wsWrap[wsID]
 	s.mu.RUnlock()
+
+	// If a wrapped workspace DEK was restored from snapshot, unwrap it via keys role on demand!
+	if hasWrap && len(existingWrap.wrapped) > 0 {
+		if s.keys == nil {
+			return nil, nil, 0, errors.New("knowledge: keys client unavailable to unwrap persisted workspace DEK")
+		}
+		unwrapResp, err := s.keys.UnwrapDEK(ctx, rpc.UnwrapDEKReq{
+			Scope:      rpc.KeyScopeWorkspace,
+			ScopeID:    wsID,
+			Table:      "app.knowledge_chunk",
+			RecordID:   "ws-dek-" + wsID,
+			WrappedDEK: existingWrap.wrapped,
+			KeyVersion: existingWrap.keyVer,
+		})
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("knowledge: unwrap workspace DEK: %w", err)
+		}
+		dek := append([]byte(nil), unwrapResp.PlaintextDEK...)
+		s.mu.Lock()
+		if cached, ok := s.wsDEKs[wsID]; ok {
+			meta := s.wsWrap[wsID]
+			s.mu.Unlock()
+			envelope.Zeroize(dek)
+			return cached, meta.wrapped, meta.keyVer, nil
+		}
+		s.wsDEKs[wsID] = dek
+		s.mu.Unlock()
+		return dek, existingWrap.wrapped, existingWrap.keyVer, nil
+	}
 
 	dek, err := envelope.GenerateDEK()
 	if err != nil {
@@ -902,9 +1175,11 @@ func shouldAutoRemember(s string) bool {
 func extractForgetKeywords(msg string) []string {
 	low := strings.ToLower(msg)
 	stopWords := map[string]bool{
-		"이거": true, "방금": true, "그거": true, "기억": true, "기억을": true, "잊어줘": true, "잊어": true, "줘": true,
+		"이거": true, "이것": true, "방금": true, "그거": true, "그것": true, "저거": true, "말한": true, "내용": true,
+		"기억": true, "기억을": true, "기억해": true, "잊어줘": true, "잊어": true, "줘": true, "좀": true, "제발": true,
 		"잊어버려": true, "지워": true, "지워줘": true, "삭제": true, "삭제해": true, "전부": true, "모두": true,
 		"forget": true, "this": true, "that": true, "it": true, "my": true, "please": true, "about": true, "all": true,
+		"just": true, "last": true, "recent": true,
 	}
 	var out []string
 	for _, tok := range tokenize(low) {

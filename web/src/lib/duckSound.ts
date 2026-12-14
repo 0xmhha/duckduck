@@ -197,10 +197,6 @@ export class DuckDuckSoundEngine {
     if (options.viewingSameContext) {
       return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "viewing_context", durationMs: 0 };
     }
-    if (!options.soundEnabled) {
-      return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "muted", durationMs: 0 };
-    }
-
     // Quiet hours check
     if (options.quietHoursEnabled && isWithinQuietHours(now, options.quietStart, options.quietEnd)) {
       const urgentAllowed = options.importance === "urgent" && Boolean(options.allowUrgentInQuietHours);
@@ -218,16 +214,25 @@ export class DuckDuckSoundEngine {
       this.dedupeMap.set(options.dedupeKey, nowMs);
     }
 
-    // Hourly cap (urgent is exempt per ux-concept.md Section 6)
-    const oneHourAgo = nowMs - 60 * 60 * 1000;
-    this.hourlyTimestamps = this.hourlyTimestamps.filter((ts) => ts > oneHourAgo);
-    if (options.importance !== "urgent" && this.hourlyTimestamps.length >= this.hourlyCap) {
-      return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "hourly_cap", durationMs: 0 };
+    // Evaluate audio vs visual/haptic accessibility signals
+    let sounded = false;
+    let suppressedReason: string | undefined;
+
+    if (!options.soundEnabled) {
+      suppressedReason = "muted";
+    } else {
+      // Hourly cap (urgent is exempt per ux-concept.md Section 6)
+      const oneHourAgo = nowMs - 60 * 60 * 1000;
+      this.hourlyTimestamps = this.hourlyTimestamps.filter((ts) => ts > oneHourAgo);
+      if (options.importance !== "urgent" && this.hourlyTimestamps.length >= this.hourlyCap) {
+        return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "hourly_cap", durationMs: 0 };
+      }
+      this.hourlyTimestamps.push(nowMs);
+      this.synthesizeDuckDuck();
+      sounded = true;
     }
 
-    this.hourlyTimestamps.push(nowMs);
-    this.synthesizeDuckDuck();
-
+    // Visual Edge Glow & Haptics MUST still fire even when soundEnabled === false (WCAG accessibility)
     let vibrated = false;
     if (options.hapticEnabled && typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
       const pattern = options.importance === "urgent" ? [80, 80, 80, 400, 80, 80, 80] : [80, 80, 80];
@@ -241,10 +246,11 @@ export class DuckDuckSoundEngine {
     }
 
     return {
-      sounded: true,
+      sounded,
       vibrated,
       edgeGlow,
-      durationMs: DUCK_DUCK_DURATION_MS,
+      suppressedReason,
+      durationMs: sounded ? DUCK_DUCK_DURATION_MS : 0,
     };
   }
 }

@@ -43,6 +43,8 @@ const (
 	RouteRunTest          = "/engine/v1/run/test"
 	RouteRunCompare       = "/engine/v1/run/compare"
 	RouteRunStatus        = "/engine/v1/run/status"
+	RouteAgentUnpause     = "/engine/v1/agent/unpause"
+	RoutePluginInvalidate = "/engine/v1/plugin/invalidate"
 	RouteHealthz          = "/healthz"
 
 	PathGuardCheck     = "/guard/v1/check"
@@ -58,6 +60,8 @@ const (
 	ActionRunTest          = "run.test"
 	ActionRunCompare       = "run.compare"
 	ActionRunStatus        = "run.status"
+	ActionAgentUnpause     = "agent.unpause"
+	ActionPluginInvalidate = "plugin.invalidate"
 
 	ActionGuardCheck     = "guard.check"
 	ActionGuardRestore   = "guard.restore"
@@ -156,26 +160,29 @@ type activeRunHandle struct {
 }
 
 type blockPauseContext struct {
-	gp         rpc.GuardPoint
-	stage      string
-	maskedText string
-	rawText    string
-	modelBlock *rpc.RuntimeBlock
-	toolCall   *rpc.PlannedToolCall
-	toolBlock  *rpc.RuntimeBlock
-	gp4Proof   *rpc.VerdictProof
+	gp             rpc.GuardPoint
+	stage          string
+	maskedText     string
+	rawText        string
+	destination    string
+	modelBlock     *rpc.RuntimeBlock
+	toolCall       *rpc.PlannedToolCall
+	toolBlock      *rpc.RuntimeBlock
+	gp4Proof       *rpc.VerdictProof
+	remainingCalls []rpc.PlannedToolCall
 }
 
 type runState struct {
-	mu                sync.Mutex
-	runID             string
-	workspaceID       string
-	agentID           string
-	triggerKind       string
-	actorAccountID    string
-	isTestRun         bool
-	provenance        manifest.Provenance
-	spec              *rpc.AgentRuntimeSpec
+	mu                 sync.Mutex
+	runID              string
+	workspaceID        string
+	agentID            string
+	triggerKind        string
+	actorAccountID     string
+	isTestRun          bool
+	provenance         manifest.Provenance
+	sanitizedUserInput string
+	spec               *rpc.AgentRuntimeSpec
 	status            string
 	responseText      string
 	steps             []rpc.StepRecord
@@ -295,9 +302,14 @@ func (s *Server) InvalidatePluginCache(pluginID string) {
 }
 
 // LiftAgentPause clears an emergency-stop pause for (workspaceID, agentID).
+// An empty agentID (or "*") lifts a workspace-wide emergency-stop pause.
 func (s *Server) LiftAgentPause(workspaceID, agentID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if agentID == "" || agentID == "*" {
+		delete(s.pausedAgents, pauseKey(workspaceID, "*"))
+		return
+	}
 	delete(s.pausedAgents, pauseKey(workspaceID, agentID))
 }
 
@@ -310,6 +322,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(RouteRunTest, serviceauth.RequireCaller(s.id, ActionRunTest, http.HandlerFunc(s.handleTestRun)))
 	mux.Handle(RouteRunCompare, serviceauth.RequireCaller(s.id, ActionRunCompare, http.HandlerFunc(s.handleCompare)))
 	mux.Handle(RouteRunStatus, serviceauth.RequireCaller(s.id, ActionRunStatus, http.HandlerFunc(s.handleStatus)))
+	mux.Handle(RouteAgentUnpause, serviceauth.RequireCaller(s.id, ActionAgentUnpause, http.HandlerFunc(s.handleAgentUnpause)))
+	mux.Handle(RoutePluginInvalidate, serviceauth.RequireCaller(s.id, ActionPluginInvalidate, http.HandlerFunc(s.handlePluginInvalidate)))
 	mux.HandleFunc(RouteHealthz, s.handleHealthz)
 	return mux
 }
@@ -470,6 +484,38 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAgentUnpause(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.AgentUnpauseReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(req.WorkspaceID) == "" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("%w: workspace_id is required", ErrInvalidRequest))
+		return
+	}
+	s.LiftAgentPause(req.WorkspaceID, req.AgentID)
+	writeJSON(w, http.StatusOK, rpc.AgentUnpauseResp{Unpaused: true})
+}
+
+func (s *Server) handlePluginInvalidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.PluginInvalidateReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.InvalidatePluginCache(req.PluginID)
+	writeJSON(w, http.StatusOK, rpc.PluginInvalidateResp{Invalidated: true})
 }
 
 // --- Core Engine Operations ---
@@ -644,6 +690,7 @@ func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*
 		if isWaiting {
 			st.status = StatusStopped
 			st.finishedAt = now
+			st.responseText = "긴급 정지 요청으로 실행이 중단되었어요."
 			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
 				st.pendingApproval.Status = "cancelled"
 			}
@@ -659,8 +706,8 @@ func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*
 	// Best-effort audit record (must not block emergency stop responsiveness).
 	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
 		WorkspaceID: req.WorkspaceID,
-		ChainScope:  "workspace",
-		EventKind:   "run.emergency_stop",
+		ChainScope:  "scoped",
+		EventKind:   "emergency_stop",
 		ActorKind:   "role",
 		TargetRefs:  []string{req.AgentID},
 		Result:      "ok",
@@ -740,6 +787,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		if eff == manifest.AutonomyL0 {
 			st.mu.Lock()
 			st.status = StatusStopped
+			st.responseText = "현재 자율 수준이 L0(수동 전용)으로 설정되어 있어 자동 트리거 실행을 멈췄어요."
 			st.appendStepLocked("trigger", "skipped", "automated trigger rejected at L0 autonomy (OD-07)", "", false, stage1Start, s.nowFn())
 			st.mu.Unlock()
 			return s.snapshot(st), nil
@@ -794,6 +842,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		st.mu.Lock()
 		st.guardBlocks++
 		st.status = StatusStopped
+		st.responseText = "입력 내용에서 보안 규칙 위반이 감지되어 실행을 차단했어요. 민감정보나 위험한 지시를 제거한 뒤 다시 시도해 주세요."
 		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "blocked", "intake blocked by GP-1", gp1Resp.Verdict, false, stage2Start, s.nowFn())
 		st.mu.Unlock()
 		return s.snapshot(st), nil
@@ -803,6 +852,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		sanitizedInput = gp1Resp.SanitizedText
 	}
 	st.mu.Lock()
+	st.sanitizedUserInput = sanitizedInput
 	if gp1Resp.InjectionTaint {
 		st.externalReadMark = true
 	}
@@ -877,6 +927,7 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 		if !isTerminalStatus(st.status) {
 			st.status = StatusStopped
 			st.finishedAt = s.nowFn()
+			st.responseText = "긴급 정지로 에이전트가 일시 정지되어 대기 중이던 작업을 중단했어요."
 			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
 				st.pendingApproval.Status = "cancelled"
 			}
@@ -918,6 +969,7 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 	if !pending.ExpiresAt.IsZero() && now.After(pending.ExpiresAt) {
 		pending.Status = "expired"
 		st.status = StatusExpired
+		st.responseText = "승인 대기 시간이 만료되어 실행을 종료했어요. 필요하시면 다시 요청해 주세요."
 		st.appendStepLocked("action_guard", "skipped", "pending approval/choice expired", "", false, now, now)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
@@ -927,6 +979,7 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 	if decision == "reject" || decision == "cancel" {
 		pending.Status = "rejected"
 		st.status = StatusStopped
+		st.responseText = "사용자 요청으로 대기 중이던 작업을 취소했어요."
 		st.appendStepLocked("action_guard", "skipped", "user rejected or cancelled pending action", "", false, now, now)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
@@ -1052,7 +1105,10 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		st.mu.Lock()
 		st.guardBlocks++
 		st.status = StatusBlocked
-		s.setBlockChoiceLocked(st, approvedStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, nil, &tc, &block, nil)
+		remaining := cloneToolCalls(st.pendingCalls[1:])
+		tcCopy := cloneToolCall(tc)
+		blkCopy := block
+		s.setBlockChoiceLocked(st, approvedStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, dest, gp4Resp.Findings, nil, &tcCopy, &blkCopy, nil, remaining)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
@@ -1065,35 +1121,51 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 
 	// If owner edited args and guard masked/transformed them, require fresh approval card (OD-43).
 	if decision == "edit" && gp4Resp.Verdict == rpc.VerdictMask {
-		var maskedArgs map[string]any
-		if err := json.Unmarshal([]byte(gp4Resp.SanitizedText), &maskedArgs); err == nil {
+		if maskedArgs, ok := extractArgsFromGP4Sanitized(tc, block, gp4Resp.SanitizedText); ok {
 			now := s.nowFn()
 			st.mu.Lock()
 			pending.Status = "rejected"
 			st.pendingCalls[0].Arguments = maskedArgs
 			st.pendingApproval = &rpc.PendingApproval{
-				ApprovalID:    "apr_" + randomID(),
-				WorkspaceID:   st.workspaceID,
-				RunID:         st.runID,
-				StepID:        approvedStepID,
-				AgentID:       st.agentID,
-				AgentName:     spec.AgentName,
-				ToolName:      tc.ToolName,
-				ActionKind:    string(actionKind),
-				Destination:   dest,
-				ParsedArgs:    deepCopyMap(maskedArgs),
-				ArgsHash:      approval.ArgsHash(maskedArgs),
-				Reason:        "edited arguments were transformed by guard GP-4; re-confirmation required (OD-43)",
-				AlwaysApprove: pending.AlwaysApprove,
-				AllowedScopes: pending.AllowedScopes,
-				Kind:          "approval",
-				Status:        "pending",
-				CreatedAt:     now,
-				ExpiresAt:     now.Add(s.approvalTTL),
+				ApprovalID:      "apr_" + randomID(),
+				WorkspaceID:     st.workspaceID,
+				RunID:           st.runID,
+				StepID:          approvedStepID,
+				AgentID:         st.agentID,
+				AgentName:       spec.AgentName,
+				ToolName:        tc.ToolName,
+				ActionKind:      string(actionKind),
+				Destination:     dest,
+				ParsedArgs:      deepCopyMap(maskedArgs),
+				ArgsHash:        approval.ArgsHash(maskedArgs),
+				Reason:          "edited arguments were transformed by guard GP-4; re-confirmation required (OD-43)",
+				AlwaysApprove:   pending.AlwaysApprove,
+				AllowedScopes:   pending.AllowedScopes,
+				Kind:            "approval",
+				Status:          "pending",
+				GuardRule:       extractGuardRuleID(gp4Resp.Findings, "guard.gp4.mask"),
+				GuardStage:      string(rpc.GP4),
+				MaskedPreview:   truncatePreview(gp4Resp.SanitizedText, 400),
+				OutboundSummary: buildOutboundSummary(tc.ToolName, dest, actionKind, block.RiskTier),
+				RiskLevel:       riskLevelForAction(block.RiskTier, pending.AlwaysApprove),
+				CreatedAt:       now,
+				ExpiresAt:       now.Add(s.approvalTTL),
 			}
 			st.status = StatusWaitingApproval
+			st.responseText = fmt.Sprintf("수정하신 '%s' 도구 인자에서 민감정보가 가려져 다시 한 번 확인이 필요해요. 승인 카드에서 내용을 확인해 주세요.", displayToolName(tc.ToolName, block))
 			st.mu.Unlock()
 			return s.snapshot(st), nil
+		}
+	}
+
+	// Align NFKC-normalized GP-4 payload cleanly so pluginhost/sandboxd/egress hashes match Proof.RequestHash.
+	if gp4Resp.Verdict == rpc.VerdictAllow && gp4Resp.SanitizedText != "" && gp4Resp.SanitizedText != gp4Content {
+		if decision == "edit" || pluginhost.IsWebReadTool(tc.ToolName, block) {
+			alignToolCallWithGP4(&tc, &dest, block, gp4Resp.SanitizedText)
+			if newHost := approval.NormalizeHost(dest); newHost != "" {
+				host = newHost
+			}
+			approvedHash = approval.ArgsHash(tc.Arguments)
 		}
 	}
 
@@ -1125,12 +1197,25 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		}); err != nil {
 			return s.snapshot(st), err
 		}
+	case approval.ScopeAlways:
+		if err := s.grants.AddAlwaysGrant(approval.AlwaysGrant{
+			WorkspaceID: st.workspaceID,
+			AgentID:     st.agentID,
+			ToolName:    tc.ToolName,
+			ActionKind:  actionKind,
+			Host:        host,
+			Destination: dest,
+			CreatedAt:   s.nowFn(),
+		}); err != nil {
+			return s.snapshot(st), err
+		}
 	}
 
 	// Final pre-execution canonical ArgsHash check immediately before Act (QA-20).
 	if !approval.VerifyArgsHash(approvedHash, tc.Arguments) {
 		st.mu.Lock()
 		st.status = StatusStopped
+		st.responseText = "승인된 인자와 실행 직전 인자가 일치하지 않아 안전을 위해 작업을 중단했어요."
 		st.mu.Unlock()
 		return s.snapshot(st), approval.ErrArgsHashMismatch
 	}
@@ -1139,12 +1224,12 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 	pending.Status = "approved"
 	st.pendingApproval = nil
 	st.status = StatusRunning
-	remaining := slices.Clone(st.pendingCalls[1:])
+	remaining := cloneToolCalls(st.pendingCalls[1:])
 	st.pendingCalls = nil
 	st.mu.Unlock()
 
 	// Execute the approved action through Stage 6 (Act) + Stage 7 (Result).
-	paused, err := s.executeSingleAction(ctx, st, tc, block, dest, approvedStepID, gp4Resp.Proof)
+	paused, err := s.executeSingleAction(ctx, st, tc, block, dest, approvedStepID, gp4Resp.Proof, remaining)
 	if err != nil || paused {
 		return s.snapshot(st), err
 	}
@@ -1183,7 +1268,38 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 	stage := bp.stage
 	stepID := pending.StepID
 	spec := st.spec
+	dest := bp.destination
+	var tcCopy rpc.PlannedToolCall
+	var blkCopy rpc.RuntimeBlock
+	hasTool := bp.toolCall != nil && bp.toolBlock != nil
+	if hasTool {
+		tcCopy = cloneToolCall(*bp.toolCall)
+		blkCopy = *bp.toolBlock
+	}
+	remaining := cloneToolCalls(bp.remainingCalls)
 	st.mu.Unlock()
+
+	// For action_guard (GP-4) / act (GP-5), apply masked/edited payload onto the tool call first
+	// so re-checking Guard inspects exact CanonicalActionContent and produces a matching Proof!
+	checkContent := candidateText
+	if (stage == "action_guard" || stage == "act") && hasTool {
+		if applyGP4TextToToolCall(&tcCopy, blkCopy, candidateText) {
+			dest = resolveActionDestination(tcCopy, blkCopy)
+			if dest == "" {
+				dest = bp.destination
+			}
+			checkContent = pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
+				WorkspaceID: st.workspaceID,
+				AgentID:     st.agentID,
+				RunID:       st.runID,
+				StepID:      stepID,
+				Block:       blkCopy,
+				ToolName:    tcCopy.ToolName,
+				Destination: dest,
+				Arguments:   tcCopy.Arguments,
+			})
+		}
+	}
 
 	// Re-check through guard at the paused GuardPoint.
 	var extraRules []rpc.ExtraGuardRule
@@ -1199,7 +1315,8 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 		RunID:       st.runID,
 		StepID:      stepID,
 		Provenance:  prov,
-		Content:     candidateText,
+		Destination: dest,
+		Content:     checkContent,
 		ExtraRules:  extraRules,
 	})
 	if err != nil {
@@ -1212,14 +1329,19 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 		st.mu.Lock()
 		st.guardBlocks++
 		bp.maskedText = checkResp.SanitizedText
-		bp.rawText = candidateText
+		bp.rawText = checkContent
+		if st.pendingApproval != nil {
+			st.pendingApproval.GuardRule = extractGuardRuleID(checkResp.Findings, st.pendingApproval.GuardRule)
+			st.pendingApproval.MaskedPreview = buildMaskedPreview(stage, checkResp.SanitizedText)
+		}
+		st.responseText = buildBlockChoiceResponseText(stage, gp, tcCopy.ToolName, blkCopy)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
 
 	finalText := checkResp.SanitizedText
 	if finalText == "" {
-		finalText = candidateText
+		finalText = checkContent
 	}
 
 	st.mu.Lock()
@@ -1233,28 +1355,58 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 	case "respond":
 		return s.finishRespondAndRecord(ctx, st, finalText)
 	case "think":
-		// Replace last user message with sanitized/edited content and retry Think loop.
+		// P2-4: GP-3 payload is JSON-encoded []rpc.ChatMessage. Parse and replace st.messages cleanly;
+		// only fall back to updating the last Layer-4 user message if finalText is plain text!
 		st.mu.Lock()
-		for i := len(st.messages) - 1; i >= 0; i-- {
-			if st.messages[i].Role == "user" {
-				st.messages[i].Content = finalText
-				break
+		var parsedMsgs []rpc.ChatMessage
+		if json.Unmarshal([]byte(finalText), &parsedMsgs) == nil && isValidChatMessageSlice(parsedMsgs) {
+			if decision == "edit" && len(st.messages) > 0 && st.messages[0].Role == "system" {
+				// Prevent user edit from overwriting immutable Layer 1-3 system prompt.
+				merged := make([]rpc.ChatMessage, 0, len(parsedMsgs)+1)
+				merged = append(merged, st.messages[0])
+				for _, m := range parsedMsgs {
+					if m.Role != "system" {
+						merged = append(merged, m)
+					}
+				}
+				st.messages = merged
+			} else {
+				st.messages = parsedMsgs
 			}
+		} else {
+			replaceLayer4UserMessage(st.messages, finalText)
 		}
 		st.mu.Unlock()
 		return s.executeThinkLoop(ctx, st)
-	case "action_guard", "act":
-		if bp.toolCall != nil && bp.toolBlock != nil {
-			tc := *bp.toolCall
-			var editedArgs map[string]any
-			if err := json.Unmarshal([]byte(finalText), &editedArgs); err == nil {
-				tc.Arguments = editedArgs
+	case "action_guard":
+		if hasTool {
+			if (checkResp.Verdict == rpc.VerdictAllow || checkResp.Verdict == rpc.VerdictMask) &&
+				checkResp.SanitizedText != "" && checkResp.SanitizedText != checkContent {
+				alignToolCallWithGP4(&tcCopy, &dest, blkCopy, checkResp.SanitizedText)
 			}
-			proof := checkResp.Proof
-			if proof == nil {
-				proof = bp.gp4Proof
+			// P0-6: NEVER bypass approval.Decide (CP-22 / D-93) after GP-4 guard_block_choice!
+			paused, err := s.finishToolCallAfterGP4(ctx, st, tcCopy, blkCopy, dest, stepID, s.nowFn(), checkResp, remaining)
+			if err != nil || paused {
+				return s.snapshot(st), err
 			}
-			paused, err := s.executeSingleAction(ctx, st, tc, *bp.toolBlock, tc.Destination, stepID, proof)
+			if len(remaining) > 0 {
+				paused, err = s.processToolCalls(ctx, st, remaining)
+				if err != nil || paused {
+					return s.snapshot(st), err
+				}
+			}
+		}
+		return s.executeThinkLoop(ctx, st)
+	case "act":
+		if hasTool {
+			if checkResp.SanitizedText != "" && checkResp.SanitizedText != checkContent {
+				alignToolCallWithGP4(&tcCopy, &dest, blkCopy, checkResp.SanitizedText)
+			}
+			// Re-route modified payload through processToolCalls for fresh GP-4 proof & CP-22/D-93 check!
+			callsToRun := make([]rpc.PlannedToolCall, 0, 1+len(remaining))
+			callsToRun = append(callsToRun, tcCopy)
+			callsToRun = append(callsToRun, remaining...)
+			paused, err := s.processToolCalls(ctx, st, callsToRun)
 			if err != nil || paused {
 				return s.snapshot(st), err
 			}
@@ -1308,6 +1460,7 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 		serializedMsgs, _ := json.Marshal(messages)
 		var gp3BlockedResp *rpc.GuardCheckResp
 		var gp3BlockedBlock *rpc.RuntimeBlock
+		var gp3BlockedDest string
 
 		modelResp, usedModel, failoverUsed, err := pluginhost.ExecuteModelExclusive(ctx, models, func(callCtx context.Context, m rpc.RuntimeBlock) (*rpc.ModelCallResp, error) {
 			if err := s.checkCancelledOrPaused(callCtx, st); err != nil {
@@ -1341,14 +1494,17 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 				gp3BlockedResp = gp3Resp
 				blockCopy := m
 				gp3BlockedBlock = &blockCopy
+				gp3BlockedDest = dest
 				return nil, pluginhost.ErrGuardBlocked
 			}
 			if gp3Resp.Proof == nil {
 				return nil, fmt.Errorf("%w: missing GP-3 proof", pluginhost.ErrGuardBlocked)
 			}
 
+			// P0-4: ALWAYS align outMsgs from gp3Resp.SanitizedText when present (for BOTH VerdictAllow
+			// AND VerdictMask) so NFKC normalization in guard never causes ERR_GUARD_HASH_MISMATCH at egress!
 			outMsgs := messages
-			if gp3Resp.Verdict == rpc.VerdictMask && gp3Resp.SanitizedText != "" {
+			if (gp3Resp.Verdict == rpc.VerdictAllow || gp3Resp.Verdict == rpc.VerdictMask) && gp3Resp.SanitizedText != "" {
 				var parsed []rpc.ChatMessage
 				if json.Unmarshal([]byte(gp3Resp.SanitizedText), &parsed) == nil && len(parsed) > 0 {
 					outMsgs = parsed
@@ -1383,7 +1539,7 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 			st.guardBlocks++
 			st.status = StatusBlocked
 			st.appendStepWithIDLocked(thinkStepID, "think", "blocked", "outbound model prompt blocked by GP-3", rpc.VerdictBlock, false, thinkStart, s.nowFn())
-			s.setBlockChoiceLocked(st, thinkStepID, "think", rpc.GP3, gp3BlockedResp.SanitizedText, string(serializedMsgs), gp3BlockedBlock, nil, nil, nil)
+			s.setBlockChoiceLocked(st, thinkStepID, "think", rpc.GP3, gp3BlockedResp.SanitizedText, string(serializedMsgs), gp3BlockedDest, gp3BlockedResp.Findings, gp3BlockedBlock, nil, nil, nil, nil)
 			st.mu.Unlock()
 			return s.snapshot(st), nil
 		}
@@ -1399,23 +1555,35 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 			return s.snapshot(st), err
 		}
 
+		// Ensure every PlannedToolCall has a stable CallID for multi-turn OpenAI/Anthropic tool calling.
+		toolCalls := cloneToolCalls(modelResp.ToolCalls)
+		for i := range toolCalls {
+			if strings.TrimSpace(toolCalls[i].CallID) == "" {
+				toolCalls[i].CallID = fmt.Sprintf("call_%s_%d", thinkStepID, i+1)
+			}
+		}
+
 		st.mu.Lock()
 		st.promptTokens += modelResp.PromptTokens
 		st.outputTokens += modelResp.OutputTokens
-		summary := fmt.Sprintf("model %s/%s responded (tool_calls=%d, failover=%t)", usedModel.Provider, usedModel.Model, len(modelResp.ToolCalls), failoverUsed || modelResp.FailoverUsed)
+		summary := fmt.Sprintf("model %s/%s responded (tool_calls=%d, failover=%t)", usedModel.Provider, usedModel.Model, len(toolCalls), failoverUsed || modelResp.FailoverUsed)
 		st.appendStepWithIDLocked(thinkStepID, "think", "succeeded", summary, rpc.VerdictAllow, false, thinkStart, s.nowFn())
-		if modelResp.Content != "" {
-			st.messages = append(st.messages, rpc.ChatMessage{Role: "assistant", Content: modelResp.Content})
+		if modelResp.Content != "" || len(toolCalls) > 0 {
+			st.messages = append(st.messages, rpc.ChatMessage{
+				Role:      "assistant",
+				Content:   modelResp.Content,
+				ToolCalls: cloneToolCalls(toolCalls),
+			})
 		}
 		st.mu.Unlock()
 
 		// If no tool calls, proceed to Stage 8 (Respond) & Stage 9 (Record).
-		if len(modelResp.ToolCalls) == 0 {
+		if len(toolCalls) == 0 {
 			return s.finishRespondAndRecord(ctx, st, modelResp.Content)
 		}
 
 		// Execute Stages 5..7 (Action Guard -> Act -> Result).
-		paused, err := s.processToolCalls(ctx, st, modelResp.ToolCalls)
+		paused, err := s.processToolCalls(ctx, st, toolCalls)
 		if err != nil || paused {
 			return s.snapshot(st), err
 		}
@@ -1431,9 +1599,6 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 		st.mu.Lock()
 		spec := st.spec
 		prov := st.provenance
-		extMark := st.externalReadMark
-		sensMark := st.sensitiveReadMark
-		isTestRun := st.isTestRun
 		st.mu.Unlock()
 
 		// --- Stage 5: Action Guard (GP-4 + custom guard blocks + CP-22 Approval Engine) ---
@@ -1450,14 +1615,9 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 		}
 
 		dest := resolveActionDestination(tc, block)
-		host := approval.NormalizeHost(dest)
-		if host == "" {
-			host = approval.NormalizeHost(block.Endpoint)
-		}
 		if _, err := approval.CanonicalJSON(tc.Arguments); err != nil {
 			return false, fmt.Errorf("%w: invalid tool arguments: %v", ErrInvalidRequest, err)
 		}
-		argsHash := approval.ArgsHash(tc.Arguments)
 		gp4Content := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
 			WorkspaceID: st.workspaceID,
 			AgentID:     st.agentID,
@@ -1487,137 +1647,194 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 			st.mu.Unlock()
 			return false, err
 		}
+		remaining := cloneToolCalls(calls[i+1:])
 		if gp4Resp.Verdict == rpc.VerdictBlock {
 			st.mu.Lock()
 			st.guardBlocks++
 			st.status = StatusBlocked
 			st.appendStepWithIDLocked(agStepID, "action_guard", "blocked", "action blocked by GP-4", rpc.VerdictBlock, false, agStart, s.nowFn())
-			tcCopy := tc
+			tcCopy := cloneToolCall(tc)
 			blkCopy := block
-			s.setBlockChoiceLocked(st, agStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, nil, &tcCopy, &blkCopy, gp4Resp.Proof)
+			s.setBlockChoiceLocked(st, agStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, dest, gp4Resp.Findings, nil, &tcCopy, &blkCopy, gp4Resp.Proof, remaining)
 			st.mu.Unlock()
 			return true, nil
 		}
 
-		allowedDests := mergeStrings(spec.AllowedDomains, block.AllowedDomains)
-		actionKind := block.ActionKind
-		if actionKind == "" {
-			actionKind = manifest.ActionKindNone
-		}
-		policyDenied := matchesPolicyList(spec.PolicyDont, tc.ToolName, actionKind, dest, true)
-		policyAskFirst := matchesPolicyList(spec.PolicyAskFirst, tc.ToolName, actionKind, dest, true)
-		autoAllowedAtL3 := !policyDenied && matchesPolicyList(spec.PolicyDo, tc.ToolName, actionKind, dest, false)
-
-		decision := approval.Decide(approval.ActionDecisionReq{
-			WorkspaceID:       st.workspaceID,
-			AgentID:           st.agentID,
-			RunID:             st.runID,
-			ToolName:          tc.ToolName,
-			RiskTier:          block.RiskTier,
-			ActionKind:        actionKind,
-			AgentAutonomy:     spec.AutonomyLevel,
-			WorkspaceCap:      spec.WorkspaceCap,
-			ToolCap:           block.MaxAutonomy,
-			Host:              host,
-			Destination:       dest,
-			AllowedDests:      allowedDests,
-			PolicyDenied:      policyDenied,
-			PolicyAskFirst:    policyAskFirst,
-			AutoAllowedAtL3:   autoAllowedAtL3,
-			ExternalReadMark:  extMark,
-			SensitiveReadMark: sensMark,
-			IsExternalWrite:   block.RiskTier != manifest.RiskTierRead,
-			Now:               s.nowFn(),
-			Store:             s.grants,
-		})
-
-		if decision.Verdict == approval.VerdictDeny {
-			st.mu.Lock()
-			st.status = StatusStopped
-			st.appendStepWithIDLocked(agStepID, "action_guard", "skipped", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
-			st.mu.Unlock()
-			return true, nil
+		// P0-4: Align NFKC-normalized or masked GP-4 payload so pluginhost/sandboxd/egress hashes match gp4Resp.Proof.RequestHash!
+		if (gp4Resp.Verdict == rpc.VerdictAllow || gp4Resp.Verdict == rpc.VerdictMask) &&
+			gp4Resp.SanitizedText != "" && gp4Resp.SanitizedText != gp4Content {
+			alignToolCallWithGP4(&tc, &dest, block, gp4Resp.SanitizedText)
 		}
 
-		// OD-43 Test Run: simulate ALL write Actions without external side effects,
-		// while still executing reads through Guard & PluginHost!
-		if isTestRun && block.RiskTier != manifest.RiskTierRead {
-			st.mu.Lock()
-			st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
-			st.mu.Unlock()
-
-			simPaused, simErr := s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
-			if simErr != nil || simPaused {
-				return simPaused, simErr
-			}
-			continue
-		}
-
-		// Pause for interactive approval if CP-22 or GP-4 requires it (QA-06, QA-20).
-		if decision.Verdict == approval.VerdictRequireApproval || gp4Resp.Verdict == rpc.VerdictRequireApproval {
-			now := s.nowFn()
-			allowedScopes := decision.AllowedScopes
-			if len(allowedScopes) == 0 {
-				allowedScopes = []string{approval.ScopeOnce}
-			}
-			reason := decision.Reason
-			if gp4Resp.Verdict == rpc.VerdictRequireApproval && decision.Verdict == approval.VerdictAllow {
-				reason = "guard GP-4 required explicit approval"
-			}
-			pending := &rpc.PendingApproval{
-				ApprovalID:    "apr_" + randomID(),
-				WorkspaceID:   st.workspaceID,
-				RunID:         st.runID,
-				StepID:        agStepID,
-				AgentID:       st.agentID,
-				AgentName:     spec.AgentName,
-				ToolName:      tc.ToolName,
-				ActionKind:    string(actionKind),
-				Destination:   dest,
-				ParsedArgs:    deepCopyMap(tc.Arguments),
-				ArgsHash:      argsHash,
-				Reason:        reason,
-				AlwaysApprove: decision.AlwaysApprove,
-				AllowedScopes: allowedScopes,
-				Kind:          "approval",
-				Status:        "pending",
-				CreatedAt:     now,
-				ExpiresAt:     now.Add(s.approvalTTL),
-			}
-
-			st.mu.Lock()
-			st.status = StatusWaitingApproval
-			st.pendingApproval = pending
-			st.pendingCalls = cloneToolCalls(calls[i:])
-			st.pendingBlock = block
-			st.pendingActionKind = actionKind
-			st.pendingHost = host
-			st.pendingDest = dest
-			st.pendingGP4Proof = gp4Resp.Proof
-			st.appendStepWithIDLocked(agStepID, "action_guard", "waiting_approval", reason, gp4Resp.Verdict, false, agStart, now)
-			st.mu.Unlock()
-			return true, nil
-		}
-
-		if gp4Resp.Proof == nil {
-			st.mu.Lock()
-			st.status = StatusFailed
-			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "missing GP-4 proof (fail-closed)", gp4Resp.Verdict, false, agStart, s.nowFn())
-			st.mu.Unlock()
-			return false, fmt.Errorf("%w: missing GP-4 proof", ErrGuardUnavailable)
-		}
-
-		st.mu.Lock()
-		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
-		st.mu.Unlock()
-
-		// Execute Stage 6 (Act) + Stage 7 (Result).
-		actPaused, actErr := s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof)
+		actPaused, actErr := s.finishToolCallAfterGP4(ctx, st, tc, block, dest, agStepID, agStart, gp4Resp, remaining)
 		if actErr != nil || actPaused {
 			return actPaused, actErr
 		}
 	}
 	return false, nil
+}
+
+// finishToolCallAfterGP4 evaluates CP-22 Approval Engine (including D-93 Always-Approve,
+// OD-50 SensitiveReadMark, SR-11 ExternalReadMark, OD-43 TestRun simulation) and dispatches
+// Stage 6 (Act) + Stage 7 (Result). Shared by both processToolCalls and GP-4 guard_block_choice
+// resume so CP-22/D-93 can NEVER be bypassed (P0-6).
+func (s *Server) finishToolCallAfterGP4(
+	ctx context.Context,
+	st *runState,
+	tc rpc.PlannedToolCall,
+	block rpc.RuntimeBlock,
+	dest string,
+	agStepID string,
+	agStart time.Time,
+	gp4Resp *rpc.GuardCheckResp,
+	remaining []rpc.PlannedToolCall,
+) (bool, error) {
+	st.mu.Lock()
+	spec := st.spec
+	extMark := st.externalReadMark
+	sensMark := st.sensitiveReadMark
+	isTestRun := st.isTestRun
+	st.mu.Unlock()
+
+	host := approval.NormalizeHost(dest)
+	if host == "" {
+		host = approval.NormalizeHost(block.Endpoint)
+	}
+	if _, err := approval.CanonicalJSON(tc.Arguments); err != nil {
+		return false, fmt.Errorf("%w: invalid tool arguments: %v", ErrInvalidRequest, err)
+	}
+	argsHash := approval.ArgsHash(tc.Arguments)
+
+	allowedDests := mergeStrings(spec.AllowedDomains, block.AllowedDomains)
+	actionKind := block.ActionKind
+	if actionKind == "" {
+		actionKind = manifest.ActionKindNone
+	}
+	policyDenied := matchesPolicyList(spec.PolicyDont, tc.ToolName, actionKind, dest, true)
+	policyAskFirst := matchesPolicyList(spec.PolicyAskFirst, tc.ToolName, actionKind, dest, true)
+	autoAllowedAtL3 := !policyDenied && matchesPolicyList(spec.PolicyDo, tc.ToolName, actionKind, dest, false)
+
+	decision := approval.Decide(approval.ActionDecisionReq{
+		WorkspaceID:       st.workspaceID,
+		AgentID:           st.agentID,
+		RunID:             st.runID,
+		ToolName:          tc.ToolName,
+		RiskTier:          block.RiskTier,
+		ActionKind:        actionKind,
+		AgentAutonomy:     spec.AutonomyLevel,
+		WorkspaceCap:      spec.WorkspaceCap,
+		ToolCap:           block.MaxAutonomy,
+		Host:              host,
+		Destination:       dest,
+		AllowedDests:      allowedDests,
+		PolicyDenied:      policyDenied,
+		PolicyAskFirst:    policyAskFirst,
+		AutoAllowedAtL3:   autoAllowedAtL3,
+		ExternalReadMark:  extMark,
+		SensitiveReadMark: sensMark,
+		IsExternalWrite:   block.RiskTier != manifest.RiskTierRead,
+		Now:               s.nowFn(),
+		Store:             s.grants,
+	})
+
+	if decision.Verdict == approval.VerdictDeny {
+		st.mu.Lock()
+		st.status = StatusStopped
+		st.responseText = fmt.Sprintf("에이전트 정책(금지 규칙)에 따라 '%s' 도구 실행을 막았어요.", displayToolName(tc.ToolName, block))
+		st.appendStepWithIDLocked(agStepID, "action_guard", "skipped", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.mu.Unlock()
+		return true, nil
+	}
+
+	// OD-43 Test Run: simulate ALL write Actions without external side effects,
+	// while still executing reads through Guard & PluginHost!
+	if isTestRun && block.RiskTier != manifest.RiskTierRead {
+		st.mu.Lock()
+		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.mu.Unlock()
+
+		return s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
+	}
+
+	// Pause for interactive approval if CP-22 or GP-4 requires it (QA-06, QA-20).
+	if decision.Verdict == approval.VerdictRequireApproval || gp4Resp.Verdict == rpc.VerdictRequireApproval {
+		now := s.nowFn()
+		allowedScopes := decision.AllowedScopes
+		if len(allowedScopes) == 0 {
+			allowedScopes = []string{approval.ScopeOnce}
+		}
+		reason := decision.Reason
+		defaultRule := "cp22.autonomy_policy"
+		if decision.AlwaysApprove {
+			defaultRule = "d93.always_approve"
+		}
+		if gp4Resp.Verdict == rpc.VerdictRequireApproval && decision.Verdict == approval.VerdictAllow {
+			reason = "guard GP-4 required explicit approval"
+			defaultRule = "guard.gp4.require_approval"
+		}
+		pendingCalls := make([]rpc.PlannedToolCall, 0, 1+len(remaining))
+		pendingCalls = append(pendingCalls, cloneToolCall(tc))
+		pendingCalls = append(pendingCalls, cloneToolCalls(remaining)...)
+
+		pending := &rpc.PendingApproval{
+			ApprovalID:      "apr_" + randomID(),
+			WorkspaceID:     st.workspaceID,
+			RunID:           st.runID,
+			StepID:          agStepID,
+			AgentID:         st.agentID,
+			AgentName:       spec.AgentName,
+			ToolName:        tc.ToolName,
+			ActionKind:      string(actionKind),
+			Destination:     dest,
+			ParsedArgs:      deepCopyMap(tc.Arguments),
+			ArgsHash:        argsHash,
+			Reason:          reason,
+			AlwaysApprove:   decision.AlwaysApprove,
+			AllowedScopes:   allowedScopes,
+			Kind:            "approval",
+			Status:          "pending",
+			GuardRule:       extractGuardRuleID(gp4Resp.Findings, defaultRule),
+			GuardStage:      string(rpc.GP4),
+			MaskedPreview:   truncatePreview(gp4Resp.SanitizedText, 400),
+			OutboundSummary: buildOutboundSummary(displayToolName(tc.ToolName, block), dest, actionKind, block.RiskTier),
+			RiskLevel:       riskLevelForAction(block.RiskTier, decision.AlwaysApprove),
+			CreatedAt:       now,
+			ExpiresAt:       now.Add(s.approvalTTL),
+		}
+
+		st.mu.Lock()
+		st.status = StatusWaitingApproval
+		st.pendingApproval = pending
+		st.pendingCalls = pendingCalls
+		st.pendingBlock = block
+		st.pendingActionKind = actionKind
+		st.pendingHost = host
+		st.pendingDest = dest
+		st.pendingGP4Proof = gp4Resp.Proof
+		if decision.AlwaysApprove {
+			st.responseText = fmt.Sprintf("'%s' 작업은 매번 사용자 확인이 필요한 중요 행동이에요. 아래 승인 카드에서 상세 내용을 확인하고 승인해 주세요.", displayToolName(tc.ToolName, block))
+		} else {
+			st.responseText = fmt.Sprintf("'%s' 작업을 실행하기 전에 사용자 승인이 필요해요. 아래 승인 카드에서 상세 내용을 확인하고 승인해 주세요.", displayToolName(tc.ToolName, block))
+		}
+		st.appendStepWithIDLocked(agStepID, "action_guard", "waiting_approval", reason, gp4Resp.Verdict, false, agStart, now)
+		st.mu.Unlock()
+		return true, nil
+	}
+
+	if gp4Resp.Proof == nil {
+		st.mu.Lock()
+		st.status = StatusFailed
+		st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "missing GP-4 proof (fail-closed)", gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.mu.Unlock()
+		return false, fmt.Errorf("%w: missing GP-4 proof", ErrGuardUnavailable)
+	}
+
+	st.mu.Lock()
+	st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+	st.mu.Unlock()
+
+	// Execute Stage 6 (Act) + Stage 7 (Result).
+	return s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof, remaining)
 }
 
 func (s *Server) executeSimulatedWrite(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, argsHash string) (bool, error) {
@@ -1634,7 +1851,7 @@ func (s *Server) executeSimulatedWrite(ctx context.Context, st *runState, tc rpc
 	st.appendStepWithIDLocked(actStepID, "act", "succeeded", "simulated write action in test run (0 external side effects)", rpc.VerdictAllow, false, actStart, s.nowFn())
 	st.mu.Unlock()
 
-	return s.executeResultStage(ctx, st, tc.ToolName, &pluginhost.ToolExecResult{
+	return s.executeResultStage(ctx, st, tc, &pluginhost.ToolExecResult{
 		Output:     string(simPayload),
 		Provenance: manifest.ProvenancePlatform,
 		DataClass:  manifest.DataClassC0,
@@ -1642,7 +1859,7 @@ func (s *Server) executeSimulatedWrite(ctx context.Context, st *runState, tc rpc
 	})
 }
 
-func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, proofStepID string, gp4Proof *rpc.VerdictProof) (bool, error) {
+func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, proofStepID string, gp4Proof *rpc.VerdictProof, remaining []rpc.PlannedToolCall) (bool, error) {
 	if err := s.checkCancelledOrPaused(ctx, st); err != nil {
 		return false, err
 	}
@@ -1687,9 +1904,9 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		st.guardBlocks++
 		st.status = StatusBlocked
 		st.appendStepWithIDLocked(actStepID, "act", "blocked", "action payload blocked by GP-5", rpc.VerdictBlock, false, actStart, s.nowFn())
-		tcCopy := tc
+		tcCopy := cloneToolCall(tc)
 		blkCopy := block
-		s.setBlockChoiceLocked(st, actStepID, "act", rpc.GP5, gp5Resp.SanitizedText, gp5Content, nil, &tcCopy, &blkCopy, gp4Proof)
+		s.setBlockChoiceLocked(st, actStepID, "act", rpc.GP5, gp5Resp.SanitizedText, gp5Content, dest, gp5Resp.Findings, nil, &tcCopy, &blkCopy, gp4Proof, remaining)
 		st.mu.Unlock()
 		return true, nil
 	}
@@ -1708,28 +1925,50 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		GP4Proof:       gp4Proof,
 	})
 	if err != nil {
-		unknownOutcome := block.RiskTier != manifest.RiskTierRead &&
-			!errors.Is(err, pluginhost.ErrInvalidGP4Proof) &&
-			!errors.Is(err, pluginhost.ErrPluginBlocked) &&
-			!errors.Is(err, pluginhost.ErrPluginVerifyFailed) &&
-			!errors.Is(err, pluginhost.ErrAdapterNotEnabled)
-
-		st.mu.Lock()
-		switch {
-		case errors.Is(err, pluginhost.ErrPluginBlocked):
-			// QA-13: revoked/suspended/unconsented plugin stops run immediately.
-			st.status = StatusStopped
-			st.appendStepWithIDLocked(actStepID, "act", "skipped", err.Error(), gp5Resp.Verdict, false, actStart, s.nowFn())
-		case errors.Is(err, pluginhost.ErrSiteBlocked):
-			// OD-126: site automation block / CAPTCHA stops without retry.
-			st.status = StatusStopped
-			st.appendStepWithIDLocked(actStepID, "act", "blocked", err.Error(), gp5Resp.Verdict, false, actStart, s.nowFn())
-		default:
+		// Keep hard fail-closed / security-boundary / cancellation errors returning real errors (QA-02, QA-20).
+		if isFailClosedToolError(err) {
+			st.mu.Lock()
 			st.status = statusForError(err)
-			st.appendStepWithIDLocked(actStepID, "act", "failed", err.Error(), gp5Resp.Verdict, unknownOutcome, actStart, s.nowFn())
+			st.appendStepWithIDLocked(actStepID, "act", "failed", err.Error(), gp5Resp.Verdict, false, actStart, s.nowFn())
+			st.mu.Unlock()
+			return false, err
 		}
+
+		// QA-13: revoked/suspended/unconsented plugin stops run immediately (fail-closed).
+		if errors.Is(err, pluginhost.ErrPluginBlocked) {
+			summary := "플러그인이 설치·동의되지 않았거나 회수되어 실행을 막았어요."
+			st.mu.Lock()
+			st.status = StatusStopped
+			st.responseText = summary
+			st.appendStepWithIDLocked(actStepID, "act", "blocked", summary, gp5Resp.Verdict, false, actStart, s.nowFn())
+			st.mu.Unlock()
+			return false, err
+		}
+
+		// OD-126: site automation block / CAPTCHA stops without retry (fail-closed).
+		if errors.Is(err, pluginhost.ErrSiteBlocked) {
+			summary := "대상 사이트가 자동화 접근을 차단했거나 보안 확인(CAPTCHA)을 요구해 실행을 멈췄어요."
+			st.mu.Lock()
+			st.status = StatusStopped
+			st.responseText = summary
+			st.appendStepWithIDLocked(actStepID, "act", "blocked", summary, gp5Resp.Verdict, false, actStart, s.nowFn())
+			st.mu.Unlock()
+			return false, err
+		}
+
+		// P0-4 / P2-1: Graceful runtime tool/policy error handling (NO HTTP 500 -> 502 explosion!).
+		// Record step with clear Korean summary and feed sanitized message into Result -> Think #2.
+		stepStatus, summary, unknownOutcome := classifyRuntimeToolError(displayToolName(tc.ToolName, block), block.RiskTier, err)
+		st.mu.Lock()
+		st.appendStepWithIDLocked(actStepID, "act", stepStatus, summary, gp5Resp.Verdict, unknownOutcome, actStart, s.nowFn())
 		st.mu.Unlock()
-		return false, err
+
+		return s.executeResultStage(ctx, st, tc, &pluginhost.ToolExecResult{
+			Output:     "[도구 실행 제한] " + summary,
+			Provenance: manifest.ProvenancePlatform,
+			DataClass:  manifest.DataClassC0,
+			Simulated:  true,
+		})
 	}
 
 	st.mu.Lock()
@@ -1740,10 +1979,10 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	st.mu.Unlock()
 
 	// --- Stage 7: Result (GP-6 + custom guard blocks + mark propagation) ---
-	return s.executeResultStage(ctx, st, tc.ToolName, execRes)
+	return s.executeResultStage(ctx, st, tc, execRes)
 }
 
-func (s *Server) executeResultStage(ctx context.Context, st *runState, toolName string, execRes *pluginhost.ToolExecResult) (bool, error) {
+func (s *Server) executeResultStage(ctx context.Context, st *runState, tc rpc.PlannedToolCall, execRes *pluginhost.ToolExecResult) (bool, error) {
 	resStart := s.nowFn()
 	resStepID := st.nextStepID("result")
 
@@ -1794,10 +2033,12 @@ func (s *Server) executeResultStage(ctx context.Context, st *runState, toolName 
 	}
 	// Tool result is ALWAYS isolated in Layer 7 <untrusted_data provenance="external"> (OD-09, OD-37).
 	st.messages = append(st.messages, rpc.ChatMessage{
-		Role:    "tool",
-		Content: assembler.WrapUntrustedData("tool:"+toolName, resStepID, safeOutput),
+		Role:       "tool",
+		Content:    assembler.WrapUntrustedData("tool:"+tc.ToolName, resStepID, safeOutput),
+		ToolCallID: tc.CallID,
+		ToolName:   tc.ToolName,
 	})
-	st.appendStepWithIDLocked(resStepID, "result", "succeeded", fmt.Sprintf("GP-6 checked tool %s output", toolName), gp6Resp.Verdict, false, resStart, s.nowFn())
+	st.appendStepWithIDLocked(resStepID, "result", "succeeded", fmt.Sprintf("GP-6 checked tool %s output", tc.ToolName), gp6Resp.Verdict, false, resStart, s.nowFn())
 	st.mu.Unlock()
 	return false, nil
 }
@@ -1837,7 +2078,7 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 		st.guardBlocks++
 		st.status = StatusBlocked
 		st.appendStepWithIDLocked(respStepID, "respond", "blocked", "response blocked by GP-7", rpc.VerdictBlock, false, respStart, s.nowFn())
-		s.setBlockChoiceLocked(st, respStepID, "respond", rpc.GP7, gp7Resp.SanitizedText, draftResponse, nil, nil, nil, nil)
+		s.setBlockChoiceLocked(st, respStepID, "respond", rpc.GP7, gp7Resp.SanitizedText, draftResponse, "", gp7Resp.Findings, nil, nil, nil, nil, nil)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
@@ -1893,14 +2134,15 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 	if gp8Resp.Verdict == rpc.VerdictBlock {
 		st.guardBlocks++
 	}
-	// OD-134: only emit memory candidates on non-test completed runs when GP-8 does not block.
+	// OD-134: only emit memory candidates on non-test completed runs when GP-8 does not block
+	// and the exchange is substantive (avoid polluting memory with trivial greetings).
 	if !st.isTestRun && gp8Resp.Verdict != rpc.VerdictBlock {
 		candidate := gp8Resp.SanitizedText
 		if candidate == "" {
 			candidate = finalResponse
 		}
-		if strings.TrimSpace(candidate) != "" {
-			st.memoryCandidates = append(st.memoryCandidates, candidate)
+		if shouldEmitMemoryCandidate(st.sanitizedUserInput, candidate) {
+			st.memoryCandidates = append(st.memoryCandidates, strings.TrimSpace(candidate))
 		}
 	}
 	st.status = StatusCompleted
@@ -1911,7 +2153,7 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
 		WorkspaceID:    st.workspaceID,
 		ChainScope:     "workspace",
-		EventKind:      "run.completed",
+		EventKind:      "run_state_changed",
 		ActorAccountID: st.actorAccountID,
 		ActorKind:      "role",
 		TargetRefs:     []string{st.agentID, st.runID},
@@ -2060,44 +2302,77 @@ func (s *Server) setBlockChoiceLocked(
 	st *runState,
 	stepID, stage string,
 	gp rpc.GuardPoint,
-	maskedText, rawText string,
+	maskedText, rawText, dest string,
+	findings []rpc.GuardFinding,
 	modelBlock *rpc.RuntimeBlock,
 	toolCall *rpc.PlannedToolCall,
 	toolBlock *rpc.RuntimeBlock,
 	gp4Proof *rpc.VerdictProof,
+	remaining []rpc.PlannedToolCall,
 ) {
 	now := s.nowFn()
 	toolName := ""
-	dest := ""
+	actionKind := manifest.ActionKindNone
+	riskTier := manifest.RiskTierIrreversibleWrite
+	var parsedArgs map[string]any
+	argsHash := ""
+	var blkVal rpc.RuntimeBlock
+	if toolBlock != nil {
+		blkVal = *toolBlock
+		if toolBlock.ActionKind != "" {
+			actionKind = toolBlock.ActionKind
+		}
+		if toolBlock.RiskTier != "" {
+			riskTier = toolBlock.RiskTier
+		}
+	}
 	if toolCall != nil {
 		toolName = toolCall.ToolName
-		dest = toolCall.Destination
+		if dest == "" {
+			dest = toolCall.Destination
+		}
+		parsedArgs = deepCopyMap(toolCall.Arguments)
+		if len(toolCall.Arguments) > 0 {
+			argsHash = approval.ArgsHash(toolCall.Arguments)
+		}
 	}
+	defaultRule := "guard." + strings.ToLower(string(gp)) + ".block"
 	st.pendingApproval = &rpc.PendingApproval{
-		ApprovalID:    "blk_" + randomID(),
-		WorkspaceID:   st.workspaceID,
-		RunID:         st.runID,
-		StepID:        stepID,
-		AgentID:       st.agentID,
-		AgentName:     st.spec.AgentName,
-		ToolName:      toolName,
-		Destination:   dest,
-		Reason:        fmt.Sprintf("blocked by guard %s (choose mask_and_send, edit, or cancel)", gp),
-		AllowedScopes: []string{"mask_and_send", "edit", "cancel"},
-		Kind:          "guard_block_choice",
-		Status:        "pending",
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(s.blockChoiceTTL),
+		ApprovalID:      "blk_" + randomID(),
+		WorkspaceID:     st.workspaceID,
+		RunID:           st.runID,
+		StepID:          stepID,
+		AgentID:         st.agentID,
+		AgentName:       st.spec.AgentName,
+		ToolName:        toolName,
+		ActionKind:      string(actionKind),
+		Destination:     dest,
+		ParsedArgs:      parsedArgs,
+		ArgsHash:        argsHash,
+		Reason:          fmt.Sprintf("blocked by guard %s (choose mask_and_send, edit, or cancel)", gp),
+		AllowedScopes:   []string{"mask_and_send", "edit", "cancel"},
+		Kind:            "guard_block_choice",
+		Status:          "pending",
+		GuardRule:       extractGuardRuleID(findings, defaultRule),
+		GuardStage:      string(gp),
+		MaskedPreview:   buildMaskedPreview(stage, maskedText),
+		OutboundSummary: buildOutboundSummary(displayToolName(toolName, blkVal), dest, actionKind, riskTier),
+		RiskLevel:       "high",
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(s.blockChoiceTTL),
 	}
+	st.responseText = buildBlockChoiceResponseText(stage, gp, toolName, blkVal)
 	st.blockPause = &blockPauseContext{
-		gp:         gp,
-		stage:      stage,
-		maskedText: maskedText,
-		rawText:    rawText,
-		modelBlock: modelBlock,
-		toolCall:   toolCall,
-		toolBlock:  toolBlock,
-		gp4Proof:   gp4Proof,
+		gp:             gp,
+		stage:          stage,
+		maskedText:     maskedText,
+		rawText:        rawText,
+		destination:    dest,
+		modelBlock:     modelBlock,
+		toolCall:       toolCall,
+		toolBlock:      toolBlock,
+		gp4Proof:       gp4Proof,
+		remainingCalls: cloneToolCalls(remaining),
 	}
 }
 
@@ -2201,9 +2476,50 @@ func collectToolDefs(blocks []rpc.RuntimeBlock) []rpc.ToolDef {
 		defs = append(defs, rpc.ToolDef{
 			Name:        name,
 			Description: fmt.Sprintf("tool %s (risk=%s, action_kind=%s)", name, b.RiskTier, b.ActionKind),
+			Parameters:  defaultToolParameters(name, b),
 		})
 	}
 	return defs
+}
+
+func defaultToolParameters(name string, b rpc.RuntimeBlock) map[string]any {
+	if pluginhost.IsWebReadTool(name, b) {
+		return map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url": map[string]any{"type": "string", "description": "Target HTTP(S) URL to read"},
+			},
+			"required": []string{"url"},
+		}
+	}
+	switch b.ActionKind {
+	case manifest.ActionKindExternalSend:
+		return map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"to":      map[string]any{"type": "string", "description": "Recipient address or channel"},
+				"subject": map[string]any{"type": "string", "description": "Optional subject"},
+				"body":    map[string]any{"type": "string", "description": "Message body"},
+			},
+			"required": []string{"to", "body"},
+		}
+	case manifest.ActionKindMoneyOut, manifest.ActionKindPermanentDelete, manifest.ActionKindPermissionOrSecretChange:
+		return map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"target": map[string]any{"type": "string", "description": "Target resource or destination"},
+				"reason": map[string]any{"type": "string", "description": "Justification or payload"},
+			},
+			"required": []string{"target"},
+		}
+	default:
+		return map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"input": map[string]any{"type": "string", "description": "Input parameter"},
+			},
+		}
+	}
 }
 
 func findToolBlock(blocks []rpc.RuntimeBlock, toolName string) (rpc.RuntimeBlock, bool) {
@@ -2271,16 +2587,329 @@ func mergeStrings(a, b []string) []string {
 	return out
 }
 
+func cloneToolCall(tc rpc.PlannedToolCall) rpc.PlannedToolCall {
+	return rpc.PlannedToolCall{
+		CallID:      tc.CallID,
+		ToolName:    tc.ToolName,
+		Destination: tc.Destination,
+		Arguments:   deepCopyMap(tc.Arguments),
+	}
+}
+
 func cloneToolCalls(in []rpc.PlannedToolCall) []rpc.PlannedToolCall {
+	if len(in) == 0 {
+		return nil
+	}
 	out := make([]rpc.PlannedToolCall, len(in))
 	for i, tc := range in {
-		out[i] = rpc.PlannedToolCall{
-			ToolName:    tc.ToolName,
-			Destination: tc.Destination,
-			Arguments:   deepCopyMap(tc.Arguments),
-		}
+		out[i] = cloneToolCall(tc)
 	}
 	return out
+}
+
+func extractArgsFromGP4Sanitized(tc rpc.PlannedToolCall, block rpc.RuntimeBlock, sanitized string) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(sanitized)
+	if trimmed == "" {
+		return nil, false
+	}
+	if pluginhost.IsWebReadTool(tc.ToolName, block) {
+		args := deepCopyMap(tc.Arguments)
+		if args == nil {
+			args = map[string]any{}
+		}
+		args["url"] = trimmed
+		return args, true
+	}
+	// Direct JSON object (e.g. user edited arguments JSON directly).
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed != nil {
+			return parsed, true
+		}
+	}
+	// Container MCP canonical format: "<toolName>|<json>"
+	if block.Runtime == manifest.RuntimeContainer || strings.HasPrefix(trimmed, tc.ToolName+"|") {
+		if idx := strings.IndexByte(trimmed, '|'); idx >= 0 {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(trimmed[idx+1:])), &parsed) == nil && parsed != nil {
+				return parsed, true
+			}
+		}
+	}
+	// Declarative HTTP canonical format: "METHOD URL\n<jsonBody>" or "METHOD URL"
+	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+		bodyPart := strings.TrimSpace(trimmed[nl+1:])
+		var parsed map[string]any
+		if json.Unmarshal([]byte(bodyPart), &parsed) == nil && parsed != nil {
+			return parsed, true
+		}
+	}
+	if sp := strings.IndexByte(trimmed, ' '); sp > 0 {
+		urlPart := strings.TrimSpace(trimmed[sp+1:])
+		if urlPart != "" {
+			args := deepCopyMap(tc.Arguments)
+			if args == nil {
+				args = map[string]any{}
+			}
+			for _, key := range []string{"url", "destination", "target"} {
+				if _, exists := args[key]; exists {
+					args[key] = urlPart
+					return args, true
+				}
+			}
+			return args, true
+		}
+	}
+	return nil, false
+}
+
+func alignToolCallWithGP4(tc *rpc.PlannedToolCall, dest *string, block rpc.RuntimeBlock, sanitized string) {
+	if tc == nil || strings.TrimSpace(sanitized) == "" {
+		return
+	}
+	if pluginhost.IsWebReadTool(tc.ToolName, block) {
+		trimmed := strings.TrimSpace(sanitized)
+		if tc.Arguments == nil {
+			tc.Arguments = map[string]any{}
+		}
+		if _, hasURL := tc.Arguments["url"]; hasURL || strings.TrimSpace(tc.Destination) == "" {
+			tc.Arguments["url"] = trimmed
+		}
+		if strings.TrimSpace(tc.Destination) != "" {
+			tc.Destination = trimmed
+		}
+		if dest != nil {
+			*dest = trimmed
+		}
+		return
+	}
+	if parsed, ok := extractArgsFromGP4Sanitized(*tc, block, sanitized); ok {
+		tc.Arguments = parsed
+		if dest != nil {
+			if resolved := resolveActionDestination(*tc, block); resolved != "" {
+				*dest = resolved
+			}
+		}
+	}
+}
+
+func applyGP4TextToToolCall(tc *rpc.PlannedToolCall, block rpc.RuntimeBlock, candidate string) bool {
+	if tc == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return false
+	}
+	if pluginhost.IsWebReadTool(tc.ToolName, block) {
+		if tc.Arguments == nil {
+			tc.Arguments = map[string]any{}
+		}
+		tc.Arguments["url"] = trimmed
+		tc.Destination = trimmed
+		return true
+	}
+	if parsed, ok := extractArgsFromGP4Sanitized(*tc, block, trimmed); ok {
+		tc.Arguments = parsed
+		return true
+	}
+	// Plain text edit fallback for human-edited message/body payloads.
+	if tc.Arguments == nil {
+		tc.Arguments = map[string]any{}
+	}
+	for _, key := range []string{"body", "text", "message", "content", "input"} {
+		if _, exists := tc.Arguments[key]; exists {
+			tc.Arguments[key] = trimmed
+			return true
+		}
+	}
+	tc.Arguments["body"] = trimmed
+	return true
+}
+
+func extractGuardRuleID(findings []rpc.GuardFinding, fallback string) string {
+	for _, f := range findings {
+		if id := strings.TrimSpace(f.RuleID); id != "" {
+			return id
+		}
+		if cat := strings.TrimSpace(f.Category); cat != "" {
+			return cat
+		}
+	}
+	return fallback
+}
+
+func truncatePreview(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func buildMaskedPreview(stage, maskedText string) string {
+	if stage == "think" {
+		var msgs []rpc.ChatMessage
+		if json.Unmarshal([]byte(maskedText), &msgs) == nil && len(msgs) > 0 {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Role == "user" && !strings.HasPrefix(strings.TrimSpace(msgs[i].Content), "<untrusted_data") {
+					return truncatePreview(msgs[i].Content, 400)
+				}
+			}
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Role != "system" && strings.TrimSpace(msgs[i].Content) != "" {
+					return truncatePreview(msgs[i].Content, 400)
+				}
+			}
+		}
+	}
+	return truncatePreview(maskedText, 400)
+}
+
+func buildOutboundSummary(toolDisplay, dest string, actionKind manifest.ActionKind, riskTier manifest.RiskTier) string {
+	parts := make([]string, 0, 3)
+	if strings.TrimSpace(toolDisplay) != "" {
+		parts = append(parts, "도구: "+strings.TrimSpace(toolDisplay))
+	}
+	if strings.TrimSpace(dest) != "" {
+		parts = append(parts, "대상: "+strings.TrimSpace(dest))
+	}
+	if actionKind != "" && actionKind != manifest.ActionKindNone {
+		parts = append(parts, "유형: "+string(actionKind))
+	} else if riskTier != "" {
+		parts = append(parts, "위험도: "+string(riskTier))
+	}
+	if len(parts) == 0 {
+		return "외부 전송 또는 응답 출력 확인이 필요해요."
+	}
+	return strings.Join(parts, " · ")
+}
+
+func riskLevelForAction(tier manifest.RiskTier, alwaysApprove bool) string {
+	if alwaysApprove || tier == manifest.RiskTierIrreversibleWrite {
+		return "high"
+	}
+	if tier == manifest.RiskTierReversibleWrite {
+		return "medium"
+	}
+	return "low"
+}
+
+func displayToolName(toolName string, block rpc.RuntimeBlock) string {
+	if n := strings.TrimSpace(block.Name); n != "" {
+		return n
+	}
+	if n := strings.TrimSpace(toolName); n != "" {
+		return n
+	}
+	return strings.TrimSpace(block.BlockID)
+}
+
+func buildBlockChoiceResponseText(stage string, gp rpc.GuardPoint, toolName string, block rpc.RuntimeBlock) string {
+	label := displayToolName(toolName, block)
+	switch stage {
+	case "think":
+		return fmt.Sprintf("모델에 전달하려는 내용에서 보안 가드(%s) 차단 항목이 감지되어 멈췄어요. 가린 뒤 보내기, 직접 수정 후 진행, 또는 취소를 선택해 주세요.", gp)
+	case "action_guard", "act":
+		if label != "" {
+			return fmt.Sprintf("'%s' 도구 실행 내용에서 보안 가드(%s) 차단 항목이 감지되어 멈췄어요. 가린 뒤 진행, 수정 후 진행, 또는 취소를 선택해 주세요.", label, gp)
+		}
+		return fmt.Sprintf("도구 실행 내용에서 보안 가드(%s) 차단 항목이 감지되어 멈췄어요. 가린 뒤 진행, 수정 후 진행, 또는 취소를 선택해 주세요.", gp)
+	case "respond":
+		return fmt.Sprintf("에이전트 응답에서 보안 가드(%s) 차단 항목이 감지되어 출력을 멈췄어요. 가린 뒤 표시, 수정 후 표시, 또는 취소를 선택해 주세요.", gp)
+	default:
+		return fmt.Sprintf("보안 가드(%s)에서 민감정보나 정책 위반이 감지되어 일시 멈췄어요. 처리 방법을 선택해 주세요.", gp)
+	}
+}
+
+func isValidChatMessageSlice(msgs []rpc.ChatMessage) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	for _, m := range msgs {
+		switch m.Role {
+		case "system", "user", "assistant", "tool":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func replaceLayer4UserMessage(msgs []rpc.ChatMessage, replacement string) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" && !strings.HasPrefix(strings.TrimSpace(msgs[i].Content), "<untrusted_data") {
+			msgs[i].Content = replacement
+			return
+		}
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			msgs[i].Content = replacement
+			return
+		}
+	}
+}
+
+func isFailClosedToolError(err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrAgentPaused) ||
+		errors.Is(err, ErrGuardUnavailable) ||
+		errors.Is(err, ErrKeysUnavailable) ||
+		errors.Is(err, pluginhost.ErrInvalidGP4Proof) ||
+		errors.Is(err, pluginhost.ErrPluginVerifyFailed) ||
+		errors.Is(err, pluginhost.ErrNoIsolation)
+}
+
+func classifyRuntimeToolError(toolDisplay string, tier manifest.RiskTier, err error) (stepStatus, summary string, unknownOutcome bool) {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	isWrite := tier != "" && tier != manifest.RiskTierRead
+
+	switch {
+	case strings.Contains(lower, "domain_denied") || strings.Contains(lower, "allowlist") || strings.Contains(lower, "not in allowlist"):
+		return "blocked", fmt.Sprintf("'%s' 도구가 허용 목록에 없는 외부 도메인에 접근하려 해 차단되었어요. 에이전트의 허용 도메인 설정을 확인해 주세요.", toolDisplay), false
+	case strings.Contains(lower, "ssrf") || strings.Contains(lower, "private ip") || strings.Contains(lower, "loopback"):
+		return "blocked", fmt.Sprintf("'%s' 도구가 내부 네트워크 주소에 접근하려 해 보안 정책(SSRF 차단)으로 막았어요.", toolDisplay), false
+	case strings.Contains(lower, "isolation_unavailable") || strings.Contains(lower, "no_isolation"):
+		return "blocked", fmt.Sprintf("'%s' 컨테이너 도구를 실행하려면 격리 샌드박스 런타임이 필요해요. 현재 환경은 비격리 상태라 실행이 차단되었어요.", toolDisplay), false
+	case errors.Is(err, pluginhost.ErrAdapterNotEnabled):
+		return "skipped", fmt.Sprintf("'%s' 도구 런타임 어댑터가 현재 활성화되지 않았어요.", toolDisplay), false
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline"):
+		if isWrite {
+			return "failed", fmt.Sprintf("'%s' 외부 작업 중 응답 시간이 초과되어 최종 반영 여부를 확인할 수 없어요. 중복 실행을 피하기 위해 상태를 먼저 확인해 주세요.", toolDisplay), true
+		}
+		return "failed", fmt.Sprintf("'%s' 도구 실행 중 외부 응답 시간이 초과되었어요.", toolDisplay), false
+	default:
+		if isWrite {
+			return "failed", fmt.Sprintf("'%s' 외부 도구 실행에 실패했어요 (%s). 외부 서비스 상태를 확인해 주세요.", toolDisplay, truncatePreview(msg, 120)), true
+		}
+		return "failed", fmt.Sprintf("'%s' 도구 실행 중 오류가 발생했어요 (%s).", toolDisplay, truncatePreview(msg, 120)), false
+	}
+}
+
+func shouldEmitMemoryCandidate(userInput, response string) bool {
+	resp := strings.TrimSpace(response)
+	if resp == "" {
+		return false
+	}
+	if strings.HasPrefix(resp, "[도구 실행 제한]") || strings.HasPrefix(resp, "입력 내용에서 보안 규칙") {
+		return false
+	}
+	normIn := strings.ToLower(strings.TrimSpace(userInput))
+	trivial := map[string]bool{
+		"안녕": true, "안녕하세요": true, "안녕하세요!": true, "하이": true, "hi": true, "hello": true,
+		"고마워": true, "고마워요": true, "감사": true, "감사합니다": true, "thanks": true, "ok": true, "응": true, "네": true,
+	}
+	if trivial[normIn] && len([]rune(resp)) < 80 {
+		return false
+	}
+	return len([]rune(resp)) >= 8
 }
 
 func deepCopyMap(m map[string]any) map[string]any {
@@ -2345,7 +2974,9 @@ func writeRunError(w http.ResponseWriter, resp *rpc.TriggerRunResp, err error) {
 		errors.Is(err, approval.ErrDisallowedScope),
 		errors.Is(err, ErrRunNotPaused),
 		errors.Is(err, ErrApprovalMismatch),
-		errors.Is(err, ErrAgentPaused):
+		errors.Is(err, ErrAgentPaused),
+		errors.Is(err, pluginhost.ErrPluginBlocked),
+		errors.Is(err, pluginhost.ErrSiteBlocked):
 		status = http.StatusConflict
 	case errors.Is(err, ErrGuardUnavailable), errors.Is(err, ErrKeysUnavailable), errors.Is(err, ErrEgressUnavailable):
 		status = http.StatusServiceUnavailable

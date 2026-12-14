@@ -219,7 +219,22 @@ betterleaks dir .
 3. **SaaS (멀티 테넌트 서비스 운영)**:
    - 중앙 공식 마켓 서버, 팀 workspace(`F-450`), 외부 KMS, 과금 및 상용 이중 라이선스(`L-01`, `L-03`, `L-10`, `L-11`).
 
-### 7.2 사용자 확인이 필요한 2가지 의사결정
+### 7.2 M0 심층 코드 대조 및 실구동 하드닝 감사 결과 (2026-12-14)
+
+초기 M0 커밋(`8399291`) 이후 계획된 M0 항목 전체를 실제 실행 경로·경계 조건(edge case)·UI-API 계약 단위로 전수 재감사하고, 실 6-UDS 바이너리 기반 51개 시나리오 점검(`PASS=51, FAIL=0`)을 통과할 때까지 아래 핵심 결함을 수정·회귀 테스트로 고정했다.
+
+| 구분 | 발견 결함 요약 | 해결 조치 | 검증 근거 |
+| --- | --- | --- | --- |
+| **P0-1 감사 사슬** | `platform` 범위 HMAC 키 불일치, `KeyScopeInstall` ACL 누락, 미등록 이벤트 코드(`run.completed`)로 플랫폼 감사 기록 실패 | `keystore`에 `"install"`/`"platform"` 범위 및 `audit.audit_event` ACL 허용, `audit`에 `pseudonymMap` 스냅샷·Ed25519 tip 검증 추가, 이벤트 코드 정규화(`run_state_changed`, `emergency_stop`) | `keys_test.go`, `core_test.go`, `e2e_test.go` (`48`건 사슬 검증 `valid=true`) |
+| **P0-2 UDS 기동 순서** | `cmd/duckduck`에서 `guard`/`sandboxd` UDS 수신 전에 `core.NewServer`를 초기화해 공식 카탈로그 8종이 `GP-9` 검증 실패 | `runUpUDS`에서 소켓 기동·준비 대기 후 `core.NewServer` 초기화 | `e2e_test.go` & 실 바이너리 감사 (`8/8 passed`) |
+| **P0-3 비밀 치환 불일치** | `pluginhost`가 소문자 `{{secret:...}}`를 생성해 `egress` 대문자 치환 규칙과 불일치 | `pluginhost` 대문자 통일 및 `egress` 대소문자 무관 치환·누출 검사 적용 | `engine_test.go`, `egress_test.go` |
+| **P0-4 도구 라우팅·정규화** | `duckduck.platform/safe-web-read`가 `sandboxd`를 우회, NFKC 정규화로 `ERR_GUARD_HASH_MISMATCH` 발생, 런타임 도구 오류가 500/502로 전파 | `IsWebReadTool` 확장, GP-3/GP-4 정규화 페이로드 정렬, 비보안 런타임 도구 오류 한국어 복구(`HTTP 200`), 보안 오류(`ErrInvalidGP4Proof`/`ErrPluginBlocked`) fail-closed 유지 | `engine_test.go`, 실 바이너리 4종 템플릿 대화 통과 |
+| **P0-5 정지 해제·회수 전파** | 긴급 정지 후 재활성화 시 `engine` 정지 상태 영구 잔류, 플러그인 회수 캐시 미무효화 | `core -> engine` `agent.unpause` 및 `plugin.invalidate` F-828 RPC 추가 및 연동 | `engine_test.go`, `e2e_test.go` (`409` -> 재개 `200`) |
+| **P0-6 차단 선택 재개 보안** | GP-4 `guard_block_choice` 재개가 CP-22/D-93 승인을 우회하고, GP-3 JSON 메시지 배열을 단일 user 메시지에 중첩 | GP-4 재개를 `finishToolCallAfterGP4`로 통합(D-93 강제), GP-3 JSON 파싱 및 불변 Layer 1~3 시스템 프롬프트 보존 | `engine_test.go`, 실 바이너리 `guard_block_choice` 통과 |
+| **P0-7 Fail-open 및 기억 오염** | 지식 업로드·비교·샌드박스 상태의 3건 fail-open 경로와 원문 `msg` 자동 기억 저장으로 비밀키(`AKIA...`)가 기억·대화 기록에 잔류해 후속 실행을 오염시키는 결함 | 3건 fail-closed 전환(`503`/`healthy:false`), `sanitizeForMemoryGP8`로 대화 기록·자동 기억·`PATCH /memories/{id}`에 GP-8 적용 | `core_test.go`, `e2e_test.go` (`0 leak`, 후속 웹훅 `completed`) |
+| **P0-8 영속성·트리거·LLM·SPA** | 재시작 시 세션·지식·기억·장터·연결 `SecretID`·알림·사용량 유실, `F-302`/`F-303` 트리거 엔드포인트 누락, `PATCH /memories/{id}` 누락, `ReauthModal` 취소 시 Promise 정지, `SafeMarkdown` 빈 헤딩 무한 루프, `ApprovalsScreen` `guard_block_choice` 미인식 등 | 암호화 스냅샷 전 영역 확장, `F-302` cron 루프 + `F-303` HMAC 웹훅(`401`/`200`), `PATCH /memories/{id}`, OpenAI/Anthropic 한국어 도구명 역매핑·SSRF 차단, Rancher Desktop `~/.rd/bin/docker` 자동 탐색, SPA 전 화면 결함 수정 및 Vitest `15/15` 통과 | `go test -race ./...`, `vitest 15/15`, 실 6-UDS 바이너리 재시작 영속성 `51/51 PASS` |
+
+### 7.3 사용자 확인이 필요한 의사결정
 
 1. **`L-02` CLA 권리 주체 확정**: `CONTRIBUTING.md`에 DCO 기본 적용 및 CLA 자리표시자를 배치했다. 첫 외부 PR 수용 전에 CLA 권리 보유 주체(개인 또는 법인 명칭)를 확정해야 한다.
-2. **원격 저장소(`https://github.com/0xmhha/duckduck.git`) 초기 커밋 및 푸시 승인**: 현재 로컬 `main` 브랜치와 `origin` 원격 주소가 연결되어 있으며, 모든 `VG-01`~`VG-10` 검증과 `betterleaks` 0건 스캔을 마쳤다. 원격 푸시는 사용자 명시 확인 후 실행한다.
+2. **원격 저장소(`https://github.com/0xmhha/duckduck.git`) 하드닝 커밋 푸시**: 로컬 `main` 브랜치에 M0 하드닝 커밋을 생성하고 모든 검증 게이트 통과 상태를 유지한다. 원격 `origin/main` 푸시는 사용자 확인 시 실행한다.

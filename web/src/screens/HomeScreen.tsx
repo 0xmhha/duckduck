@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BlocksIcon,
   BrainIcon,
@@ -45,12 +45,26 @@ export function HomeScreen({
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
+  useEffect(() => {
+    if (!deleteTarget) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && busyId !== deleteTarget?.id) {
+        e.preventDefault();
+        setDeleteTarget(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleteTarget, busyId]);
+
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     setBusyId(deleteTarget.id);
     try {
       await onDeleteAgent(deleteTarget.id);
       setDeleteTarget(null);
+    } catch {
+      // Error toast is already displayed by App handler
     } finally {
       setBusyId(null);
     }
@@ -155,9 +169,9 @@ export function HomeScreen({
                 <div className="dd-row">
                   <StatusBadge variant={autonomy.badgeVariant} label={`맡기는 정도: ${autonomy.short}`} icon="info" />
                   <StatusBadge
-                    variant="success"
+                    variant={agent.guard_active === false ? "danger" : "success"}
                     label={agent.guard_active === false ? "가드 점검 필요" : "보호 중"}
-                    icon="shield"
+                    icon={agent.guard_active === false ? "danger" : "shield"}
                   />
                   {runMeta && <StatusBadge variant={runMeta.variant} label={`마지막 실행: ${runMeta.label}`} />}
                 </div>

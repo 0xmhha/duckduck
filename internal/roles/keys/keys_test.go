@@ -1453,6 +1453,117 @@ func TestDefenseInDepthDirectCalls(t *testing.T) {
 	}
 }
 
+// TestPlatformAuditInstallScopeAndPseudonymHMAC verifies P0-1 (ADR-031 / OD-168):
+// - core can wrap/unwrap audit.audit_event DEKs under KeyScopeInstall (for platform-scoped audit chain entries)
+// - non-core roles are still denied audit.audit_event under KeyScopeInstall
+// - core can compute KeyScopePseudonym HMAC for scopeID "platform", "install", and "" using InstallPseudonym
+// - non-core roles are still denied KeyScopePseudonym HMAC for "platform"
+func TestPlatformAuditInstallScopeAndPseudonymHMAC(t *testing.T) {
+	env := startTestEnv(t, nil)
+	ctx := context.Background()
+
+	// 1. Core wraps and unwraps audit.audit_event DEK under KeyScopeInstall (with "", "install", "platform").
+	for _, scopeID := range []string{"", "install", "platform"} {
+		dek := mustRandDEK(t)
+		recID := "audit-evt-" + scopeID
+		if scopeID == "" {
+			recID = "audit-evt-empty"
+		}
+		var wResp rpc.WrapDEKResp
+		if err := env.core.PostJSON(ctx, "/keys/v1/dek/wrap", "dek.wrap", rpc.WrapDEKReq{
+			Scope:        rpc.KeyScopeInstall,
+			ScopeID:      scopeID,
+			Table:        "audit.audit_event",
+			RecordID:     recID,
+			PlaintextDEK: dek,
+		}, &wResp); err != nil {
+			t.Fatalf("core WrapDEK(KeyScopeInstall, scopeID=%q, audit.audit_event) failed: %v", scopeID, err)
+		}
+		if len(wResp.WrappedDEK) == 0 || bytes.Equal(wResp.WrappedDEK, dek) {
+			t.Fatalf("wrapped DEK for scopeID=%q must be encrypted", scopeID)
+		}
+
+		var uResp rpc.UnwrapDEKResp
+		if err := env.core.PostJSON(ctx, "/keys/v1/dek/unwrap", "dek.unwrap", rpc.UnwrapDEKReq{
+			Scope:      rpc.KeyScopeInstall,
+			ScopeID:    scopeID,
+			Table:      "audit.audit_event",
+			RecordID:   recID,
+			WrappedDEK: wResp.WrappedDEK,
+			KeyVersion: wResp.KeyVersion,
+		}, &uResp); err != nil {
+			t.Fatalf("core UnwrapDEK(KeyScopeInstall, scopeID=%q, audit.audit_event) failed: %v", scopeID, err)
+		}
+		if !bytes.Equal(uResp.PlaintextDEK, dek) {
+			t.Fatalf("unwrapped DEK mismatch for scopeID=%q", scopeID)
+		}
+	}
+
+	// Non-core roles MUST still be denied audit.audit_event under KeyScopeInstall.
+	for _, role := range []serviceauth.Role{serviceauth.RoleEngine, serviceauth.RoleGuard, serviceauth.RoleEgress, serviceauth.RoleSandboxd} {
+		status, body := env.sendForgedSignedRequest(role, "/keys/v1/dek/wrap", "dek.wrap", rpc.WrapDEKReq{
+			Scope:        rpc.KeyScopeInstall,
+			ScopeID:      "",
+			Table:        "audit.audit_event",
+			RecordID:     "audit-forged",
+			PlaintextDEK: mustRandDEK(t),
+		})
+		if status != http.StatusForbidden {
+			t.Fatalf("role %s WrapDEK(KeyScopeInstall, audit.audit_event): want 403, got %d (%s)", role, status, body)
+		}
+	}
+
+	// 2. Core computes KeyScopePseudonym HMAC for "platform", "install", and "" -> all resolve to InstallPseudonym.
+	var platResp, instResp, emptyResp rpc.ComputeHMACResp
+	input := []byte("acct-platform-audit-subject-001")
+	purpose := "audit.person_pseudonym"
+
+	if err := env.core.PostJSON(ctx, "/keys/v1/hmac/compute", "hmac.compute", rpc.ComputeHMACReq{
+		Scope:   rpc.KeyScopePseudonym,
+		ScopeID: "platform",
+		Purpose: purpose,
+		Input:   input,
+	}, &platResp); err != nil {
+		t.Fatalf("core ComputeHMAC(KeyScopePseudonym, scopeID=platform) failed: %v", err)
+	}
+	if err := env.core.PostJSON(ctx, "/keys/v1/hmac/compute", "hmac.compute", rpc.ComputeHMACReq{
+		Scope:   rpc.KeyScopePseudonym,
+		ScopeID: "install",
+		Purpose: purpose,
+		Input:   input,
+	}, &instResp); err != nil {
+		t.Fatalf("core ComputeHMAC(KeyScopePseudonym, scopeID=install) failed: %v", err)
+	}
+	if err := env.core.PostJSON(ctx, "/keys/v1/hmac/compute", "hmac.compute", rpc.ComputeHMACReq{
+		Scope:   rpc.KeyScopePseudonym,
+		ScopeID: "",
+		Purpose: purpose,
+		Input:   input,
+	}, &emptyResp); err != nil {
+		t.Fatalf("core ComputeHMAC(KeyScopePseudonym, scopeID='') failed: %v", err)
+	}
+
+	if len(platResp.Digest) != 32 {
+		t.Fatalf("expected 32-byte HMAC digest, got %d", len(platResp.Digest))
+	}
+	if !bytes.Equal(platResp.Digest, instResp.Digest) || !bytes.Equal(platResp.Digest, emptyResp.Digest) {
+		t.Fatalf("expected platform, install, and empty pseudonym scopes to share InstallPseudonym key")
+	}
+
+	// Non-core roles MUST still be denied KeyScopePseudonym for "platform".
+	for _, role := range []serviceauth.Role{serviceauth.RoleEngine, serviceauth.RoleGuard, serviceauth.RoleEgress, serviceauth.RoleSandboxd} {
+		status, body := env.sendForgedSignedRequest(role, "/keys/v1/hmac/compute", "hmac.compute", rpc.ComputeHMACReq{
+			Scope:   rpc.KeyScopePseudonym,
+			ScopeID: "platform",
+			Purpose: purpose,
+			Input:   input,
+		})
+		if status != http.StatusForbidden {
+			t.Fatalf("role %s ComputeHMAC(KeyScopePseudonym, platform): want 403, got %d (%s)", role, status, body)
+		}
+	}
+}
+
 // --- Spike SP-01 / SP-04 / SP-09 Latency Benchmarks ---
 
 func BenchmarkBatchUnwrapDEK_1000_HTTP(b *testing.B) {

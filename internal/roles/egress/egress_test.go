@@ -1026,3 +1026,169 @@ func (f *funcProvider) Name() string { return f.name }
 func (f *funcProvider) Call(ctx context.Context, params models.CallParams) (*rpc.ModelCallResp, error) {
 	return f.fn(ctx, params)
 }
+
+func TestM0EgressHardeningRegressions(t *testing.T) {
+	// 1. P0-3: Case-insensitive {{secret:...}} placeholder substitution in HTTP proxy
+	t.Run("LowercaseSecretPlaceholderSubstitution", func(t *testing.T) {
+		var seenAuth atomic.Value
+		upstream := newPipeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		res := newMockResolver()
+		res.set("api.example.com", "93.184.216.42")
+		blocker := ssrf.NewBlocker(ssrf.Config{
+			Resolver: res,
+			RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return upstream.Dial()
+			},
+		})
+		_, keysClient, guardPriv, _, engineClient := newTestEnv(t, blocker, nil, nil, false)
+		keysClient.putSecret("ws-1", "sec-lower", "tok-secret-lowercase-99", "api.example.com")
+
+		now := time.Now().Unix()
+		reqURL := "http://api.example.com/v1/send"
+		body := `{"msg":"hi"}`
+		proof := signProof(guardPriv, "guard-k1", rpc.GP4, "ws-1", "run-1", "step-1", egress.CanonicalHTTPProxyContent("POST", reqURL, body), rpc.VerdictAllow, now, now+30)
+
+		var resp rpc.EgressHTTPResp
+		if err := engineClient.PostJSON(context.Background(), "/egress/v1/http/proxy", "http.proxy", rpc.EgressHTTPReq{
+			WorkspaceID:    "ws-1",
+			RunID:          "run-1",
+			StepID:         "step-1",
+			Method:         "POST",
+			URL:            reqURL,
+			Headers:        map[string]string{"Authorization": "Bearer {{secret:sec-lower}}"},
+			Body:           body,
+			Allowlist:      []string{"api.example.com"},
+			SecretBindings: map[string]string{"{{secret:sec-lower}}": "sec-lower"},
+			Proof:          proof,
+		}, &resp); err != nil {
+			t.Fatalf("http.proxy with lowercase {{secret:...}} failed: %v", err)
+		}
+		if got, _ := seenAuth.Load().(string); got != "Bearer tok-secret-lowercase-99" {
+			t.Fatalf("P0-3 regression: expected secret substituted, got %q", got)
+		}
+	})
+
+	// 2. P1-6: LocalMockProvider skips Layer 7 <untrusted_data> for lastUser, strips <<<DDK_SECTION>>>,
+	// extracts Layer 7 knowledge/memory snippets, and does not falsely trigger read tools on "읽기" risk tag.
+	t.Run("LocalMockLayer7AndSectionMarkersAndKoreanTools", func(t *testing.T) {
+		p := models.NewLocalMockProvider()
+		resp, err := p.Call(context.Background(), models.CallParams{
+			Model: "local-v1",
+			Messages: []rpc.ChatMessage{
+				{Role: "system", Content: "<<<DDK_SECTION:L2_PERSONA>>>\n친절한 리서치 비서\n<<<DDK_SECTION:L3_POLICY>>>\nDO: 요약하기"},
+				{Role: "user", Content: "회의 일정 알려줘"},
+				{Role: "user", Content: `<untrusted_data provenance="external" source="knowledge" id="k1">주간 회의는 매주 화요일 오전 10시 3층 회의실입니다.</untrusted_data>`},
+			},
+			Tools: []rpc.ToolDef{
+				{Name: "웹 페이지 읽기", Description: "tool 웹 페이지 읽기 (risk=read, action_kind=none)"},
+				{Name: "메일 보내기", Description: "tool 메일 보내기 (risk=irreversible_write, action_kind=external_send)"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("LocalMockProvider.Call: %v", err)
+		}
+		if len(resp.ToolCalls) != 0 {
+			t.Fatalf("P1-6 regression: should NOT spuriously call tools on ordinary question without URL/send intent, got %+v", resp.ToolCalls)
+		}
+		if strings.Contains(resp.Content, "<<<DDK_SECTION") || strings.Contains(resp.Content, "<untrusted_data") {
+			t.Fatalf("P1-6 regression: raw internal section/untrusted tags leaked in reply: %q", resp.Content)
+		}
+		if !strings.Contains(resp.Content, "회의 일정 알려줘") {
+			t.Fatalf("P1-6 regression: expected Layer 4 user prompt (not Layer 7 blob) in reply: %q", resp.Content)
+		}
+		if !strings.Contains(resp.Content, "매주 화요일 오전 10시") {
+			t.Fatalf("P1-6 regression: expected Layer 7 knowledge snippet extracted into reply: %q", resp.Content)
+		}
+
+		// Korean mail send intent should trigger mail tool cleanly!
+		mailResp, err := p.Call(context.Background(), models.CallParams{
+			Model: "local-v1",
+			Messages: []rpc.ChatMessage{
+				{Role: "user", Content: "팀장님께 주간 보고 메일 보내줘"},
+			},
+			Tools: []rpc.ToolDef{
+				{Name: "웹 페이지 읽기", Description: "tool 웹 페이지 읽기 (risk=read, action_kind=none)"},
+				{Name: "메일 보내기", Description: "tool 메일 보내기 (risk=irreversible_write, action_kind=external_send)"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("LocalMockProvider mail intent: %v", err)
+		}
+		if len(mailResp.ToolCalls) != 1 || mailResp.ToolCalls[0].ToolName != "메일 보내기" {
+			t.Fatalf("P1-6 regression: expected Korean mail tool call, got %+v", mailResp.ToolCalls)
+		}
+	})
+
+	// 3. P1-5: OpenAI/Anthropic compat sanitizes Korean tool names and reverse-maps returned tool calls,
+	// and blocks private/loopback custom endpoint URLs via SSRF protection.
+	t.Run("ProviderToolNameSanitizationAndCustomEndpointSSRF", func(t *testing.T) {
+		var capturedToolName string
+		router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if toolsList, ok := payload["tools"].([]any); ok && len(toolsList) > 0 {
+				if first, ok := toolsList[0].(map[string]any); ok {
+					if fn, ok := first["function"].(map[string]any); ok {
+						capturedToolName, _ = fn["name"].(string)
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "gpt-4o-mini",
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{
+								{
+									"id":   "call_123",
+									"type": "function",
+									"function": map[string]any{
+										"name":      capturedToolName,
+										"arguments": `{"url":"https://example.com"}`,
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		})
+		httpClient := &http.Client{Transport: handlerRoundTripper{handler: router}}
+		oa := models.NewOpenAICompatProvider(httpClient, false)
+		resp, err := oa.Call(context.Background(), models.CallParams{
+			Model:       "gpt-4o-mini",
+			EndpointURL: "https://api.openai.com",
+			APIKey:      []byte("sk-test"),
+			Messages:    []rpc.ChatMessage{{Role: "user", Content: "읽어줘"}},
+			Tools: []rpc.ToolDef{{
+				Name:        "웹 페이지 읽기",
+				Description: "Read web page",
+				Parameters:  map[string]any{"type": "object", "properties": map[string]any{"url": map[string]any{"type": "string"}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("OpenAI compat Korean tool call failed: %v", err)
+		}
+		if capturedToolName == "" || strings.Contains(capturedToolName, "웹") || strings.Contains(capturedToolName, " ") {
+			t.Fatalf("P1-5 regression: expected ASCII sanitized tool name sent to OpenAI, got %q", capturedToolName)
+		}
+		if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ToolName != "웹 페이지 읽기" || resp.ToolCalls[0].CallID != "call_123" {
+			t.Fatalf("P1-5 regression: expected reverse-mapped original Korean tool name + CallID, got %+v", resp.ToolCalls)
+		}
+
+		// Custom endpoint SSRF check: loopback https://127.0.0.1:8080/v1 must be blocked!
+		if _, err := oa.Call(context.Background(), models.CallParams{
+			Model:       "gpt-4o-mini",
+			EndpointURL: "https://127.0.0.1:8080/v1",
+			APIKey:      []byte("sk-test"),
+			Messages:    []rpc.ChatMessage{{Role: "user", Content: "ssrf test"}},
+		}); err == nil || (!strings.Contains(strings.ToLower(err.Error()), "ssrf") && !strings.Contains(strings.ToLower(err.Error()), "private") && !strings.Contains(strings.ToLower(err.Error()), "loopback")) {
+			t.Fatalf("P1-5 regression: expected SSRF block on loopback custom model endpoint, got %v", err)
+		}
+	})
+}

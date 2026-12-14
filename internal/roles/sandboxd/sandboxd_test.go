@@ -724,3 +724,44 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 		t.Fatalf("healthz failed: status=%d", rec.Code)
 	}
 }
+
+type probeRunner struct {
+	available map[string]bool
+	infoOut   []byte
+	infoCalls []string
+}
+
+func (p *probeRunner) LookPath(file string) (string, error) {
+	if p.available[file] {
+		return file, nil
+	}
+	return "", errors.New("not found: " + file)
+}
+
+func (p *probeRunner) CombinedOutput(_ context.Context, name string, args ...string) ([]byte, error) {
+	p.infoCalls = append(p.infoCalls, name)
+	return p.infoOut, nil
+}
+
+func (p *probeRunner) StartStdio(_ context.Context, _ string, _ ...string) (runtime.ProcessIO, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestDockerAutoProbeFallbackPath(t *testing.T) {
+	// P1-7: When "docker" is not on PATH (e.g. macOS Rancher Desktop / Homebrew non-login shell),
+	// DetectStatusAndBinWithRunner falls back to probing known binary locations and returns resolvedBin.
+	pr := &probeRunner{
+		available: map[string]bool{"/opt/homebrew/bin/docker": true},
+		infoOut:   []byte(`{"runc":{"path":"runc"}}`),
+	}
+	st, resolved := runtime.DetectStatusAndBinWithRunner(context.Background(), true, "", "darwin", pr)
+	if st.Mode != rpc.IsolationDockerDevRunc {
+		t.Fatalf("expected container_runc_dev via fallback probe, got %+v", st)
+	}
+	if resolved != "/opt/homebrew/bin/docker" {
+		t.Fatalf("expected resolved docker path /opt/homebrew/bin/docker, got %q", resolved)
+	}
+	if len(pr.infoCalls) != 1 || pr.infoCalls[0] != "/opt/homebrew/bin/docker" {
+		t.Fatalf("expected docker info called with fallback binary, got %v", pr.infoCalls)
+	}
+}

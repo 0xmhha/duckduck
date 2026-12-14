@@ -178,3 +178,93 @@ func (u *UsageMeter) AnonymousRollup(periodBucket string) AnonymousUsageStat {
 		Totals:       totals,
 	}
 }
+
+// UsageSnapshot holds serializable workspace usage counters, caps, threshold flags, and rollups.
+type UsageSnapshot struct {
+	WSTotals    map[string]map[string]int64 `json:"ws_totals,omitempty"`
+	WSRunCaps   map[string]int64            `json:"ws_run_caps,omitempty"`
+	Warned80    map[string]bool             `json:"warned_80,omitempty"`
+	Warned100   map[string]bool             `json:"warned_100,omitempty"`
+	AnonRollups map[string]map[string]int64 `json:"anon_rollups,omitempty"`
+}
+
+// ExportSnapshot returns a deep copy of all usage totals, custom caps, and anonymized rollups.
+func (u *UsageMeter) ExportSnapshot() UsageSnapshot {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	snap := UsageSnapshot{
+		WSTotals:    make(map[string]map[string]int64, len(u.wsTotals)),
+		WSRunCaps:   make(map[string]int64, len(u.wsRunCaps)),
+		Warned80:    make(map[string]bool, len(u.warned80)),
+		Warned100:   make(map[string]bool, len(u.warned100)),
+		AnonRollups: make(map[string]map[string]int64, len(u.anonRollups)),
+	}
+	for wsID, metrics := range u.wsTotals {
+		cp := make(map[string]int64, len(metrics))
+		for m, v := range metrics {
+			cp[m] = v
+		}
+		snap.WSTotals[wsID] = cp
+	}
+	for wsID, capVal := range u.wsRunCaps {
+		snap.WSRunCaps[wsID] = capVal
+	}
+	for wsID, w := range u.warned80 {
+		snap.Warned80[wsID] = w
+	}
+	for wsID, w := range u.warned100 {
+		snap.Warned100[wsID] = w
+	}
+	for bucket, metrics := range u.anonRollups {
+		cp := make(map[string]int64, len(metrics))
+		for m, v := range metrics {
+			cp[m] = v
+		}
+		snap.AnonRollups[bucket] = cp
+	}
+	return snap
+}
+
+// ImportSnapshot restores persisted workspace usage totals, caps, and rollups.
+func (u *UsageMeter) ImportSnapshot(snap UsageSnapshot) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if snap.WSTotals != nil {
+		u.wsTotals = make(map[string]map[string]int64, len(snap.WSTotals))
+		for wsID, metrics := range snap.WSTotals {
+			cp := make(map[string]int64, len(metrics))
+			for m, v := range metrics {
+				cp[m] = v
+			}
+			u.wsTotals[wsID] = cp
+		}
+	}
+	if snap.WSRunCaps != nil {
+		u.wsRunCaps = make(map[string]int64, len(snap.WSRunCaps))
+		for wsID, capVal := range snap.WSRunCaps {
+			u.wsRunCaps[wsID] = capVal
+		}
+	}
+	if snap.Warned80 != nil {
+		u.warned80 = make(map[string]bool, len(snap.Warned80))
+		for wsID, w := range snap.Warned80 {
+			u.warned80[wsID] = w
+		}
+	}
+	if snap.Warned100 != nil {
+		u.warned100 = make(map[string]bool, len(snap.Warned100))
+		for wsID, w := range snap.Warned100 {
+			u.warned100[wsID] = w
+		}
+	}
+	if snap.AnonRollups != nil {
+		u.anonRollups = make(map[string]map[string]int64, len(snap.AnonRollups))
+		for bucket, metrics := range snap.AnonRollups {
+			cp := make(map[string]int64, len(metrics))
+			for m, v := range metrics {
+				cp[m] = v
+			}
+			u.anonRollups[bucket] = cp
+		}
+	}
+}

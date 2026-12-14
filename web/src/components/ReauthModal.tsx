@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ShieldIcon } from "./Icons";
 
 export interface ReauthModalProps {
@@ -26,6 +26,26 @@ export function ReauthModal({
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Clear password and error whenever modal opens or closes (P0-1)
+  useEffect(() => {
+    setPassword("");
+    setError(null);
+    setSubmitting(false);
+  }, [open]);
+
+  // Close modal cleanly on Escape key (P0-1)
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !submitting) {
+        e.preventDefault();
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, submitting, onCancel]);
 
   if (!open) return null;
 

@@ -215,6 +215,7 @@ type Approval struct {
 	OutboundSummary       string         `json:"outbound_summary,omitempty"`
 	RiskLevel             string         `json:"risk_level,omitempty"`
 	AlwaysApproveRequired bool           `json:"always_approve_required,omitempty"`
+	AllowedScopes         []string       `json:"allowed_scopes,omitempty"`
 	GuardRule             string         `json:"guard_rule,omitempty"`
 	GuardStage            string         `json:"guard_stage,omitempty"`
 	MaskedPreview         string         `json:"masked_preview,omitempty"`
@@ -223,6 +224,23 @@ type Approval struct {
 	ExpiresAt             string         `json:"expires_at,omitempty"`
 	CreatedAt             string         `json:"created_at"`
 	DecidedAt             string         `json:"decided_at,omitempty"`
+}
+
+// AgentTrigger represents an F-302 schedule (cron) or F-303 inbound HMAC webhook trigger.
+type AgentTrigger struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	AgentID     string `json:"agent_id"`
+	Kind        string `json:"kind"` // "schedule" | "webhook"
+	Name        string `json:"name,omitempty"`
+	CronExpr    string `json:"cron_expr,omitempty"`
+	Prompt      string `json:"prompt,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	SecretID    string `json:"-"` // internal reference to keys vault only
+	WebhookPath string `json:"webhook_path,omitempty"`
+	WebhookURL  string `json:"webhook_url,omitempty"`
+	LastFiredAt string `json:"last_fired_at,omitempty"`
+	CreatedAt   string `json:"created_at"`
 }
 
 // Connection matches web/src/lib/types.ts Connection interface (secret NEVER stored here!).
@@ -260,26 +278,29 @@ type AuditStatusDTO struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// UserSettings matches web/src/lib/types.ts UserSettings interface.
+// UserSettings matches web/src/lib/types.ts UserSettings interface (all 8 fields always serialized).
 type UserSettings struct {
 	Theme                   string `json:"theme"`
 	SoundEnabled            bool   `json:"sound_enabled"`
 	QuietHoursEnabled       bool   `json:"quiet_hours_enabled"`
 	QuietStart              string `json:"quiet_start"`
 	QuietEnd                string `json:"quiet_end"`
-	AllowUrgentInQuietHours bool   `json:"allow_urgent_in_quiet_hours,omitempty"`
-	EdgeGlowEnabled         bool   `json:"edge_glow_enabled,omitempty"`
-	ReducedMotion           bool   `json:"reduced_motion,omitempty"`
+	AllowUrgentInQuietHours bool   `json:"allow_urgent_in_quiet_hours"`
+	EdgeGlowEnabled         bool   `json:"edge_glow_enabled"`
+	ReducedMotion           bool   `json:"reduced_motion"`
 }
 
 // DefaultUserSettings returns the default DuckDuck user preferences.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Theme:             "light",
-		SoundEnabled:      true,
-		QuietHoursEnabled: true,
-		QuietStart:        "22:00",
-		QuietEnd:          "07:00",
+		Theme:                   "light",
+		SoundEnabled:            true,
+		QuietHoursEnabled:       true,
+		QuietStart:              "22:00",
+		QuietEnd:                "07:00",
+		AllowUrgentInQuietHours: false,
+		EdgeGlowEnabled:         false,
+		ReducedMotion:           false,
 	}
 }
 
@@ -344,6 +365,7 @@ type ChatMessageRecord struct {
 	Provenance manifest.Provenance `json:"provenance"`
 	Timestamp  string              `json:"timestamp"`
 	RunID      string              `json:"run_id,omitempty"`
+	Run        *Run                `json:"run,omitempty"`
 	IsTestRun  bool                `json:"is_test_run,omitempty"`
 }
 
@@ -542,7 +564,7 @@ func blocksToGuardSummaries(blocks []RuntimeBlock) []brain.BlockGuardSummary {
 	return out
 }
 
-func blocksToRPC(blocks []RuntimeBlock, mkt *marketplace.Service) []rpc.RuntimeBlock {
+func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, conns map[string]*Connection) []rpc.RuntimeBlock {
 	out := make([]rpc.RuntimeBlock, 0, len(blocks))
 	for _, b := range blocks {
 		slot := manifest.Slot(b.Slot)
@@ -577,54 +599,223 @@ func blocksToRPC(blocks []RuntimeBlock, mkt *marketplace.Service) []rpc.RuntimeB
 			case manifest.BlockKindTool:
 				rb.PluginID = "duckduck.platform/safe-web-read"
 			}
+		} else if rb.Kind == manifest.BlockKindModel && rb.Provider == "" {
+			rb.Provider = "local_mock"
+			rb.Model = "duckduck-local-v1"
 		}
-		if b.RequiresApproval {
-			rb.RiskTier = manifest.RiskTierIrreversibleWrite
-			rb.ActionKind = manifest.ActionKindExternalSend
-			rb.MaxAutonomy = manifest.AutonomyL1
-		}
+
+		// Enrich from marketplace manifest when available.
 		if mkt != nil && rb.PluginID != "" {
 			if p, ok := mkt.GetPlugin(rb.PluginID); ok {
 				rb.PluginDigest = p.DigestSHA256
 				rb.Runtime = p.Manifest.Runtime
-				rb.AllowedDomains = append([]string(nil), p.Manifest.Permissions.NetworkDestinations...)
-				for _, spec := range p.Manifest.Blocks {
-					if spec.Kind == rb.Kind {
-						if spec.RiskTier != "" {
-							rb.RiskTier = spec.RiskTier
-						}
-						if spec.MaxAutonomyLevel != "" {
-							rb.MaxAutonomy = spec.MaxAutonomyLevel
-						}
-						if spec.ActionKind != "" {
-							rb.ActionKind = spec.ActionKind
-						}
-						if spec.HTTPEndpoint != "" {
-							rb.Endpoint = spec.HTTPEndpoint
-						}
+				rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, p.Manifest.Permissions.NetworkDestinations...)
+				var matched *manifest.BlockSpec
+				for i := range p.Manifest.Blocks {
+					sp := &p.Manifest.Blocks[i]
+					if sp.ID == b.BlockID || sp.ID == b.ID {
+						matched = sp
 						break
+					}
+					if matched == nil && sp.Kind == rb.Kind {
+						matched = sp
+					}
+				}
+				if matched != nil {
+					if matched.RiskTier != "" {
+						rb.RiskTier = matched.RiskTier
+					}
+					if matched.MaxAutonomyLevel != "" {
+						rb.MaxAutonomy = matched.MaxAutonomyLevel
+					}
+					if matched.ActionKind != "" {
+						rb.ActionKind = matched.ActionKind
+					}
+					if matched.HTTPEndpoint != "" {
+						rb.Endpoint = matched.HTTPEndpoint
+					}
+					if len(matched.ServiceDomains) > 0 {
+						rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, matched.ServiceDomains...)
+					}
+					if p.Manifest.Runtime == manifest.RuntimeContainer {
+						if len(matched.MCPCommand) > 0 {
+							rb.ContainerCommand = append([]string(nil), matched.MCPCommand...)
+						}
+						if strings.TrimSpace(p.Manifest.Source) != "" {
+							rb.ContainerImage = strings.TrimSpace(p.Manifest.Source)
+						} else if rb.ContainerImage == "" {
+							rb.ContainerImage = p.Manifest.ID + ":" + p.Manifest.Version
+						}
 					}
 				}
 			}
 		}
+
+		// Propagate ALL RuntimeBlock.Config keys cleanly.
+		explicitProvider := false
+		explicitEndpoint := false
+		explicitSecretID := false
 		if b.Config != nil {
-			if prov, ok := b.Config["provider"].(string); ok && prov != "" {
-				rb.Provider = prov
+			if prov, ok := b.Config["provider"].(string); ok && strings.TrimSpace(prov) != "" {
+				rb.Provider = strings.TrimSpace(prov)
+				explicitProvider = true
 			}
-			if mod, ok := b.Config["model"].(string); ok && mod != "" {
-				rb.Model = mod
+			if mod, ok := b.Config["model"].(string); ok && strings.TrimSpace(mod) != "" {
+				rb.Model = strings.TrimSpace(mod)
 			}
-			if pat, ok := b.Config["pattern"].(string); ok && pat != "" {
-				rb.GuardPattern = pat
-				rb.GuardAction = rpc.VerdictBlock
+			if ep, ok := b.Config["endpoint"].(string); ok && strings.TrimSpace(ep) != "" {
+				rb.Endpoint = strings.TrimSpace(ep)
+				explicitEndpoint = true
+			} else if epURL, ok := b.Config["endpoint_url"].(string); ok && strings.TrimSpace(epURL) != "" {
+				rb.Endpoint = strings.TrimSpace(epURL)
+				explicitEndpoint = true
 			}
-			if sec, ok := b.Config["secret_id"].(string); ok && sec != "" {
-				rb.SecretID = sec
+			if sec, ok := b.Config["secret_id"].(string); ok && strings.TrimSpace(sec) != "" {
+				rb.SecretID = strings.TrimSpace(sec)
+				explicitSecretID = true
+			}
+			if connID, ok := b.Config["connection_id"].(string); ok && strings.TrimSpace(connID) != "" && conns != nil {
+				if conn, exists := conns[strings.TrimSpace(connID)]; exists && conn != nil && conn.WorkspaceID == wsID {
+					if !explicitSecretID && conn.SecretID != "" {
+						rb.SecretID = conn.SecretID
+					}
+					host := strings.ToLower(strings.TrimSpace(conn.Host))
+					if host != "" {
+						rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, host)
+						if !explicitEndpoint && rb.Endpoint == "" {
+							switch host {
+							case "api.openai.com":
+								rb.Endpoint = "https://api.openai.com/v1/chat/completions"
+								if !explicitProvider && (rb.Provider == "" || rb.Provider == "local_mock") {
+									rb.Provider = "openai_compat"
+								}
+							case "api.anthropic.com":
+								rb.Endpoint = "https://api.anthropic.com/v1/messages"
+								if !explicitProvider && (rb.Provider == "" || rb.Provider == "local_mock") {
+									rb.Provider = "anthropic_compat"
+								}
+							default:
+								if strings.HasPrefix(host, "https://") || strings.HasPrefix(host, "http://") {
+									rb.Endpoint = host
+								} else {
+									rb.Endpoint = "https://" + host
+								}
+							}
+						}
+					}
+				}
+			}
+			if pat, ok := b.Config["pattern"].(string); ok && strings.TrimSpace(pat) != "" {
+				rb.GuardPattern = strings.TrimSpace(pat)
+				if rb.GuardAction == "" {
+					rb.GuardAction = rpc.VerdictBlock
+				}
+			}
+			if ga, ok := b.Config["guard_action"].(string); ok && strings.TrimSpace(ga) != "" {
+				switch strings.ToLower(strings.TrimSpace(ga)) {
+				case "mask":
+					rb.GuardAction = rpc.VerdictMask
+				case "block":
+					rb.GuardAction = rpc.VerdictBlock
+				}
+			}
+			if rtStr, ok := b.Config["runtime"].(string); ok && strings.TrimSpace(rtStr) != "" {
+				if rt := manifest.PluginRuntime(strings.TrimSpace(rtStr)); rt.Valid() {
+					rb.Runtime = rt
+				}
+			}
+			if akStr, ok := b.Config["action_kind"].(string); ok && strings.TrimSpace(akStr) != "" {
+				if ak := manifest.ActionKind(strings.TrimSpace(akStr)); ak.Valid() {
+					rb.ActionKind = ak
+				}
+			}
+			if rTierStr, ok := b.Config["risk_tier"].(string); ok && strings.TrimSpace(rTierStr) != "" {
+				if rTier := manifest.RiskTier(strings.TrimSpace(rTierStr)); rTier.Valid() {
+					rb.RiskTier = rTier
+				}
+			}
+			if img, ok := b.Config["container_image"].(string); ok && strings.TrimSpace(img) != "" {
+				rb.ContainerImage = strings.TrimSpace(img)
+			}
+			if cmd := extractStringSlice(b.Config["container_command"]); len(cmd) > 0 {
+				rb.ContainerCommand = cmd
+			}
+			if doms := extractStringSlice(b.Config["allowed_domains"]); len(doms) > 0 {
+				rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, doms...)
+			}
+		}
+
+		// Never let marketplace manifest or config downgrade an explicit b.RequiresApproval == true.
+		if b.RequiresApproval {
+			if rb.RiskTier == "" || rb.RiskTier == manifest.RiskTierRead {
+				rb.RiskTier = manifest.RiskTierIrreversibleWrite
+			}
+			if rb.ActionKind == "" || rb.ActionKind == manifest.ActionKindNone {
+				rb.ActionKind = manifest.ActionKindExternalSend
+			}
+			if rb.MaxAutonomy == "" || rb.MaxAutonomy == manifest.AutonomyL2 || rb.MaxAutonomy == manifest.AutonomyL3 {
+				rb.MaxAutonomy = manifest.AutonomyL1
 			}
 		}
 		out = append(out, rb)
 	}
 	return out
+}
+
+func extractStringSlice(v any) []string {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case []string:
+		var out []string
+		for _, s := range x {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, elem := range x {
+			if s, ok := elem.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(x, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	seen := make(map[string]struct{}, len(dst)+len(items))
+	for _, existing := range dst {
+		seen[strings.ToLower(strings.TrimSpace(existing))] = struct{}{}
+	}
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, trimmed)
+	}
+	return dst
 }
 
 // templateBlocksAndBrain provides starter templates matching UX-S-02 & M-04 §2.4.
@@ -654,7 +845,13 @@ func templateBlocksAndBrain(templateID, name string, autonomy manifest.AutonomyL
 				{ID: "blk-trig-web", PluginID: "duckduck.platform/schedule-trigger", Name: "예약 웹·가격 감시", Kind: "trigger", Slot: "trigger", Priority: 1, Enabled: true},
 				{ID: "blk-model-default", PluginID: "duckduck.platform/default-model", Name: "기본 언어 모델", Kind: "model", Slot: "think", Priority: 1, Enabled: true},
 				{ID: "blk-tool-web", PluginID: "duckduck.platform/safe-web-read", Name: "웹 페이지 읽기", Kind: "tool", Slot: "act", Priority: 1, Enabled: true},
-				{ID: "blk-guard-pii", Name: "이름·연락처 가리기", Kind: "guard", Slot: "result", Priority: 1, Enabled: true},
+				{
+					ID: "blk-guard-pii", Name: "이름·연락처 가리기", Kind: "guard", Slot: "result", Priority: 1, Enabled: true,
+					Config: map[string]any{
+						"pattern":      "(?i)(password|비밀번호|주민번호|카드번호)",
+						"guard_action": "mask",
+					},
+				},
 				{ID: "blk-ch-app", PluginID: "duckduck.platform/app-chat-channel", Name: "앱 알림", Kind: "channel", Slot: "respond", Priority: 1, Enabled: true},
 			}, brain.Content{
 				Persona:        "꼼꼼하고 차분한 리서치 도우미로서 꼭 필요한 변화만 간결하게 알려 줘요.",
@@ -700,37 +897,65 @@ func templateBlocksAndBrain(templateID, name string, autonomy manifest.AutonomyL
 // --- Encrypted Snapshot Persistence ---
 
 type persistedSnapshot struct {
-	Initialized  bool                                    `json:"initialized"`
-	Workspaces   map[string]*Workspace                   `json:"workspaces"`
-	Memberships  []Membership                            `json:"memberships"`
-	Agents       map[string]*Agent                       `json:"agents"`
-	Runs         map[string]*Run                         `json:"runs"`
-	Approvals    map[string]*Approval                    `json:"approvals"`
-	Connections  map[string]*Connection                  `json:"connections"`
-	Settings     map[string]UserSettings                 `json:"settings"`
-	ChatHistory  map[string][]ChatMessageRecord          `json:"chat_history"`
-	Auth         auth.Snapshot                           `json:"auth"`
-	Brain        brain.Snapshot                          `json:"brain"`
-	Audit        audit.Snapshot                          `json:"audit"`
+	Initialized       bool                           `json:"initialized"`
+	Workspaces        map[string]*Workspace          `json:"workspaces"`
+	Memberships       []Membership                   `json:"memberships"`
+	Agents            map[string]*Agent              `json:"agents"`
+	Runs              map[string]*Run                `json:"runs"`
+	Approvals         map[string]*Approval           `json:"approvals"`
+	Connections       map[string]*Connection         `json:"connections"`
+	ConnectionSecrets map[string]string              `json:"connection_secrets,omitempty"`
+	Triggers          map[string]*AgentTrigger       `json:"triggers,omitempty"`
+	TriggerSecretIDs  map[string]string              `json:"trigger_secret_ids,omitempty"`
+	TriggerSecrets    map[string]string              `json:"trigger_secrets,omitempty"`
+	Settings          map[string]UserSettings        `json:"settings"`
+	ChatHistory       map[string][]ChatMessageRecord `json:"chat_history"`
+	Auth              auth.Snapshot                  `json:"auth"`
+	Brain             brain.Snapshot                 `json:"brain"`
+	Audit             audit.Snapshot                 `json:"audit"`
+	Knowledge         knowledge.Snapshot             `json:"knowledge,omitempty"`
+	Marketplace       marketplace.Snapshot           `json:"marketplace,omitempty"`
+	Notifications     NotificationSnapshot           `json:"notifications,omitempty"`
+	Usage             UsageSnapshot                  `json:"usage,omitempty"`
 }
 
 func (s *Server) saveSnapshotLocked() error {
 	if s.statePath == "" {
 		return nil
 	}
+	connSecrets := make(map[string]string, len(s.connections))
+	for id, c := range s.connections {
+		if c != nil && c.SecretID != "" {
+			connSecrets[id] = c.SecretID
+		}
+	}
+	trigSecretIDs := make(map[string]string, len(s.triggers))
+	for id, tr := range s.triggers {
+		if tr != nil && tr.SecretID != "" {
+			trigSecretIDs[id] = tr.SecretID
+		}
+	}
 	snap := persistedSnapshot{
-		Initialized: s.initialized,
-		Workspaces:  s.workspaces,
-		Memberships: s.memberships,
-		Agents:      s.agents,
-		Runs:        s.runs,
-		Approvals:   s.approvals,
-		Connections: s.connections,
-		Settings:    s.settingsByAcct,
-		ChatHistory: s.chatHistory,
-		Auth:        s.authSvc.ExportSnapshot(),
-		Brain:       s.brainStore.ExportSnapshot(),
-		Audit:       s.auditSvc.ExportSnapshot(),
+		Initialized:       s.initialized,
+		Workspaces:        s.workspaces,
+		Memberships:       s.memberships,
+		Agents:            s.agents,
+		Runs:              s.runs,
+		Approvals:         s.approvals,
+		Connections:       s.connections,
+		ConnectionSecrets: connSecrets,
+		Triggers:          s.triggers,
+		TriggerSecretIDs:  trigSecretIDs,
+		TriggerSecrets:    s.triggerSecrets,
+		Settings:          s.settingsByAcct,
+		ChatHistory:       s.chatHistory,
+		Auth:              s.authSvc.ExportSnapshot(),
+		Brain:             s.brainStore.ExportSnapshot(),
+		Audit:             s.auditSvc.ExportSnapshot(),
+		Knowledge:         s.knowledgeSvc.ExportSnapshot(),
+		Marketplace:       s.marketSvc.ExportSnapshot(),
+		Notifications:     s.notifyRouter.ExportSnapshot(),
+		Usage:             s.usageMeter.ExportSnapshot(),
 	}
 
 	ct, err := envelope.EncryptBody("core.state_snapshot", "installation", "", "core-state-v1", s.snapshotDEK, snap)
@@ -780,6 +1005,22 @@ func (s *Server) loadSnapshotIfExists() error {
 	}
 	if snap.Connections != nil {
 		s.connections = snap.Connections
+		for id, secID := range snap.ConnectionSecrets {
+			if c := s.connections[id]; c != nil && secID != "" {
+				c.SecretID = secID
+			}
+		}
+	}
+	if snap.Triggers != nil {
+		s.triggers = snap.Triggers
+		for id, secID := range snap.TriggerSecretIDs {
+			if tr := s.triggers[id]; tr != nil && secID != "" {
+				tr.SecretID = secID
+			}
+		}
+	}
+	if snap.TriggerSecrets != nil {
+		s.triggerSecrets = snap.TriggerSecrets
 	}
 	if snap.Settings != nil {
 		s.settingsByAcct = snap.Settings
@@ -790,6 +1031,10 @@ func (s *Server) loadSnapshotIfExists() error {
 	s.authSvc.ImportSnapshot(snap.Auth)
 	s.brainStore.ImportSnapshot(snap.Brain)
 	s.auditSvc.ImportSnapshot(snap.Audit)
+	s.knowledgeSvc.ImportSnapshot(snap.Knowledge)
+	s.marketSvc.ImportSnapshot(snap.Marketplace)
+	s.notifyRouter.ImportSnapshot(snap.Notifications)
+	s.usageMeter.ImportSnapshot(snap.Usage)
 	return nil
 }
 
@@ -955,12 +1200,21 @@ func cloneApproval(a *Approval) *Approval {
 		return nil
 	}
 	cp := *a
+	cp.AllowedScopes = append([]string(nil), a.AllowedScopes...)
 	if a.ParsedArgs != nil {
 		cp.ParsedArgs = make(map[string]any, len(a.ParsedArgs))
 		for k, v := range a.ParsedArgs {
 			cp.ParsedArgs[k] = v
 		}
 	}
+	return &cp
+}
+
+func cloneTrigger(t *AgentTrigger) *AgentTrigger {
+	if t == nil {
+		return nil
+	}
+	cp := *t
 	return &cp
 }
 

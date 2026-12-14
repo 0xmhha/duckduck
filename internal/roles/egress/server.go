@@ -62,7 +62,7 @@ var (
 	ErrInvalidProxyMethod   = errors.New("ERR_EGRESS_INVALID_METHOD")
 )
 
-var secretPlaceholderRE = regexp.MustCompile(`\{\{SECRET:([A-Za-z0-9._-]+)\}\}`)
+var secretPlaceholderRE = regexp.MustCompile(`(?i)\{\{SECRET:([A-Za-z0-9._-]+)\}\}`)
 
 // KeysClient is the minimal keys RPC subset required by the isolated egress role (OD-167).
 type KeysClient interface {
@@ -149,6 +149,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 	s.models = models.NewService(models.ServiceConfig{
 		KeysClient:       cfg.KeysClient,
+		SSRFBlocker:      blocker,
 		Terms:            cfg.Terms,
 		HTTPClient:       cfg.ModelHTTPClient,
 		Providers:        cfg.ModelProviders,
@@ -471,6 +472,8 @@ func (s *Server) handleModelCall(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, models.ErrGuardProofRequired),
 			errors.Is(err, models.ErrFallbackProofRequired),
 			errors.Is(err, models.ErrProviderTermsViolation),
+			errors.Is(err, ssrf.ErrSSRFBlocked),
+			errors.Is(err, ssrf.ErrHostDenied),
 			errors.Is(err, ErrProofMissing),
 			errors.Is(err, ErrProofInvalid),
 			errors.Is(err, ErrProofExpired),
@@ -537,7 +540,10 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Gate 3: Surrogate secret injection bound strictly to normHost (F-513, QA-12).
 	// Never allow secret placeholders in host/scheme/path-confusion positions.
-	if secretPlaceholderRE.MatchString(parsedURL.Host) || secretPlaceholderRE.MatchString(parsedURL.Scheme) {
+	if secretPlaceholderRE.MatchString(parsedURL.Host) ||
+		secretPlaceholderRE.MatchString(parsedURL.Scheme) ||
+		secretPlaceholderRE.MatchString(parsedURL.Path) ||
+		secretPlaceholderRE.MatchString(parsedURL.RawPath) {
 		http.Error(w, ErrSecretUnbound.Error(), http.StatusForbidden)
 		return
 	}
@@ -579,6 +585,7 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 
 			tokens := placeholderVariants(rawPlaceholder)
 			secVal := string(secBytes)
+			escapedSecVal := url.QueryEscape(secVal)
 			for _, tok := range tokens {
 				for hk, hv := range headers {
 					if strings.Contains(hv, tok) {
@@ -589,13 +596,24 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 					bodyStr = strings.ReplaceAll(bodyStr, tok, secVal)
 				}
 				if strings.Contains(rawQuery, tok) {
-					rawQuery = strings.ReplaceAll(rawQuery, tok, url.QueryEscape(secVal))
+					rawQuery = strings.ReplaceAll(rawQuery, tok, escapedSecVal)
 				}
-				// Also support URL-encoded placeholder form in RawQuery.
+				// Also support URL-encoded placeholder form in RawQuery (upper and lower hex).
 				encTok := url.QueryEscape(tok)
 				if strings.Contains(rawQuery, encTok) {
-					rawQuery = strings.ReplaceAll(rawQuery, encTok, url.QueryEscape(secVal))
+					rawQuery = strings.ReplaceAll(rawQuery, encTok, escapedSecVal)
 				}
+				if encLower := strings.ToLower(encTok); encLower != encTok && strings.Contains(rawQuery, encLower) {
+					rawQuery = strings.ReplaceAll(rawQuery, encLower, escapedSecVal)
+				}
+			}
+			// Handle any mixed-case {{Secret:<id>}} variant matching the same placeholder ID.
+			if id, ok := extractPlaceholderID(rawPlaceholder); ok {
+				for hk, hv := range headers {
+					headers[hk] = replacePlaceholderCaseInsensitive(hv, id, secVal)
+				}
+				bodyStr = replacePlaceholderCaseInsensitive(bodyStr, id, secVal)
+				rawQuery = replacePlaceholderCaseInsensitive(rawQuery, id, escapedSecVal)
 			}
 		}
 	}
@@ -731,6 +749,13 @@ func (s *Server) allowRate(workspaceID string) bool {
 	now := s.now()
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
+	if len(s.rates) > 256 {
+		for k, rw := range s.rates {
+			if now.Sub(rw.windowStart) >= time.Minute {
+				delete(s.rates, k)
+			}
+		}
+	}
 	w, ok := s.rates[key]
 	if !ok || now.Sub(w.windowStart) >= time.Minute {
 		s.rates[key] = &rateWindow{windowStart: now, count: 1}
@@ -748,13 +773,44 @@ func placeholderVariants(key string) []string {
 	if k == "" {
 		return nil
 	}
-	if strings.HasPrefix(k, "{{SECRET:") && strings.HasSuffix(k, "}}") {
-		return []string{k}
-	}
 	if strings.HasPrefix(k, "__dd_secret_") {
 		return []string{k}
 	}
-	return []string{"{{SECRET:" + k + "}}"}
+	id := k
+	if m := secretPlaceholderRE.FindStringSubmatch(k); len(m) == 2 && m[0] == k {
+		id = m[1]
+	}
+	upper := "{{SECRET:" + id + "}}"
+	lower := "{{secret:" + id + "}}"
+	variants := []string{upper, lower}
+	if k != upper && k != lower && secretPlaceholderRE.MatchString(k) {
+		variants = append(variants, k)
+	}
+	return variants
+}
+
+func extractPlaceholderID(key string) (string, bool) {
+	k := strings.TrimSpace(key)
+	if k == "" || strings.HasPrefix(k, "__dd_secret_") {
+		return "", false
+	}
+	if m := secretPlaceholderRE.FindStringSubmatch(k); len(m) == 2 && m[0] == k {
+		return m[1], true
+	}
+	return k, true
+}
+
+func replacePlaceholderCaseInsensitive(s, id, replacement string) string {
+	if !secretPlaceholderRE.MatchString(s) {
+		return s
+	}
+	return secretPlaceholderRE.ReplaceAllStringFunc(s, func(match string) string {
+		sub := secretPlaceholderRE.FindStringSubmatch(match)
+		if len(sub) == 2 && sub[1] == id {
+			return replacement
+		}
+		return match
+	})
 }
 
 func hasUnresolvedPlaceholder(headers map[string]string, body, rawQuery string) bool {

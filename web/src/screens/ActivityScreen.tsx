@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useMemo, useState } from "react";
-import { ClockIcon, ShieldIcon, StopCircleIcon } from "../components/Icons";
+import { useEffect, useMemo, useState } from "react";
+import { ClockIcon, HandIcon, ShieldIcon, StopCircleIcon } from "../components/Icons";
+import { SafeMarkdown } from "../components/SafeMarkdown";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatRunStatus, formatTime } from "../lib/format";
+import { formatGuardVerdict, formatRunStatus, formatTime } from "../lib/format";
 import type { Agent, Approval, Run } from "../lib/types";
 
 export interface ActivityScreenProps {
@@ -31,6 +32,10 @@ export function ActivityScreen({
   const [agentFilter, setAgentFilter] = useState<string>(initialAgentFilter);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(runs[0]?.id ?? null);
+
+  useEffect(() => {
+    setAgentFilter(initialAgentFilter ?? "all");
+  }, [initialAgentFilter]);
 
   const filteredRuns = useMemo(() => {
     return runs.filter((r) => {
@@ -123,10 +128,12 @@ export function ActivityScreen({
                 onChange={(e) => setStatusFilter(e.target.value)}
               >
                 <option value="all">전체 상태</option>
+                <option value="running">실행 중</option>
                 <option value="completed">완료</option>
                 <option value="waiting_approval">승인 기다림</option>
                 <option value="blocked">차단됨</option>
                 <option value="stopped">멈춤</option>
+                <option value="cancelled">취소됨</option>
                 <option value="failed">실패</option>
               </select>
             </div>
@@ -148,8 +155,10 @@ export function ActivityScreen({
                     <div
                       key={run.id}
                       className="dd-card"
+                      onClick={() => setSelectedRunId(run.id)}
                       style={{
                         padding: "var(--space-4)",
+                        cursor: "pointer",
                         borderColor: active ? "var(--border-focus)" : "var(--border-default)",
                         borderWidth: active ? 2 : 1,
                         background: active ? "var(--bg-selected)" : "var(--bg-surface)",
@@ -158,7 +167,10 @@ export function ActivityScreen({
                       <div className="dd-row dd-row--between" style={{ marginBottom: 6 }}>
                         <button
                           type="button"
-                          onClick={() => setSelectedRunId(run.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedRunId(run.id);
+                          }}
                           style={{
                             background: "none",
                             border: "none",
@@ -218,6 +230,50 @@ export function ActivityScreen({
                     })()}
                   </div>
 
+                  {selectedRun.pending_approval_id && (
+                    <div
+                      className="dd-row dd-row--between"
+                      style={{
+                        padding: "var(--space-3) var(--space-4)",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--status-attention-bg-subtle)",
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontWeight: 600,
+                          fontSize: 14,
+                          color: "var(--status-attention-text)",
+                        }}
+                      >
+                        <HandIcon size={16} /> 대기 중인 승인 요청이 있어요 ({selectedRun.pending_approval_id})
+                      </span>
+                      <button type="button" className="dd-btn dd-btn--primary dd-btn--sm" onClick={onGoApprovals}>
+                        승인하러 가기
+                      </button>
+                    </div>
+                  )}
+
+                  {(selectedRun.input_text || selectedRun.output_text) && (
+                    <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+                      {selectedRun.input_text && (
+                        <div>
+                          <strong style={{ fontSize: 13, display: "block", marginBottom: 2 }}>요청 내용</strong>
+                          <div style={{ fontSize: 14 }}>{selectedRun.input_text}</div>
+                        </div>
+                      )}
+                      {selectedRun.output_text && (
+                        <div>
+                          <strong style={{ fontSize: 13, display: "block", marginBottom: 2 }}>실행 결과</strong>
+                          <SafeMarkdown source={selectedRun.output_text} provenance="model" />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <ol
                     style={{
                       listStyle: "none",
@@ -246,13 +302,16 @@ export function ActivityScreen({
                                 {idx + 1}. {step.title || step.stage}
                               </strong>
                               <StatusBadge variant={st.variant} label={st.label} />
-                              {step.guard_verdict && (
-                                <StatusBadge
-                                  variant={step.guard_verdict === "block" ? "warning" : "success"}
-                                  label={`가드 ${step.guard_verdict === "allow" ? "통과" : step.guard_verdict}`}
-                                  icon="shield"
-                                />
-                              )}
+                              {step.guard_verdict && (() => {
+                                const gv = formatGuardVerdict(step.guard_verdict);
+                                return (
+                                  <StatusBadge
+                                    variant={gv.variant}
+                                    label={`가드 ${gv.label}`}
+                                    icon="shield"
+                                  />
+                                );
+                              })()}
                               {step.sandbox_used && (
                                 <StatusBadge variant="info" label="격리 검사" icon="shield" />
                               )}

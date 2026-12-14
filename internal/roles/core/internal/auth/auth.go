@@ -106,7 +106,8 @@ type Principal struct {
 	IsInstAdmin bool
 }
 
-type sessionRecord struct {
+// SessionRecord stores an active or revoked opaque session (SHA-256 hashed token only).
+type SessionRecord struct {
 	ID              string    `json:"id"`
 	AccountID       string    `json:"account_id"`
 	FamilyID        string    `json:"family_id"`
@@ -117,7 +118,8 @@ type sessionRecord struct {
 	Revoked         bool      `json:"revoked"`
 }
 
-type refreshRecord struct {
+// RefreshRecord stores a rotating refresh token hash and its family lineage (ADR-009).
+type RefreshRecord struct {
 	TokenHash string    `json:"token_hash"` // hex SHA-256 of raw 32-byte refresh token
 	FamilyID  string    `json:"family_id"`
 	SessionID string    `json:"session_id"`
@@ -167,9 +169,9 @@ type Service struct {
 	mu            sync.RWMutex
 	accountsByID  map[string]*Account
 	accountByMail map[string]string // lower(email) -> accountID
-	sessionsByID  map[string]*sessionRecord
+	sessionsByID  map[string]*SessionRecord
 	sessionByHash map[string]string // accessTokenHash -> sessionID
-	refreshByHash map[string]*refreshRecord
+	refreshByHash map[string]*RefreshRecord
 	reauthByHash  map[string]*reauthRecord
 	cache         map[string]cachedSession // accessTokenHash -> cached Principal
 }
@@ -212,9 +214,9 @@ func NewService(cfg Config) (*Service, error) {
 		dummyHash:     dummyHash,
 		accountsByID:  make(map[string]*Account),
 		accountByMail: make(map[string]string),
-		sessionsByID:  make(map[string]*sessionRecord),
+		sessionsByID:  make(map[string]*SessionRecord),
 		sessionByHash: make(map[string]string),
-		refreshByHash: make(map[string]*refreshRecord),
+		refreshByHash: make(map[string]*RefreshRecord),
 		reauthByHash:  make(map[string]*reauthRecord),
 		cache:         make(map[string]cachedSession),
 	}, nil
@@ -398,7 +400,7 @@ func (s *Service) CreateSession(accountID, deviceLabel string) (SessionTokens, e
 	if _, ok := s.accountsByID[accountID]; !ok {
 		return SessionTokens{}, ErrInvalidCredentials
 	}
-	s.sessionsByID[sessID] = &sessionRecord{
+	s.sessionsByID[sessID] = &SessionRecord{
 		ID:              sessID,
 		AccountID:       accountID,
 		FamilyID:        familyID,
@@ -408,7 +410,7 @@ func (s *Service) CreateSession(accountID, deviceLabel string) (SessionTokens, e
 		CreatedAt:       now,
 	}
 	s.sessionByHash[accessHash] = sessID
-	s.refreshByHash[refreshHash] = &refreshRecord{
+	s.refreshByHash[refreshHash] = &RefreshRecord{
 		TokenHash: refreshHash,
 		FamilyID:  familyID,
 		SessionID: sessID,
@@ -536,7 +538,7 @@ func (s *Service) RotateRefreshToken(rawRefreshToken string) (SessionTokens, str
 	newRefreshHash := hashToken(rawNextRefresh)
 	accessExp := now.Add(s.accessTTL)
 
-	s.sessionsByID[newSessID] = &sessionRecord{
+	s.sessionsByID[newSessID] = &SessionRecord{
 		ID:              newSessID,
 		AccountID:       rec.AccountID,
 		FamilyID:        rec.FamilyID,
@@ -545,7 +547,7 @@ func (s *Service) RotateRefreshToken(rawRefreshToken string) (SessionTokens, str
 		CreatedAt:       now,
 	}
 	s.sessionByHash[newAccessHash] = newSessID
-	s.refreshByHash[newRefreshHash] = &refreshRecord{
+	s.refreshByHash[newRefreshHash] = &RefreshRecord{
 		TokenHash: newRefreshHash,
 		FamilyID:  rec.FamilyID,
 		SessionID: newSessID,
@@ -563,7 +565,7 @@ func (s *Service) RotateRefreshToken(rawRefreshToken string) (SessionTokens, str
 	}, rec.AccountID, nil
 }
 
-// RevokeSession immediately revokes a single session and purges its auth cache entry (QA-08).
+// RevokeSession immediately revokes a single session, its family's refresh tokens, and purges its auth cache entry (QA-08).
 func (s *Service) RevokeSession(sessionID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -575,10 +577,27 @@ func (s *Service) RevokeSession(sessionID string) {
 	delete(s.sessionByHash, sess.AccessTokenHash)
 	delete(s.cache, sess.AccessTokenHash)
 	for _, r := range s.refreshByHash {
-		if r.SessionID == sessionID {
+		if r.SessionID == sessionID || (sess.FamilyID != "" && r.FamilyID == sess.FamilyID) {
 			r.Revoked = true
 		}
 	}
+}
+
+// RevokeByRefreshToken revokes the session family associated with rawRefreshToken even when the access token has expired.
+func (s *Service) RevokeByRefreshToken(rawRefreshToken string) (string, bool) {
+	raw := strings.TrimSpace(rawRefreshToken)
+	if raw == "" {
+		return "", false
+	}
+	refHash := hashToken(raw)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.refreshByHash[refHash]
+	if !ok || rec == nil {
+		return "", false
+	}
+	s.revokeFamilyLocked(rec.FamilyID)
+	return rec.AccountID, true
 }
 
 // RevokeAllSessions immediately revokes every session and refresh token for accountID (QA-08).
@@ -783,12 +802,14 @@ func ExtractRefreshToken(r *http.Request) string {
 	return ""
 }
 
-// Snapshot holds serializable auth accounts for encrypted persistence.
+// Snapshot holds serializable auth accounts, sessions, and refresh tokens for encrypted persistence.
 type Snapshot struct {
-	Accounts []*Account `json:"accounts"`
+	Accounts      []*Account       `json:"accounts"`
+	Sessions      []*SessionRecord `json:"sessions,omitempty"`
+	RefreshTokens []*RefreshRecord `json:"refresh_tokens,omitempty"`
 }
 
-// ExportSnapshot returns a deep copy of registered accounts (sessions remain ephemeral or re-issued).
+// ExportSnapshot returns a deep copy of registered accounts, active/revoked sessions, and refresh tokens.
 func (s *Service) ExportSnapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -797,13 +818,28 @@ func (s *Service) ExportSnapshot() Snapshot {
 		cp := *a
 		accts = append(accts, &cp)
 	}
-	return Snapshot{Accounts: accts}
+	sessions := make([]*SessionRecord, 0, len(s.sessionsByID))
+	for _, sr := range s.sessionsByID {
+		cp := *sr
+		sessions = append(sessions, &cp)
+	}
+	refreshes := make([]*RefreshRecord, 0, len(s.refreshByHash))
+	for _, rr := range s.refreshByHash {
+		cp := *rr
+		refreshes = append(refreshes, &cp)
+	}
+	return Snapshot{
+		Accounts:      accts,
+		Sessions:      sessions,
+		RefreshTokens: refreshes,
+	}
 }
 
-// ImportSnapshot restores persisted accounts.
+// ImportSnapshot restores persisted accounts, sessions, and refresh tokens.
 func (s *Service) ImportSnapshot(snap Snapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	clear(s.cache)
 	for _, a := range snap.Accounts {
 		if a == nil || a.ID == "" || a.Email == "" {
 			continue
@@ -811,6 +847,23 @@ func (s *Service) ImportSnapshot(snap Snapshot) {
 		cp := *a
 		s.accountsByID[cp.ID] = &cp
 		s.accountByMail[strings.ToLower(cp.Email)] = cp.ID
+	}
+	for _, sr := range snap.Sessions {
+		if sr == nil || sr.ID == "" {
+			continue
+		}
+		cp := *sr
+		s.sessionsByID[cp.ID] = &cp
+		if !cp.Revoked && cp.AccessTokenHash != "" {
+			s.sessionByHash[cp.AccessTokenHash] = cp.ID
+		}
+	}
+	for _, rr := range snap.RefreshTokens {
+		if rr == nil || rr.TokenHash == "" {
+			continue
+		}
+		cp := *rr
+		s.refreshByHash[cp.TokenHash] = &cp
 	}
 }
 

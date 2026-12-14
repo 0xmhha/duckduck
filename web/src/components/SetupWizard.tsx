@@ -21,7 +21,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("덕덕 소유자");
   const [workspaceName, setWorkspaceName] = useState("내 개인 작업 공간");
-  const [previewAck, setPreviewAck] = useState(true);
+  const [previewAck, setPreviewAck] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -84,7 +84,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
               <StatusBadge variant={sandbox.variant} label={sandbox.label} icon="shield" />
             </div>
             <p className="dd-help" style={{ margin: "6px 0 0" }}>
-              {sandbox.description}
+              {sandboxStatus.detail || sandbox.description}
             </p>
           </div>
 
@@ -111,7 +111,8 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
                 id="setup-password"
                 type="password"
                 className="dd-input"
-                placeholder="안전한 비밀번호를 입력하세요"
+                placeholder="안전한 비밀번호를 입력하세요 (8자 이상)"
+                minLength={8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required

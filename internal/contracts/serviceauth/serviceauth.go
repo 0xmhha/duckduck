@@ -236,6 +236,8 @@ var compiledAllowlist = map[string]struct{}{
 	"core->engine:run.test":           {},
 	"core->engine:run.compare":        {},
 	"core->engine:run.status":         {},
+	"core->engine:agent.unpause":      {},
+	"core->engine:plugin.invalidate":  {},
 
 	// -> core (internal plugin check & audit append)
 	"engine->core:plugin.check":  {},

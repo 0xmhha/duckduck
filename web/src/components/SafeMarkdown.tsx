@@ -124,17 +124,20 @@ export function SafeMarkdown({ source, provenance = "model" }: SafeMarkdownProps
       continue;
     }
 
-    // Heading (#, ##, ###)
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    // Heading (#, ##, ###, ####) — safely consumes empty headings like "# " or "## " without hanging
+    const headingMatch = /^(#{1,4})\s+(.*)$/.exec(line);
     if (headingMatch) {
-      const level = headingMatch[1].length;
-      const content = renderInline(headingMatch[2], `h-${blockKey}`);
-      if (level <= 2) {
-        blocks.push(<h2 key={`b-${blockKey++}`}>{content}</h2>);
-      } else if (level === 3) {
-        blocks.push(<h3 key={`b-${blockKey++}`}>{content}</h3>);
-      } else {
-        blocks.push(<h4 key={`b-${blockKey++}`}>{content}</h4>);
+      const headingText = headingMatch[2].trim();
+      if (headingText) {
+        const level = headingMatch[1].length;
+        const content = renderInline(headingText, `h-${blockKey}`);
+        if (level <= 2) {
+          blocks.push(<h2 key={`b-${blockKey++}`}>{content}</h2>);
+        } else if (level === 3) {
+          blocks.push(<h3 key={`b-${blockKey++}`}>{content}</h3>);
+        } else {
+          blocks.push(<h4 key={`b-${blockKey++}`}>{content}</h4>);
+        }
       }
       i++;
       continue;
@@ -193,6 +196,7 @@ export function SafeMarkdown({ source, provenance = "model" }: SafeMarkdownProps
 
     // Paragraph (collect contiguous plain lines)
     const paraLines: string[] = [];
+    const startI = i;
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
@@ -202,6 +206,11 @@ export function SafeMarkdown({ source, provenance = "model" }: SafeMarkdownProps
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
     ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (i === startI) {
+      // Defensive guarantee: always consume at least one line so parser can never infinite-loop
       paraLines.push(lines[i]);
       i++;
     }

@@ -26,6 +26,7 @@ import (
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/lib/dal"
 	"github.com/0xmhha/duckduck/internal/lib/obs"
+	"github.com/0xmhha/duckduck/internal/lib/queue"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/audit"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/auth"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/brain"
@@ -98,6 +99,8 @@ type Server struct {
 	runs           map[string]*Run
 	approvals      map[string]*Approval
 	connections    map[string]*Connection
+	triggers       map[string]*AgentTrigger
+	triggerSecrets map[string]string // triggerID -> local HMAC secret (standalone tests when egressClient == nil)
 	settingsByAcct map[string]UserSettings
 	chatHistory    map[string][]ChatMessageRecord // wsID:agentID -> messages
 	compareBatches map[string]*storedCompareBatch // batchID -> batch
@@ -220,6 +223,8 @@ func NewServer(cfg Config) (*Server, error) {
 		runs:           make(map[string]*Run),
 		approvals:      make(map[string]*Approval),
 		connections:    make(map[string]*Connection),
+		triggers:       make(map[string]*AgentTrigger),
+		triggerSecrets: make(map[string]string),
 		settingsByAcct: make(map[string]UserSettings),
 		chatHistory:    make(map[string][]ChatMessageRecord),
 		compareBatches: make(map[string]*storedCompareBatch),
@@ -269,10 +274,13 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("core: D-94 replay gate failed (fail-closed): %w", err)
 	}
 
-	// Start background hourly audit tip signer (ADR-034).
+	// Start background hourly audit tip signer (ADR-034), 15s F-302 schedule loop,
+	// and 1h retention / D-39 expiry sweep ticker.
 	bgCtx, cancel := context.WithCancel(context.Background())
 	s.bgCancel = cancel
 	s.auditSvc.StartHourlyTipSigner(bgCtx, time.Hour)
+	s.startScheduleTriggerLoop(bgCtx, 15*time.Second)
+	s.startRetentionSweepLoop(bgCtx, time.Hour)
 
 	s.handler = s.buildHandler()
 	return s, nil
@@ -368,6 +376,11 @@ func (s *Server) Close(ctx context.Context) error {
 func (s *Server) RevokePluginAndEnforce(ctx context.Context, entry manifest.RevocationEntry) error {
 	s.marketSvc.ApplyRevocation(entry)
 
+	// Immediately invalidate engine's plugin-check cache (QA-13, OD-160).
+	if s.engineClient != nil {
+		_, _ = s.callEngineInvalidatePlugin(ctx, entry.ID)
+	}
+
 	s.mu.Lock()
 	type affectedAgent struct {
 		wsID      string
@@ -455,11 +468,125 @@ func (s *Server) RevokePluginAndEnforce(ctx context.Context, entry manifest.Revo
 			})
 		}
 	}
+	s.persistState()
 	return nil
 }
 
+func (s *Server) persistState() {
+	s.mu.Lock()
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+}
+
+func (s *Server) startScheduleTriggerLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.EvaluateDueScheduleTriggers(ctx)
+			}
+		}
+	}()
+}
+
+// EvaluateDueScheduleTriggers evaluates all enabled F-302 schedule triggers via queue.ParseCron
+// and executes any due runs on active agents. Exported for deterministic unit testing.
+func (s *Server) EvaluateDueScheduleTriggers(ctx context.Context) int {
+	now := s.clock().UTC()
+	type dueItem struct {
+		trigger *AgentTrigger
+		agent   *Agent
+	}
+	var due []dueItem
+	updatedSkipped := false
+
+	s.mu.Lock()
+	for _, tr := range s.triggers {
+		if tr == nil || tr.Kind != "schedule" || !tr.Enabled || strings.TrimSpace(tr.CronExpr) == "" {
+			continue
+		}
+		ag := s.agents[tr.AgentID]
+		if ag == nil || ag.WorkspaceID != tr.WorkspaceID || ag.State != "active" {
+			continue
+		}
+		sched, err := queue.ParseCron(tr.CronExpr)
+		if err != nil {
+			continue
+		}
+		lastChecked := now.Add(-time.Minute)
+		if tr.LastFiredAt != "" {
+			if parsed, err := time.Parse(time.RFC3339, tr.LastFiredAt); err == nil {
+				lastChecked = parsed.UTC()
+			}
+		} else if tr.CreatedAt != "" {
+			if parsed, err := time.Parse(time.RFC3339, tr.CreatedAt); err == nil {
+				lastChecked = parsed.UTC()
+			}
+		}
+		fireAt, shouldFire, skipped := sched.ResolveDueFire(lastChecked, now, queue.DefaultOverdueSkipWindow)
+		if shouldFire {
+			tr.LastFiredAt = fireAt.UTC().Format(time.RFC3339)
+			due = append(due, dueItem{
+				trigger: cloneTrigger(tr),
+				agent:   cloneAgent(ag),
+			})
+		} else if skipped > 0 {
+			tr.LastFiredAt = now.Format(time.RFC3339)
+			updatedSkipped = true
+		}
+	}
+	if len(due) > 0 || updatedSkipped {
+		_ = s.saveSnapshotLocked()
+	}
+	s.mu.Unlock()
+
+	fired := 0
+	for _, item := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		prompt := strings.TrimSpace(item.trigger.Prompt)
+		if prompt == "" {
+			prompt = "예약된 작업을 실행해 주세요."
+		}
+		if _, err := s.executeTriggeredRun(ctx, item.trigger, item.agent, "schedule", manifest.ProvenancePlatform, prompt); err == nil {
+			fired++
+		}
+	}
+	return fired
+}
+
+func (s *Server) startRetentionSweepLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				summary, err := s.retentionSvc.RunDailyRetention(ctx, s.clock().UTC())
+				if err == nil && (summary.ExpiredItemsDeleted > 0 || summary.LedgerLinesPruned > 0) {
+					s.persistState()
+				}
+			}
+		}
+	}()
+}
+
 func (s *Server) registerRetentionHandlers() {
-	s.retentionSvc.RegisterHandler("agent", func(_ context.Context, target retention.DeleteTarget) error {
+	s.retentionSvc.RegisterHandler("agent", func(ctx context.Context, target retention.DeleteTarget) error {
+		var removedSecretIDs []string
 		s.mu.Lock()
 		delete(s.agents, target.RecordID)
 		delete(s.chatHistory, target.WorkspaceID+":"+target.RecordID)
@@ -473,7 +600,24 @@ func (s *Server) registerRetentionHandlers() {
 				delete(s.approvals, id)
 			}
 		}
+		for id, tr := range s.triggers {
+			if tr.WorkspaceID == target.WorkspaceID && tr.AgentID == target.RecordID {
+				if tr.SecretID != "" {
+					removedSecretIDs = append(removedSecretIDs, tr.SecretID)
+				}
+				delete(s.triggers, id)
+				delete(s.triggerSecrets, id)
+			}
+		}
 		s.mu.Unlock()
+		if s.keysClient != nil {
+			for _, secID := range removedSecretIDs {
+				_ = s.keysClient.DeleteSecret(ctx, rpc.DeleteSecretReq{
+					WorkspaceID: target.WorkspaceID,
+					SecretID:    secID,
+				})
+			}
+		}
 		s.brainStore.DeleteAgent(target.RecordID)
 		s.knowledgeSvc.DeleteByAgent(target.WorkspaceID, target.RecordID)
 		s.marketSvc.DeleteAgentConsents(target.WorkspaceID, target.RecordID)
@@ -514,7 +658,19 @@ func (s *Server) registerRetentionHandlers() {
 	})
 	s.retentionSvc.RegisterExpiryHook(func(_ context.Context, now time.Time) (int, error) {
 		deleted := s.knowledgeSvc.PruneExpired(now)
-		return len(deleted), nil
+		expiredApprovals := 0
+		s.mu.Lock()
+		for _, appr := range s.approvals {
+			if appr != nil && appr.Status == "pending" && appr.ExpiresAt != "" {
+				if exp, err := time.Parse(time.RFC3339, appr.ExpiresAt); err == nil && !now.Before(exp) {
+					appr.Status = "expired"
+					appr.DecidedAt = now.UTC().Format(time.RFC3339)
+					expiredApprovals++
+				}
+			}
+		}
+		s.mu.Unlock()
+		return len(deleted) + expiredApprovals, nil
 	})
 }
 
@@ -557,11 +713,13 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
 
-		// 3. Request body size limit (50 MiB for knowledge upload, 2 MiB otherwise)
+		// 3. Request body size limit (50 MiB for knowledge upload, 1 MiB for webhooks, 2 MiB otherwise)
 		if r.Body != nil && r.URL.Path != "/api/v1/events/stream" {
 			limit := int64(maxJSONBodyBytes)
 			if r.URL.Path == "/api/v1/knowledge" {
 				limit = maxUploadBodyBytes
+			} else if strings.HasPrefix(r.URL.Path, "/api/v1/webhooks/") {
+				limit = (1 << 20) + 1024
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
@@ -589,6 +747,21 @@ func (s *Server) allowRate(key string) bool {
 
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
+	if len(s.rateHits) > 512 {
+		for k, tsList := range s.rateHits {
+			kKept := tsList[:0]
+			for _, ts := range tsList {
+				if ts.After(cutoff) {
+					kKept = append(kKept, ts)
+				}
+			}
+			if len(kKept) == 0 {
+				delete(s.rateHits, k)
+			} else {
+				s.rateHits[k] = kKept
+			}
+		}
+	}
 	hits := s.rateHits[key]
 	kept := hits[:0]
 	for _, ts := range hits {
@@ -720,6 +893,44 @@ func (s *Server) callEngineEmergencyStop(ctx context.Context, req rpc.EmergencyS
 	}
 	var resp rpc.EmergencyStopResp
 	if err := s.engineClient.PostJSON(ctx, "/engine/v1/run/emergency-stop", "run.emergency_stop", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (s *Server) callEngineUnpause(ctx context.Context, wsID, agentID string) (*rpc.AgentUnpauseResp, error) {
+	if s.engineClient == nil {
+		return nil, errors.New("core: engine client not configured")
+	}
+	var resp rpc.AgentUnpauseResp
+	if err := s.engineClient.PostJSON(ctx, "/engine/v1/agent/unpause", "agent.unpause", rpc.AgentUnpauseReq{
+		WorkspaceID: wsID,
+		AgentID:     agentID,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (s *Server) callEngineInvalidatePlugin(ctx context.Context, pluginID string) (*rpc.PluginInvalidateResp, error) {
+	if s.engineClient == nil {
+		return nil, errors.New("core: engine client not configured")
+	}
+	var resp rpc.PluginInvalidateResp
+	if err := s.engineClient.PostJSON(ctx, "/engine/v1/plugin/invalidate", "plugin.invalidate", rpc.PluginInvalidateReq{
+		PluginID: pluginID,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (s *Server) callEgressWebhookVerify(ctx context.Context, req rpc.WebhookVerifyReq) (*rpc.WebhookVerifyResp, error) {
+	if s.egressClient == nil {
+		return nil, errors.New("core: egress client not configured")
+	}
+	var resp rpc.WebhookVerifyResp
+	if err := s.egressClient.PostJSON(ctx, "/egress/v1/webhook/verify", "webhook.verify", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1456,5 +1459,853 @@ func BenchmarkEncryptedVectorIndexSearch(b *testing.B) {
 		if err != nil || len(hits) == 0 {
 			b.Fatalf("search failed: hits=%d err=%v", len(hits), err)
 		}
+	}
+}
+
+// roundTripperFunc lets core_test attach fake peer RPC handlers via serviceauth.NewInProcessClient
+// without importing any other role package (preserving AC-02 role isolation).
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func jsonRPCResponse(status int, payload any) *http.Response {
+	raw, _ := json.Marshal(payload)
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}
+}
+
+// 10. Full Restart Persistence (sessions, expired-access logout revocation, knowledge, memories,
+//     marketplace, notifications, usage, triggers, settings, and Connection.SecretID -> blocksToRPC wiring).
+func TestRestartPersistenceAndExpiredLogout(t *testing.T) {
+	dataDir := t.TempDir()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clk := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	kb, err := serviceauth.GenerateDevKeyBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+
+	var capturedSpecs []*rpc.AgentRuntimeSpec
+	var specMu sync.Mutex
+	engineRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		var req rpc.TriggerRunReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		specMu.Lock()
+		capturedSpecs = append(capturedSpecs, req.AgentSnapshot)
+		specMu.Unlock()
+		return jsonRPCResponse(http.StatusOK, rpc.TriggerRunResp{
+			RunID:        "run-engine-1",
+			Status:       "completed",
+			RevisionID:   req.RevisionID,
+			ResponseText: "연결된 OpenAI 모델로 응답했어요.",
+			PromptTokens: 20,
+			OutputTokens: 30,
+		}), nil
+	})
+
+	srv1 := newTestServer(t, core.Config{
+		Identity:     coreID,
+		DataDir:      dataDir,
+		Clock:        clk,
+		EngineClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 5*time.Second),
+	})
+	cli := &apiClient{t: t, handler: srv1.Handler()}
+
+	// Setup -> creates account + session cookies
+	rec := cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email": "persist@duckduck.local", "password": "StrongPass!2026", "display_name": "Persist", "workspace_name": "PersistWS", "preview_ack": true,
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var boot core.BootstrapResponse
+	decodeBody(t, rec, &boot)
+	wsID := boot.Workspace.ID
+
+	// Honest sandbox status when sandboxdClient == nil (F-502)
+	if boot.SandboxStatus.Mode != string(rpc.IsolationNone) || boot.SandboxStatus.Healthy || boot.SandboxStatus.Label != "unavailable" {
+		t.Fatalf("F-502 fail-closed violated: expected no_isolation/unhealthy/unavailable, got %+v", boot.SandboxStatus)
+	}
+
+	// Create Agent
+	rec = cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "지속성 에이전트", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	var ag core.Agent
+	decodeBody(t, rec, &ag)
+
+	// Upload knowledge doc, add memory, install & rate plugin, add OpenAI connection, update all 8 settings
+	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
+		"filename": "guide.txt", "content": "DuckDuck 영구 저장소 확인용 지식 문서입니다.",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload knowledge expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	mem, err := srv1.Knowledge().AddMemory(context.Background(), wsID, ag.ID, ag.Name, "아침 8시 요약 선호", manifest.ProvenanceOwner, "self", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/install", map[string]any{
+		"plugin_id": "duckduck.official/calendar-tool", "agent_id": ag.ID, "consented": true,
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("install plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/rate", map[string]any{
+		"plugin_id": "duckduck.official/calendar-tool", "score": 5, "review": "아주 좋아요",
+	}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("rate plugin expected 200, got %d", rec.Code)
+	}
+
+	rec = cli.do(http.MethodPost, "/api/v1/connections", map[string]any{
+		"service_name": "OpenAI", "host": "api.openai.com", "scope": "models", "secret_value": "sk-test-openai",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add connection expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// SecretID MUST be omitted from public API JSON!
+	if strings.Contains(rec.Body.String(), "secret_id") || strings.Contains(rec.Body.String(), "sec-conn-") {
+		t.Fatalf("Connection.SecretID leaked into public API JSON: %s", rec.Body.String())
+	}
+	var conn core.Connection
+	decodeBody(t, rec, &conn)
+
+	// Bind connection_id onto model block
+	rec = cli.do(http.MethodPut, "/api/v1/agents/"+ag.ID+"/assembly", map[string]any{
+		"blocks": []core.RuntimeBlock{
+			{ID: "blk-trig-user", PluginID: "duckduck.platform/user-request-trigger", Name: "시작", Kind: "trigger", Slot: "trigger", Priority: 1, Enabled: true},
+			{ID: "blk-model-default", PluginID: "duckduck.platform/default-model", Name: "OpenAI 모델", Kind: "model", Slot: "think", Priority: 1, Enabled: true, Config: map[string]any{
+				"connection_id": conn.ID,
+				"model":         "gpt-4o-mini",
+			}},
+			{ID: "blk-ch-app", PluginID: "duckduck.platform/app-chat-channel", Name: "앱 알림", Kind: "channel", Slot: "respond", Priority: 1, Enabled: true},
+		},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("assembly update expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Update all 8 UserSettings fields
+	rec = cli.do(http.MethodPut, "/api/v1/settings", map[string]any{
+		"theme":                       "dark",
+		"sound_enabled":               false,
+		"quiet_hours_enabled":         true,
+		"quiet_start":                 "23:00",
+		"quiet_end":                   "06:30",
+		"allow_urgent_in_quiet_hours": true,
+		"edge_glow_enabled":           true,
+		"reduced_motion":              true,
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update settings expected 200, got %d", rec.Code)
+	}
+
+	// Route a notification & record usage before restart
+	srv1.Notifications().Route(core.NotifyInput{WorkspaceID: wsID, EventKind: "agent_notice", Title: "재시작 전 알림", TargetRef: "n-pre"})
+	srv1.Usage().SetWorkspaceRunCap(wsID, 500)
+	_, _ = srv1.Usage().Record(wsID, "run_count", 3)
+	// Trigger a login so cookies & snapshot are freshly saved
+	rec = cli.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"email": "persist@duckduck.local", "password": "StrongPass!2026",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login expected 200, got %d", rec.Code)
+	}
+
+	// Close srv1 and reload srv2 from the same DataDir!
+	_ = srv1.Close(context.Background())
+
+	srv2 := newTestServer(t, core.Config{
+		Identity:     coreID,
+		DataDir:      dataDir,
+		Clock:        clk,
+		EngineClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 5*time.Second),
+	})
+	// Reuse the EXACT same session cookies from before restart (no re-login!)
+	cli2 := &apiClient{t: t, handler: srv2.Handler(), cookies: append([]*http.Cookie(nil), cli.cookies...)}
+
+	// 1. Session persisted across restart!
+	rec = cli2.do(http.MethodGet, "/api/v1/bootstrap", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap after restart expected 200, got %d", rec.Code)
+	}
+	var boot2 core.BootstrapResponse
+	decodeBody(t, rec, &boot2)
+	if !boot2.Authenticated {
+		t.Fatal("session did NOT persist across server restart")
+	}
+	if len(boot2.Knowledge) != 1 || boot2.Knowledge[0].Filename != "guide.txt" {
+		t.Fatalf("knowledge docs did not persist across restart: %+v", boot2.Knowledge)
+	}
+	if len(boot2.Memories) != 1 || boot2.Memories[0].ID != mem.ID {
+		t.Fatalf("memories did not persist across restart: %+v", boot2.Memories)
+	}
+	foundCalInstalled := false
+	for _, p := range boot2.Marketplace {
+		if p.ID == "duckduck.official/calendar-tool" && p.Installed && p.RatingCount == 1 {
+			foundCalInstalled = true
+		}
+	}
+	if !foundCalInstalled {
+		t.Fatal("marketplace install & rating did not persist across restart")
+	}
+	if len(boot2.Notifications) == 0 {
+		t.Fatal("notifications did not persist across restart")
+	}
+	if gotRuns := srv2.Usage().WorkspaceTotals(wsID)["run_count"]; gotRuns != 3 {
+		t.Fatalf("usage totals did not persist across restart: expected 3, got %d", gotRuns)
+	}
+	if boot2.Settings == nil || !boot2.Settings.AllowUrgentInQuietHours || !boot2.Settings.EdgeGlowEnabled || !boot2.Settings.ReducedMotion || boot2.Settings.Theme != "dark" {
+		t.Fatalf("all 8 UserSettings fields did not persist across restart: %+v", boot2.Settings)
+	}
+
+	// 2. Connection.SecretID persisted across restart and injects into blocksToRPC!
+	rec = cli2.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "안녕하세요",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat after restart expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	specMu.Lock()
+	lastSpec := capturedSpecs[len(capturedSpecs)-1]
+	specMu.Unlock()
+	foundModelBlock := false
+	for _, b := range lastSpec.Blocks {
+		if b.Kind == manifest.BlockKindModel {
+			foundModelBlock = true
+			if b.SecretID != "sec-"+conn.ID {
+				t.Fatalf("Connection.SecretID did not persist/inject into model block: expected %q, got %q", "sec-"+conn.ID, b.SecretID)
+			}
+			if b.Endpoint != "https://api.openai.com/v1/chat/completions" || b.Provider != "openai_compat" || b.Model != "gpt-4o-mini" {
+				t.Fatalf("Connection->Model wiring failed: provider=%q model=%q endpoint=%q", b.Provider, b.Model, b.Endpoint)
+			}
+		}
+	}
+	if !foundModelBlock {
+		t.Fatal("expected model block in AgentRuntimeSpec")
+	}
+
+	// 3. ChatHistory attaches *Run onto assistant messages on reload!
+	rec = cli2.do(http.MethodGet, "/api/v1/agents/"+ag.ID+"/chat", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get chat history expected 200, got %d", rec.Code)
+	}
+	var histResp struct {
+		Messages []core.ChatMessageRecord `json:"messages"`
+	}
+	decodeBody(t, rec, &histResp)
+	hasAssistantRun := false
+	for _, m := range histResp.Messages {
+		if m.Role == "assistant" && m.Run != nil && m.Run.ID == "run-engine-1" {
+			hasAssistantRun = true
+		}
+	}
+	if !hasAssistantRun {
+		t.Fatalf("expected assistant ChatMessageRecord to include attached Run, got %+v", histResp.Messages)
+	}
+
+	// 4. Logout AFTER 15m access token expires MUST STILL revoke refresh token server-side!
+	var savedRefreshCookie *http.Cookie
+	for _, ck := range cli2.cookies {
+		if ck.Name == auth.RefreshCookieName {
+			cp := *ck
+			savedRefreshCookie = &cp
+		}
+	}
+	if savedRefreshCookie == nil {
+		t.Fatal("expected ddk_refresh cookie to be set")
+	}
+	advance(20 * time.Minute) // Access token (15m TTL) is now expired!
+	if rec = cli2.do(http.MethodPost, "/api/v1/auth/logout", nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("logout with expired access token expected 200, got %d", rec.Code)
+	}
+	// Attempting refresh with the previously captured refresh token MUST fail with 401!
+	replayCli := &apiClient{t: t, handler: srv2.Handler(), cookies: []*http.Cookie{savedRefreshCookie}}
+	if rec = replayCli.do(http.MethodPost, "/api/v1/auth/refresh", nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("refresh token MUST be revoked on logout even after access token expired, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 11. PATCH /api/v1/memories/{id}, Non-Destructive Forget, & OD-43 Test-Run Forget Protection
+func TestMemoryPatchNonDestructiveAndTestRunForget(t *testing.T) {
+	srv := newTestServer(t, core.Config{})
+	cli := &apiClient{t: t, handler: srv.Handler()}
+
+	rec := cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email": "mem@duckduck.local", "password": "StrongPass!2026", "display_name": "Mem", "workspace_name": "MemWS", "preview_ack": true,
+	}, nil)
+	var boot core.BootstrapResponse
+	decodeBody(t, rec, &boot)
+	wsID := boot.Workspace.ID
+
+	rec = cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "기억 테스트 비서", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	var ag core.Agent
+	decodeBody(t, rec, &ag)
+
+	ctx := context.Background()
+	m1, err := srv.Knowledge().AddMemory(ctx, wsID, ag.ID, ag.Name, "나는 에스프레소를 좋아해", manifest.ProvenanceOwner, "self", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := srv.Knowledge().AddMemory(ctx, wsID, ag.ID, ag.Name, "매주 금요일 오후 3시에 팀 회의가 있어", manifest.ProvenanceOwner, "self", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH /api/v1/memories/{id} updates encrypted memory content cleanly
+	rec = cli.do(http.MethodPatch, "/api/v1/memories/"+m1.ID, map[string]any{
+		"content": "나는 따뜻한 라떼를 더 좋아해",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH memory expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated core.MemoryItemDTO
+	decodeBody(t, rec, &updated)
+	if updated.Content != "나는 따뜻한 라떼를 더 좋아해" {
+		t.Fatalf("expected updated content, got %q", updated.Content)
+	}
+	// Empty content rejected with 400; unknown ID rejected with 404
+	if r := cli.do(http.MethodPatch, "/api/v1/memories/"+m1.ID, map[string]any{"content": "   "}, nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("empty memory update expected 400, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPatch, "/api/v1/memories/mem-does-not-exist", map[string]any{"content": "hello"}, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("missing memory update expected 404, got %d", r.Code)
+	}
+
+	// OD-43 Test-Run Forget Protection: is_test_run=true MUST NOT delete ANY real memory!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message":     "라떼 잊어줘",
+		"is_test_run": true,
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test-run forget expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var testForgetResp struct {
+		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	}
+	decodeBody(t, rec, &testForgetResp)
+	if testForgetResp.ForgetReceipt == nil || testForgetResp.ForgetReceipt.DeletedCount != 0 {
+		t.Fatalf("OD-43 violated: test-run forget must report deleted_count=0, got %+v", testForgetResp.ForgetReceipt)
+	}
+	memsAfterTest, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
+	if len(memsAfterTest) != 2 {
+		t.Fatalf("OD-43 violated: test-run forget deleted real memories! remaining=%d", len(memsAfterTest))
+	}
+
+	// Non-destructive Forget: unmatched specific keyword MUST delete 0 memories (never wipe unrelated!)
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "우주선 잊어줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unmatched forget expected 200, got %d", rec.Code)
+	}
+	var unmatchedResp struct {
+		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	}
+	decodeBody(t, rec, &unmatchedResp)
+	if unmatchedResp.ForgetReceipt == nil || unmatchedResp.ForgetReceipt.DeletedCount != 0 {
+		t.Fatalf("non-destructive forget expected deleted_count=0 for unmatched keyword, got %+v", unmatchedResp.ForgetReceipt)
+	}
+	memsAfterUnmatched, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
+	if len(memsAfterUnmatched) != 2 {
+		t.Fatalf("non-destructive forget wiped unrelated memories! remaining=%d", len(memsAfterUnmatched))
+	}
+
+	// Matched specific keyword deletes ONLY the matching memory (m1), preserving m2!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "라떼 잊어줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("matched forget expected 200, got %d", rec.Code)
+	}
+	var matchedResp struct {
+		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	}
+	decodeBody(t, rec, &matchedResp)
+	if matchedResp.ForgetReceipt == nil || matchedResp.ForgetReceipt.DeletedCount != 1 {
+		t.Fatalf("matched forget expected deleted_count=1, got %+v", matchedResp.ForgetReceipt)
+	}
+	memsRemaining, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
+	if len(memsRemaining) != 1 || memsRemaining[0].ID != m2.ID {
+		t.Fatalf("expected only m2 (%s) to remain, got %+v", m2.ID, memsRemaining)
+	}
+}
+
+// 12. POST /api/v1/agents/preview-run + F-302 Schedule & F-303 HMAC Webhook Triggers
+func TestPreviewRunAndScheduleWebhookTriggers(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	clk := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+	setNow := func(tVal time.Time) {
+		clkMu.Lock()
+		now = tVal
+		clkMu.Unlock()
+	}
+
+	kb, _ := serviceauth.GenerateDevKeyBundle()
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+
+	var engMu sync.Mutex
+	var triggerReqs []rpc.TriggerRunReq
+	engineRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		var req rpc.TriggerRunReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		engMu.Lock()
+		triggerReqs = append(triggerReqs, req)
+		engMu.Unlock()
+		return jsonRPCResponse(http.StatusOK, rpc.TriggerRunResp{
+			RunID:        "run-" + req.TriggerKind,
+			Status:       "completed",
+			RevisionID:   req.RevisionID,
+			ResponseText: fmt.Sprintf("실행 완료 (%s / test=%v / prov=%s)", req.TriggerKind, req.IsTestRun, req.Provenance),
+		}), nil
+	})
+
+	srv := newTestServer(t, core.Config{
+		Identity:     coreID,
+		Clock:        clk,
+		EngineClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 5*time.Second),
+	})
+	cli := &apiClient{t: t, handler: srv.Handler()}
+
+	cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email": "trig@duckduck.local", "password": "StrongPass!2026", "display_name": "Trig", "workspace_name": "TrigWS", "preview_ack": true,
+	}, nil)
+
+	// 1. POST /api/v1/agents/preview-run executes real IsTestRun=true dry-run via engine!
+	rec := cli.do(http.MethodPost, "/api/v1/agents/preview-run", map[string]any{
+		"template_id":    "web-research",
+		"name":           "가격 감시 도우미",
+		"description":    "가격 변동을 확인해요",
+		"autonomy_level": "L1",
+		"message":        "테스트 실행해 줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview-run expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var prevResp struct {
+		Reply      string    `json:"reply"`
+		OutputText string    `json:"output_text"`
+		Run        *core.Run `json:"run"`
+	}
+	decodeBody(t, rec, &prevResp)
+	if prevResp.Run == nil || !prevResp.Run.IsTestRun || !strings.Contains(prevResp.OutputText, "test=true") {
+		t.Fatalf("preview-run expected IsTestRun=true dry-run, got %+v", prevResp)
+	}
+	// Verify web-research template guard block includes real default pattern & mask action!
+	engMu.Lock()
+	prevSpec := triggerReqs[0].AgentSnapshot
+	engMu.Unlock()
+	guardConfigured := false
+	for _, b := range prevSpec.Blocks {
+		if b.Kind == manifest.BlockKindGuard && b.GuardPattern != "" && b.GuardAction == rpc.VerdictMask {
+			guardConfigured = true
+		}
+	}
+	if !guardConfigured {
+		t.Fatalf("web-research template guard block missing default pattern/mask config: %+v", prevSpec.Blocks)
+	}
+
+	// Create Agent for triggers
+	rec = cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "자동화 비서", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	var ag core.Agent
+	decodeBody(t, rec, &ag)
+
+	// 2. F-302 Schedule trigger: invalid cron rejected (400), valid cron created (201) and fires on due tick!
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{
+		"kind": "schedule", "cron_expr": "bad cron", "prompt": "요약",
+	}, nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("invalid cron expected 400, got %d", r.Code)
+	}
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{
+		"kind": "schedule", "name": "5분마다 브리핑", "cron_expr": "*/5 * * * *", "prompt": "최신 소식 요약해 줘",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create schedule trigger expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var schedResp struct {
+		Trigger core.AgentTrigger `json:"trigger"`
+	}
+	decodeBody(t, rec, &schedResp)
+
+	// Advance clock by 6 minutes -> 10:05 slot is due!
+	setNow(now.Add(6 * time.Minute))
+	fired := srv.EvaluateDueScheduleTriggers(context.Background())
+	if fired != 1 {
+		t.Fatalf("expected 1 due schedule trigger fired, got %d", fired)
+	}
+	// Calling again in the same minute MUST NOT double-fire!
+	if firedAgain := srv.EvaluateDueScheduleTriggers(context.Background()); firedAgain != 0 {
+		t.Fatalf("expected 0 duplicate fires in same minute, got %d", firedAgain)
+	}
+
+	// 3. F-303 Inbound Webhook trigger with HMAC-SHA256 verification!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{
+		"kind": "webhook", "name": "GitHub 이벤트", "prompt": "웹훅 페이로드를 요약해 줘",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create webhook trigger expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var whResp struct {
+		Trigger       core.AgentTrigger `json:"trigger"`
+		WebhookURL    string            `json:"webhook_url"`
+		WebhookSecret string            `json:"webhook_secret"`
+	}
+	decodeBody(t, rec, &whResp)
+	if whResp.WebhookURL == "" || len(whResp.WebhookSecret) != 64 {
+		t.Fatalf("expected webhook_url and 64-char hex secret, got %+v", whResp)
+	}
+
+	// Unauthenticated public caller with INVALID signature -> 401!
+	payload := []byte(`{"event":"release","tag":"v1.0.0"}`)
+	badReq := httptest.NewRequest(http.MethodPost, whResp.WebhookURL, bytes.NewReader(payload))
+	badReq.Header.Set("X-DuckDuck-Signature", "sha256="+strings.Repeat("00", 32))
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid webhook HMAC expected 401, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid HMAC signature -> 200 {"run": ...} with TriggerKind="webhook" and Provenance="external"!
+	mac := hmac.New(sha256.New, []byte(whResp.WebhookSecret))
+	mac.Write(payload)
+	validSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	goodReq := httptest.NewRequest(http.MethodPost, whResp.WebhookURL, bytes.NewReader(payload))
+	goodReq.Header.Set("X-Hub-Signature-256", validSig)
+	goodRec := httptest.NewRecorder()
+	srv.ServeHTTP(goodRec, goodReq)
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("valid webhook HMAC expected 200, got %d: %s", goodRec.Code, goodRec.Body.String())
+	}
+	engMu.Lock()
+	lastTrig := triggerReqs[len(triggerReqs)-1]
+	engMu.Unlock()
+	if lastTrig.TriggerKind != "webhook" || lastTrig.Provenance != manifest.ProvenanceExternal {
+		t.Fatalf("webhook run expected kind=webhook provenance=external, got kind=%q prov=%q", lastTrig.TriggerKind, lastTrig.Provenance)
+	}
+
+	// List & Delete triggers
+	rec = cli.do(http.MethodGet, "/api/v1/agents/"+ag.ID+"/triggers", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), whResp.Trigger.ID) || !strings.Contains(rec.Body.String(), schedResp.Trigger.ID) {
+		t.Fatalf("list triggers failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if r := cli.do(http.MethodDelete, "/api/v1/agents/"+ag.ID+"/triggers/"+whResp.Trigger.ID, nil, nil); r.Code != http.StatusOK {
+		t.Fatalf("delete trigger expected 200, got %d", r.Code)
+	}
+}
+
+// 13. Fail-Closed Knowledge Upload (10 MiB limit + sandbox error -> 503) & Fail-Closed Compare
+func TestFailClosedKnowledgeUploadAndCompare(t *testing.T) {
+	kb, _ := serviceauth.GenerateDevKeyBundle()
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+
+	failingSandboxRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("sandboxd socket unreachable")
+	})
+	failingEngineRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonRPCResponse(http.StatusServiceUnavailable, map[string]string{
+			"error": "engine: guard service unavailable (fail-closed, QA-02)",
+		}), nil
+	})
+
+	srv := newTestServer(t, core.Config{
+		Identity:       coreID,
+		SandboxdClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", failingSandboxRT, 5*time.Second),
+		EngineClient:   serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", failingEngineRT, 5*time.Second),
+	})
+	cli := &apiClient{t: t, handler: srv.Handler()}
+
+	cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email": "fc@duckduck.local", "password": "StrongPass!2026", "display_name": "FC", "workspace_name": "FCWS", "preview_ack": true,
+	}, nil)
+	rec := cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "장애 닫힘 테스트", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	var ag core.Agent
+	decodeBody(t, rec, &ag)
+
+	// 1. Knowledge upload > 10 MiB rejected with 400 file_too_large!
+	bigContent := strings.Repeat("a", (10<<20)+16)
+	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
+		"filename": "huge.txt", "content": bigContent,
+	}, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "file_too_large") {
+		t.Fatalf("oversized knowledge upload expected 400 file_too_large, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Knowledge upload when sandboxd errors MUST fail closed with 503 sandbox_unavailable!
+	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
+		"filename": "normal.txt", "content": "보통 문서입니다.",
+	}, nil)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "sandbox_unavailable") {
+		t.Fatalf("fail-closed knowledge upload expected 503 sandbox_unavailable, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Compare when engine errors MUST fail closed (503 guard_unavailable), NEVER fall back locally!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/compare", map[string]any{
+		"input_text":    "비교 입력",
+		"revision_a_id": "live",
+		"revision_b_id": "live",
+	}, nil)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "guard_unavailable") {
+		t.Fatalf("fail-closed compare expected 503 guard_unavailable, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 14. Complete handleDecideApproval (edit, chained approval, always Brain PolicyDo update) +
+//     Engine Unpause on State="active" + Immediate Revocation Plugin Cache Invalidation
+func TestDecideApprovalEditChainedAlwaysAndEngineHooks(t *testing.T) {
+	kb, _ := serviceauth.GenerateDevKeyBundle()
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+
+	var mu sync.Mutex
+	unpauseCalled := false
+	invalidatePluginID := ""
+	var lastResumeReq rpc.ResumeRunReq
+
+	engineRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/engine/v1/agent/unpause":
+			mu.Lock()
+			unpauseCalled = true
+			mu.Unlock()
+			return jsonRPCResponse(http.StatusOK, rpc.AgentUnpauseResp{Unpaused: true}), nil
+		case "/engine/v1/plugin/invalidate":
+			var req rpc.PluginInvalidateReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			invalidatePluginID = req.PluginID
+			mu.Unlock()
+			return jsonRPCResponse(http.StatusOK, rpc.PluginInvalidateResp{Invalidated: true}), nil
+		case "/engine/v1/run/trigger":
+			var req rpc.TriggerRunReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			now := time.Now().UTC()
+			return jsonRPCResponse(http.StatusOK, rpc.TriggerRunResp{
+				RunID:        "run-appr-1",
+				Status:       "blocked",
+				RevisionID:   req.RevisionID,
+				ResponseText: "민감정보가 감지돼 확인이 필요해요.",
+				PendingApproval: &rpc.PendingApproval{
+					ApprovalID:      "blk-1",
+					WorkspaceID:     req.WorkspaceID,
+					RunID:           "run-appr-1",
+					AgentID:         req.AgentID,
+					AgentName:       req.AgentSnapshot.AgentName,
+					ToolName:        "calendar-update",
+					Destination:     "calendar.example.com",
+					Reason:          "blocked by guard GP-4",
+					AllowedScopes:   []string{"mask_and_send", "edit", "cancel"},
+					Kind:            "guard_block_choice",
+					Status:          "pending",
+					GuardRule:       "pii.phone",
+					GuardStage:      "GP-4",
+					MaskedPreview:   "회의 연락처 [MASKED]",
+					OutboundSummary: "calendar.example.com 업데이트",
+					RiskLevel:       "medium",
+					CreatedAt:       now,
+					ExpiresAt:       now.Add(time.Hour),
+				},
+			}), nil
+		case "/engine/v1/run/resume":
+			var req rpc.ResumeRunReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastResumeReq = req
+			mu.Unlock()
+			now := time.Now().UTC()
+			if req.ApprovalID == "blk-1" && req.Decision == "edit" {
+				// Chained follow-up CP-22 action approval after GP-4 edit succeeds!
+				return jsonRPCResponse(http.StatusOK, rpc.TriggerRunResp{
+					RunID:        req.RunID,
+					Status:       "waiting_approval",
+					ResponseText: "수정된 내용을 확인했어요. 이제 실행 승인이 필요해요.",
+					PendingApproval: &rpc.PendingApproval{
+						ApprovalID:      "apr-2",
+						WorkspaceID:     req.WorkspaceID,
+						RunID:           req.RunID,
+						AgentID:         "",
+						ToolName:        "calendar-update",
+						Destination:     "calendar.example.com",
+						Reason:          "reversible write requires approval at L1",
+						AlwaysApprove:   false,
+						AllowedScopes:   []string{"once", "this_run", "site_until", "always"},
+						Kind:            "approval",
+						Status:          "pending",
+						GuardRule:       "cp22.autonomy_policy",
+						GuardStage:      "GP-4",
+						OutboundSummary: "calendar.example.com 업데이트",
+						RiskLevel:       "medium",
+						CreatedAt:       now,
+						ExpiresAt:       now.Add(15 * time.Minute),
+					},
+				}), nil
+			}
+			// Second approval ("apr-2") approved with scope="always" -> run completes!
+			return jsonRPCResponse(http.StatusOK, rpc.TriggerRunResp{
+				RunID:        req.RunID,
+				Status:       "completed",
+				ResponseText: "달력 일정을 안전하게 업데이트했어요.",
+			}), nil
+		default:
+			return jsonRPCResponse(http.StatusNotFound, map[string]string{"error": "not found"}), nil
+		}
+	})
+
+	srv := newTestServer(t, core.Config{
+		Identity:     coreID,
+		EngineClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 5*time.Second),
+	})
+	cli := &apiClient{t: t, handler: srv.Handler()}
+
+	cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email": "appr@duckduck.local", "password": "StrongPass!2026", "display_name": "Appr", "workspace_name": "ApprWS", "preview_ack": true,
+	}, nil)
+	rec := cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "승인 테스트 비서", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	var ag core.Agent
+	decodeBody(t, rec, &ag)
+
+	// Trigger initial chat -> creates rich guard_block_choice approval "blk-1"
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "달력 업데이트해 줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var chatResp struct {
+		PendingApproval *core.Approval `json:"pending_approval"`
+	}
+	decodeBody(t, rec, &chatResp)
+	if chatResp.PendingApproval == nil || chatResp.PendingApproval.GuardRule != "pii.phone" || chatResp.PendingApproval.GuardStage != "GP-4" || len(chatResp.PendingApproval.AllowedScopes) != 3 {
+		t.Fatalf("rich Approval fields not populated from rpc.PendingApproval: %+v", chatResp.PendingApproval)
+	}
+
+	// Step 1: Decide "blk-1" with decision="edit" -> status="edited" AND chains follow-up approval "apr-2"!
+	rec = cli.do(http.MethodPost, "/api/v1/approvals/blk-1/decide", map[string]any{
+		"decision":    "edit",
+		"scope":       "once",
+		"edited_text": "회의 일정 메모 수정",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit decision expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	editedSent := lastResumeReq.EditedText
+	mu.Unlock()
+	if editedSent != "회의 일정 메모 수정" {
+		t.Fatalf("expected EditedText forwarded to engine, got %q", editedSent)
+	}
+	var editResp struct {
+		Approval        *core.Approval `json:"approval"`
+		Run             *core.Run      `json:"run"`
+		PendingApproval *core.Approval `json:"pending_approval"`
+	}
+	decodeBody(t, rec, &editResp)
+	if editResp.Approval == nil || editResp.Approval.Status != "edited" {
+		t.Fatalf("expected blk-1 status='edited', got %+v", editResp.Approval)
+	}
+	if editResp.PendingApproval == nil || editResp.PendingApproval.ID != "apr-2" {
+		t.Fatalf("expected chained pending_approval 'apr-2', got %+v", editResp.PendingApproval)
+	}
+
+	// Step 2: Decide chained "apr-2" with decision="approve", scope="always" (with re-auth) ->
+	// saves new immutable Brain version adding "calendar-update" to PolicyDo AND appends resumed OutputText to chatHistory!
+	rec = cli.do(http.MethodPost, "/api/v1/auth/reauth", map[string]any{
+		"password":   "StrongPass!2026",
+		"bound_kind": "site_grant",
+		"target_id":  "apr-2",
+	}, nil)
+	var reauthResp struct {
+		ReauthToken string `json:"reauth_token"`
+	}
+	decodeBody(t, rec, &reauthResp)
+
+	rec = cli.do(http.MethodPost, "/api/v1/approvals/apr-2/decide", map[string]any{
+		"decision":     "approve",
+		"scope":        "always",
+		"reauth_token": reauthResp.ReauthToken,
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("always approve expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var finalResp struct {
+		Approval *core.Approval `json:"approval"`
+		Run      *core.Run      `json:"run"`
+	}
+	decodeBody(t, rec, &finalResp)
+	if finalResp.Approval == nil || finalResp.Approval.Status != "approved" || finalResp.Run == nil || finalResp.Run.Status != "completed" {
+		t.Fatalf("expected approved + completed run, got %+v", finalResp)
+	}
+
+	// Verify Brain version incremented with "calendar-update" in PolicyDo!
+	liveBrain, ok := srv.Brain().GetLive(ag.ID)
+	if !ok || liveBrain.VersionNumber < 2 {
+		t.Fatalf("expected new immutable Brain version after always grant, got %+v", liveBrain)
+	}
+	foundPolicyDo := false
+	for _, rule := range liveBrain.PolicyDo {
+		if rule == "calendar-update" {
+			foundPolicyDo = true
+		}
+	}
+	if !foundPolicyDo {
+		t.Fatalf("expected 'calendar-update' added to Brain.PolicyDo, got %v", liveBrain.PolicyDo)
+	}
+
+	// Verify resumed OutputText appended to chatHistory!
+	rec = cli.do(http.MethodGet, "/api/v1/agents/"+ag.ID+"/chat", nil, nil)
+	if !strings.Contains(rec.Body.String(), "달력 일정을 안전하게 업데이트했어요.") {
+		t.Fatalf("expected resumed OutputText in chatHistory, got: %s", rec.Body.String())
+	}
+
+	// Step 3: Verify PATCH agent state="active" invokes /engine/v1/agent/unpause!
+	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("patch agent state=active expected 200, got %d", r.Code)
+	}
+	mu.Lock()
+	didUnpause := unpauseCalled
+	mu.Unlock()
+	if !didUnpause {
+		t.Fatal("expected handleUpdateAgent state=active to call /engine/v1/agent/unpause")
+	}
+
+	// Step 4: Verify RevokePluginAndEnforce invokes /engine/v1/plugin/invalidate!
+	if err := srv.RevokePluginAndEnforce(context.Background(), manifest.RevocationEntry{
+		ID:             "duckduck.official/calendar-tool",
+		Status:         manifest.StatusRevoked,
+		ReasonCategory: manifest.ReasonSecurity,
+	}); err != nil {
+		t.Fatalf("RevokePluginAndEnforce failed: %v", err)
+	}
+	mu.Lock()
+	invID := invalidatePluginID
+	mu.Unlock()
+	if invID != "duckduck.official/calendar-tool" {
+		t.Fatalf("expected RevokePluginAndEnforce to invalidate plugin on engine, got %q", invID)
 	}
 }

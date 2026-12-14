@@ -8,6 +8,7 @@ export type TopTab = "home" | "activity" | "approvals" | "market" | "security" |
 export interface TopNavProps {
   activeTab: TopTab;
   onNavigate: (tab: TopTab) => void;
+  onOpenInbox?: () => void;
   pendingApprovalCount: number;
   unreadNotificationCount: number;
   theme: ThemeMode;
@@ -22,6 +23,7 @@ export interface TopNavProps {
 export function TopNav({
   activeTab,
   onNavigate,
+  onOpenInbox,
   pendingApprovalCount,
   unreadNotificationCount,
   theme,
@@ -112,7 +114,7 @@ export function TopNav({
             <button
               type="button"
               className="dd-btn dd-btn--ghost dd-btn--sm"
-              onClick={() => onNavigate("home")}
+              onClick={() => (onOpenInbox ? onOpenInbox() : onNavigate("home"))}
               aria-label={`알림함, 읽지 않은 알림 ${unreadNotificationCount}건`}
             >
               <BellIcon size={18} />

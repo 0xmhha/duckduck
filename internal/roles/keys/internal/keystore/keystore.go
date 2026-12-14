@@ -464,7 +464,7 @@ func ValidateDEKACL(caller serviceauth.Role, scope rpc.KeyScope, table string) e
 		if caller != serviceauth.RoleCore {
 			return fmt.Errorf("%w: caller=%s scope=%s", ErrAccessDenied, caller, scope)
 		}
-		if !strings.HasPrefix(table, "inst.") && table != "audit_pseudo.pseudonym_map" {
+		if !strings.HasPrefix(table, "inst.") && table != "audit_pseudo.pseudonym_map" && table != "audit.audit_event" {
 			return fmt.Errorf("%w: table %s cannot use install scope", ErrAccessDenied, table)
 		}
 	case rpc.KeyScopeMarket:
@@ -1456,7 +1456,7 @@ func (s *Store) resolveHMACKeyLocked(scope rpc.KeyScope, scopeID, purpose string
 			vk = b.Lookup
 		}
 	case rpc.KeyScopePseudonym:
-		if scopeID == "" || scopeID == "install" {
+		if scopeID == "" || scopeID == "install" || scopeID == "platform" {
 			vk = s.state.InstallPseudonym
 		} else {
 			b, err := s.getWorkspaceBundleLocked(scopeID)

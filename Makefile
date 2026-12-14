@@ -8,7 +8,7 @@ build:
 	go build -trimpath -o $(BIN) ./cmd/duckduck
 
 dev: web-build build
-	./$(BIN) up --listen 127.0.0.1:8080 --data-dir .duckduck-data --static-dir web/dist
+	./$(BIN) up --listen 127.0.0.1:8080 --data-dir .duckduck-data --static-dir web/dist --sandbox-dev-runc
 
 test:
 	go test -count=1 -race ./...

@@ -133,9 +133,10 @@ export function formatRunStatus(status: string): {
     case "in_progress":
       return { label: "실행 중", variant: "info" };
     case "stopped":
+      return { label: "멈춤", variant: "neutral" };
     case "cancelled":
     case "canceled":
-      return { label: "멈춤", variant: "neutral" };
+      return { label: "취소됨", variant: "neutral" };
     case "failed":
     case "error":
       return { label: "실패", variant: "danger" };
@@ -176,4 +177,46 @@ export function formatSandboxMode(mode: string): {
     variant: "info",
     description: "샌드박스 실행 환경을 점검하고 있어요.",
   };
+}
+
+export function formatRiskLevel(risk?: string): {
+  label: string;
+  variant: "info" | "warning" | "danger";
+} {
+  switch ((risk || "").toLowerCase()) {
+    case "low":
+      return { label: "낮음", variant: "info" };
+    case "medium":
+      return { label: "보통", variant: "warning" };
+    case "high":
+      return { label: "높음", variant: "danger" };
+    case "critical":
+      return { label: "매우 높음", variant: "danger" };
+    default:
+      return { label: risk || "보통", variant: "warning" };
+  }
+}
+
+export function formatGuardVerdict(verdict?: string): {
+  label: string;
+  variant: "success" | "warning" | "danger" | "attention" | "neutral";
+} {
+  switch ((verdict || "").toLowerCase()) {
+    case "allow":
+    case "allowed":
+      return { label: "통과", variant: "success" };
+    case "mask":
+    case "masked":
+      return { label: "가림", variant: "warning" };
+    case "block":
+    case "blocked":
+      return { label: "차단", variant: "danger" };
+    case "require_approval":
+    case "approve":
+      return { label: "승인 필요", variant: "attention" };
+    case "warn":
+      return { label: "주의", variant: "warning" };
+    default:
+      return { label: verdict || "확인", variant: "neutral" };
+  }
 }

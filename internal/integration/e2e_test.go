@@ -8,6 +8,9 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -757,5 +760,158 @@ func TestSixRoleF828AllowlistEnforcement(t *testing.T) {
 	stack.egressSrv.Handler().ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusForbidden {
 		t.Fatalf("F-828 server-side check violated: expected 403 Forbidden for core->egress:model.call, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+// --- Test 7: M0 Hardening End-to-End Regressions (GP-9 Catalog, Unpause, GP-8 Memory Sanitization, F-303 Webhook, Drawer Approval) ---
+
+func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
+	stack := newSixRoleStack(t)
+	cli := &webClient{t: t, handler: stack.coreSrv.Handler()}
+	cli.mustSetup()
+
+	// 1. P0-2: All seeded marketplace plugins passed real GP-9 verification via guard!
+	rec := cli.do(http.MethodGet, "/api/v1/marketplace", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /marketplace expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var mktResp struct {
+		Plugins []struct {
+			ID                 string `json:"id"`
+			VerificationStatus string `json:"verification_status"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &mktResp); err != nil {
+		t.Fatalf("decode /marketplace: %v", err)
+	}
+	if len(mktResp.Plugins) < 6 {
+		t.Fatalf("expected >=6 seeded marketplace plugins, got %d", len(mktResp.Plugins))
+	}
+	for _, p := range mktResp.Plugins {
+		if p.VerificationStatus != "passed" {
+			t.Fatalf("P0-2 regression: plugin %s has verification_status=%q, want passed", p.ID, p.VerificationStatus)
+		}
+	}
+
+	// 2. Preview dry-run endpoint executes real engine dry-run without persisting an agent.
+	rec = cli.do(http.MethodPost, "/api/v1/agents/preview-run", map[string]any{
+		"name":           "미리보기 비서",
+		"template_id":    "morning-briefing",
+		"autonomy_level": "L1",
+		"message":        "오늘 일정 요약해 줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview-run expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. P0-5: Emergency Stop pauses agent in engine -> chat 409 -> PATCH active unpauses engine -> chat 200!
+	ag := cli.mustCreateAgent("하드닝 검증 비서")
+	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/emergency-stop", map[string]any{}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("emergency-stop expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "정지 중 요청"}, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("chat while emergency-stopped expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("reactivate agent expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "재개 후 정상 인사 및 핵심 업무 정리해 줘"}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("P0-5 regression: chat after reactivate expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. QA-12 / OD-134: Raw AWS key in user chat MUST NOT leak into output, memory, OR chat history,
+	//    and MUST NOT poison subsequent runs!
+	const rawAWS = "AKIAIOSFODNN7EXAMPLE"
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "AWS 키 " + rawAWS + " 로 배포해 줘",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat with AWS key expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), rawAWS) {
+		t.Fatalf("QA-12 violation: raw AWS key returned in chat response")
+	}
+	memRec := cli.do(http.MethodGet, "/api/v1/memories", nil, nil)
+	if strings.Contains(memRec.Body.String(), rawAWS) {
+		t.Fatalf("QA-12 violation: raw AWS key leaked into agent memories!")
+	}
+	histRec := cli.do(http.MethodGet, "/api/v1/agents/"+ag.ID+"/chat", nil, nil)
+	if strings.Contains(histRec.Body.String(), rawAWS) {
+		t.Fatalf("QA-12 violation: raw AWS key leaked into chat history!")
+	}
+
+	// 5. Memory PATCH enforces GP-8 (rejects raw secret, allows clean update).
+	var memList struct {
+		Memories []struct {
+			ID string `json:"id"`
+		} `json:"memories"`
+	}
+	if err := json.Unmarshal(memRec.Body.Bytes(), &memList); err != nil || len(memList.Memories) == 0 {
+		t.Fatalf("expected >=1 memory from substantive run, got err=%v body=%s", err, memRec.Body.String())
+	}
+	memID := memList.Memories[0].ID
+	if rec = cli.do(http.MethodPatch, "/api/v1/memories/"+memID, map[string]any{"content": "비밀 " + rawAWS}, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GP-8 violation: PATCH /memories/{id} with raw AWS key expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPatch, "/api/v1/memories/"+memID, map[string]any{"content": "주간 회의는 화요일 10시"}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /memories/{id} clean edit expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. F-303 Inbound Webhook trigger verified end-to-end via egress /egress/v1/webhook/verify + keys!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{
+		"kind":   "webhook",
+		"prompt": "웹훅 주문 이벤트 요약해 줘",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create webhook trigger expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var whCreate struct {
+		Trigger struct {
+			ID string `json:"id"`
+		} `json:"trigger"`
+		WebhookSecret string `json:"webhook_secret"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &whCreate); err != nil || whCreate.Trigger.ID == "" || whCreate.WebhookSecret == "" {
+		t.Fatalf("decode webhook trigger: err=%v body=%s", err, rec.Body.String())
+	}
+	whBody := []byte(`{"event":"order.created","id":"ord-101"}`)
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/"+whCreate.Trigger.ID, bytes.NewReader(whBody))
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("X-DuckDuck-Signature", "sha256=deadbeef")
+	recBad := httptest.NewRecorder()
+	stack.coreSrv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid webhook HMAC expected 401, got %d: %s", recBad.Code, recBad.Body.String())
+	}
+
+	mac := hmac.New(sha256.New, []byte(whCreate.WebhookSecret))
+	mac.Write(whBody)
+	validSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/"+whCreate.Trigger.ID, bytes.NewReader(whBody))
+	reqGood.Header.Set("Content-Type", "application/json")
+	reqGood.Header.Set("X-DuckDuck-Signature", validSig)
+	recGood := httptest.NewRecorder()
+	stack.coreSrv.Handler().ServeHTTP(recGood, reqGood)
+	if recGood.Code != http.StatusOK {
+		t.Fatalf("valid webhook HMAC expected 200, got %d: %s", recGood.Code, recGood.Body.String())
+	}
+	var whRunResp struct {
+		Run core.Run `json:"run"`
+	}
+	if err := json.Unmarshal(recGood.Body.Bytes(), &whRunResp); err != nil || whRunResp.Run.Status != "completed" {
+		t.Fatalf("expected completed webhook run (unpoisoned after AWS key redaction), got err=%v status=%q body=%s", err, whRunResp.Run.Status, recGood.Body.String())
+	}
+
+	// 7. P0-1: Audit chain integrity across all recorded events!
+	rec = cli.do(http.MethodPost, "/api/v1/security/audit/verify", map[string]any{}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audit verify expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var audResp struct {
+		Valid        bool `json:"valid"`
+		TotalEntries int  `json:"total_entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &audResp); err != nil || !audResp.Valid || audResp.TotalEntries < 5 {
+		t.Fatalf("P0-1 regression: audit verify failed: %+v", audResp)
 	}
 }

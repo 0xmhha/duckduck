@@ -7,14 +7,17 @@ import { ToastBanner, type ToastItem } from "./components/ToastBanner";
 import { TopNav, type TopTab } from "./components/TopNav";
 import {
   api,
+  ApiError,
   BackendUnreachableError,
   normalizeBrainVersion,
+  ReauthCancelledError,
   ReauthRequiredError,
 } from "./lib/api";
 import { AGENT_TEMPLATES, createOfflineDemoBootstrap } from "./lib/demoData";
 import { duckSound } from "./lib/duckSound";
 import type {
   Agent,
+  AgentTrigger,
   Approval,
   ApprovalDecision,
   ApprovalScope,
@@ -23,6 +26,7 @@ import type {
   BootstrapResponse,
   BrainData,
   BrainDiffLine,
+  BrainDiffResponse,
   BrainVersion,
   ChatMessage,
   CompareBatch,
@@ -34,6 +38,7 @@ import type {
   MemoryItem,
   Notification,
   NotifyImportance,
+  PreviewRunResponse,
   Run,
   RuntimeBlock,
   SandboxStatus,
@@ -61,6 +66,14 @@ type RouteView =
   | { screen: "market" }
   | { screen: "security" }
   | { screen: "settings" };
+
+interface ReauthPromptState {
+  reason: string;
+  boundKind?: string;
+  targetId?: string;
+  onVerifyPassword: (password: string) => Promise<void>;
+  onCancel: () => void;
+}
 
 const DEFAULT_SETTINGS: UserSettings = {
   theme: "light",
@@ -136,29 +149,37 @@ export function App() {
   const [auditStatus, setAuditStatus] = useState<AuditStatus>({ valid: true, total_entries: 0 });
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
 
-  // Per-agent brain cache & chat history
+  // Per-agent brain cache, chat history & triggers
   const [brainCache, setBrainCache] = useState<Record<string, { current?: BrainVersion; versions: BrainVersion[] }>>({});
   const [chatByAgent, setChatByAgent] = useState<Record<string, ChatMessage[]>>({});
+  const [triggersByAgent, setTriggersByAgent] = useState<Record<string, AgentTrigger[]>>({});
 
   // Navigation, Toasts, Edge Glow & Step-up Re-auth Modal
   const [route, setRoute] = useState<RouteView>({ screen: "home" });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [edgeGlowActive, setEdgeGlowActive] = useState(false);
-  const [reauthPrompt, setReauthPrompt] = useState<{
-    reason: string;
-    onToken: (token: string) => Promise<void>;
-  } | null>(null);
+  const [reauthPrompt, setReauthPrompt] = useState<ReauthPromptState | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const routeRef = useRef(route);
   routeRef.current = route;
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+  const sseRefreshTimerRef = useRef<number | null>(null);
 
   // Apply theme & reduced motion to document root
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", settings.theme);
     document.documentElement.setAttribute("data-reduced-motion", settings.reduced_motion ? "true" : "false");
   }, [settings.theme, settings.reduced_motion]);
+
+  // Auto-fallback to "home" when on an agent route and all agents are gone
+  useEffect(() => {
+    if (route.screen === "agent" && agents.length === 0) {
+      setRoute({ screen: "home" });
+    }
+  }, [route.screen, agents.length]);
 
   // Register non-flashing 1s warm orange edge glow handler
   const triggerEdgeGlow = useCallback(() => {
@@ -185,6 +206,25 @@ export function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const runWithErrorToast = useCallback(
+    async <T,>(fn: () => Promise<T>, fallbackMessage = "요청을 완료하지 못했어요. 잠시 후 다시 시도해 주세요."): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (err instanceof ReauthCancelledError) {
+          throw err;
+        }
+        pushToast({
+          title: "요청을 완료하지 못했어요",
+          body: err instanceof Error ? err.message : fallbackMessage,
+          importance: "normal",
+        });
+        throw err;
+      }
+    },
+    [pushToast]
+  );
+
   const hydrateFromBootstrap = useCallback((data: BootstrapResponse) => {
     setInitialized(Boolean(data.initialized));
     const hasAuth = data.authenticated !== undefined ? data.authenticated : Boolean(data.user);
@@ -195,7 +235,7 @@ export function App() {
     setSandboxStatus(data.sandbox_status ?? { mode: "container_runc_dev" });
     setAgents(data.agents ?? []);
     setNotifications(data.notifications ?? []);
-    setApprovals(data.pending_approvals ?? []);
+    setApprovals(data.approvals ?? data.pending_approvals ?? []);
     setMarketplace(data.marketplace ?? []);
     setCustomMarkets(data.custom_markets ?? []);
     setGuardEvents(data.guard_events ?? []);
@@ -206,7 +246,7 @@ export function App() {
     if (data.settings) {
       setSettings((prev) => ({ ...prev, ...data.settings }));
     }
-    if (data.runs) {
+    if (Array.isArray(data.runs)) {
       setRuns(data.runs);
     }
 
@@ -228,11 +268,17 @@ export function App() {
       const data = await api.getBootstrap();
       setOfflineDemo(false);
       hydrateFromBootstrap(data);
+      // Avoid redundant /runs and /approvals calls when /bootstrap already returned them
       if (data.initialized && data.user) {
-        const [runsRes, approvalsRes] = await Promise.allSettled([api.listRuns(), api.listApprovals()]);
-        if (runsRes.status === "fulfilled") setRuns(runsRes.value);
-        if (approvalsRes.status === "fulfilled" && approvalsRes.value.length >= (data.pending_approvals?.length ?? 0)) {
-          setApprovals(approvalsRes.value);
+        const needRuns = !Array.isArray(data.runs);
+        const needApprovals = !Array.isArray(data.approvals) && !Array.isArray(data.pending_approvals);
+        if (needRuns || needApprovals) {
+          const [runsRes, approvalsRes] = await Promise.allSettled([
+            needRuns ? api.listRuns() : Promise.resolve(data.runs ?? []),
+            needApprovals ? api.listApprovals() : Promise.resolve(data.approvals ?? data.pending_approvals ?? []),
+          ]);
+          if (needRuns && runsRes.status === "fulfilled") setRuns(runsRes.value);
+          if (needApprovals && approvalsRes.status === "fulfilled") setApprovals(approvalsRes.value);
         }
       }
     } catch (err) {
@@ -247,13 +293,23 @@ export function App() {
     }
   }, [hydrateFromBootstrap]);
 
+  const scheduleDebouncedRefresh = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+    }
+    sseRefreshTimerRef.current = window.setTimeout(() => {
+      sseRefreshTimerRef.current = null;
+      void refreshAll();
+    }, 400);
+  }, [refreshAll]);
+
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
   // Load latest Brain versions when navigating to Brain Studio
   useEffect(() => {
-    if (route.screen !== "agent" || route.subTab !== "brain" || offlineDemo) return;
+    if (route.screen !== "agent" || route.subTab !== "brain" || offlineDemo || !authenticated) return;
     const aid = route.agentId;
     api
       .getBrain(aid)
@@ -261,12 +317,51 @@ export function App() {
         setBrainCache((prev) => ({ ...prev, [aid]: res }));
       })
       .catch(() => undefined);
-  }, [route, offlineDemo]);
+  }, [route, offlineDemo, authenticated]);
 
-  // Real-time SSE subscription (GET /api/v1/events/stream)
+  // Load persisted Chat History when navigating to agent Chat tab
+  useEffect(() => {
+    if (route.screen !== "agent" || route.subTab !== "chat" || offlineDemo || !authenticated) return;
+    const aid = route.agentId;
+    api
+      .getChatHistory(aid)
+      .then((msgs) => {
+        const runMap = new Map(runsRef.current.map((r) => [r.id, r]));
+        const hydrated: ChatMessage[] = msgs.map((m) => {
+          const raw = m as ChatMessage & { run_id?: string };
+          const linkedRun = raw.run ?? (raw.run_id ? runMap.get(raw.run_id) : undefined);
+          return {
+            ...raw,
+            provenance: raw.provenance ?? (raw.role === "user" ? "owner" : "model"),
+            run: linkedRun,
+          };
+        });
+        setChatByAgent((prev) => ({ ...prev, [aid]: hydrated }));
+      })
+      .catch(() => undefined);
+  }, [route, offlineDemo, authenticated]);
+
+  // Load F-302/F-303 Triggers when navigating to Assembly Studio
+  useEffect(() => {
+    if (route.screen !== "agent" || route.subTab !== "assembly" || offlineDemo || !authenticated) return;
+    const aid = route.agentId;
+    api
+      .listTriggers(aid)
+      .then((list) => {
+        setTriggersByAgent((prev) => ({ ...prev, [aid]: list }));
+      })
+      .catch(() => undefined);
+  }, [route, offlineDemo, authenticated]);
+
+  // Real-time SSE subscription (GET /api/v1/events/stream) with 400ms debounced refresh & resync_required support
   useEffect(() => {
     if (!initialized || !authenticated || offlineDemo) return;
-    return api.subscribeEvents((eventType, data) => {
+    const unsub = api.subscribeEvents((eventType, data) => {
+      if (eventType === "resync_required") {
+        scheduleDebouncedRefresh();
+        return;
+      }
+
       const importance = ((data.importance as NotifyImportance) ??
         (eventType === "guard_event" ? "urgent" : "normal")) as NotifyImportance;
       const title = String(data.title ?? data.summary ?? "새 알림이 도착했어요");
@@ -274,9 +369,15 @@ export function App() {
       const currentSettings = settingsRef.current;
       const currentRoute = routeRef.current;
 
+      // Narrow viewingSame so urgent guard_event sounds are NEVER muted while editing Brain or Assembly!
+      const isUrgentGuard = eventType === "guard_event" || importance === "urgent";
       const viewingSame =
-        (eventType === "approval_created" && currentRoute.screen === "approvals") ||
-        (currentRoute.screen === "agent" && currentRoute.agentId === String(data.agent_id ?? ""));
+        !isUrgentGuard &&
+        ((eventType === "approval_created" && currentRoute.screen === "approvals") ||
+          (currentRoute.screen === "agent" &&
+            currentRoute.subTab === "chat" &&
+            Boolean(data.agent_id) &&
+            currentRoute.agentId === String(data.agent_id)));
 
       if (eventType === "notification" || eventType === "approval_created" || eventType === "guard_event") {
         const res = duckSound.notify({
@@ -302,42 +403,72 @@ export function App() {
         });
       }
 
-      void refreshAll();
+      scheduleDebouncedRefresh();
     });
-  }, [initialized, authenticated, offlineDemo, pushToast, refreshAll]);
 
-  // Helper: execute protected action with automatic ReauthModal retry on 403 reauth_required
+    return () => {
+      unsub();
+      if (sseRefreshTimerRef.current !== null) {
+        window.clearTimeout(sseRefreshTimerRef.current);
+        sseRefreshTimerRef.current = null;
+      }
+    };
+  }, [initialized, authenticated, offlineDemo, pushToast, scheduleDebouncedRefresh]);
+
+  // Helper: execute protected action with automatic ReauthModal retry on 403 reauth_required.
+  // Rejects cleanly with ReauthCancelledError on Cancel so caller finally{} always runs without false success!
   async function withReauthRetry<T>(
     action: (reauthToken?: string) => Promise<T>,
-    explicitReason?: string
-  ): Promise<T | undefined> {
-    if (explicitReason) {
-      return new Promise<T | undefined>((resolve) => {
+    opts?: {
+      explicitReason?: string;
+      boundKind?: string;
+      targetId?: string;
+    }
+  ): Promise<T> {
+    const promptForReauth = (reason: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
         setReauthPrompt({
-          reason: explicitReason,
-          onToken: async (token) => {
-            const result = await action(token);
+          reason,
+          boundKind: opts?.boundKind,
+          targetId: opts?.targetId,
+          onCancel: () => {
             setReauthPrompt(null);
-            resolve(result);
+            reject(new ReauthCancelledError());
+          },
+          onVerifyPassword: async (password: string) => {
+            // Verify password first — if password is wrong, throw back to ReauthModal so user can retry.
+            const { reauth_token } = await api.reauth(password, opts?.boundKind, opts?.targetId);
+            try {
+              const result = await action(reauth_token);
+              setReauthPrompt(null);
+              resolve(result);
+            } catch (actionErr) {
+              if (actionErr instanceof ReauthRequiredError) {
+                // Re-auth token mismatched/rejected -> keep modal open with error
+                throw actionErr;
+              }
+              // Non-reauth action failure -> close modal, surface real error toast, reject caller cleanly
+              setReauthPrompt(null);
+              pushToast({
+                title: "요청을 완료하지 못했어요",
+                body: actionErr instanceof Error ? actionErr.message : "잠시 후 다시 시도해 주세요.",
+                importance: "normal",
+              });
+              reject(actionErr);
+            }
           },
         });
       });
+
+    if (opts?.explicitReason) {
+      return promptForReauth(opts.explicitReason);
     }
 
     try {
       return await action();
     } catch (err) {
       if (err instanceof ReauthRequiredError) {
-        return new Promise<T | undefined>((resolve) => {
-          setReauthPrompt({
-            reason: err.reason || err.message,
-            onToken: async (token) => {
-              const result = await action(token);
-              setReauthPrompt(null);
-              resolve(result);
-            },
-          });
-        });
+        return promptForReauth(err.reason || err.message);
       }
       pushToast({
         title: "요청을 완료하지 못했어요",
@@ -375,8 +506,65 @@ export function App() {
     if (!offlineDemo) {
       await api.logout().catch(() => undefined);
     }
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+    }
     setAuthenticated(false);
     setUser(undefined);
+    setWorkspace(undefined);
+    setAgents([]);
+    setNotifications([]);
+    setApprovals([]);
+    setMarketplace([]);
+    setCustomMarkets([]);
+    setGuardEvents([]);
+    setConnections([]);
+    setKnowledge([]);
+    setMemories([]);
+    setRuns([]);
+    setAuditStatus({ valid: true, total_entries: 0 });
+    setSettings(DEFAULT_SETTINGS);
+    setBrainCache({});
+    setChatByAgent({});
+    setTriggersByAgent({});
+    setReauthPrompt(null);
+    setToasts([]);
+    setRoute({ screen: "home" });
+  }
+
+  async function handlePreviewRun(input: {
+    template_id: string;
+    name: string;
+    description: string;
+    autonomy_level: AutonomyLevel;
+    message: string;
+  }): Promise<PreviewRunResponse> {
+    if (offlineDemo) {
+      const now = new Date().toISOString();
+      const reply = `[시험 실행 미리보기] "${input.name}" 에이전트가 "${input.message}" 요청을 기본 가드 3종 안에서 안전하게 시뮬레이션했어요. 바깥으로 아무것도 보내지 않았어요.`;
+      return {
+        reply,
+        output_text: reply,
+        run: {
+          id: `preview-${Date.now()}`,
+          agent_id: "preview",
+          agent_name: input.name,
+          trigger_label: "시험 실행 미리보기",
+          input_text: input.message,
+          output_text: reply,
+          status: "completed",
+          is_test_run: true,
+          started_at: now,
+          steps: [
+            { stage: "intake_guard", title: "들어오는 내용 검사", status: "completed", guard_verdict: "allow", summary: "숨은 지시 없음" },
+            { stage: "think", title: "생각", status: "completed", summary: `${input.autonomy_level} 기준으로 판단 완료` },
+            { stage: "respond_guard", title: "답하기 전 검사", status: "completed", guard_verdict: "allow", summary: "민감정보 없음 확인" },
+          ],
+        },
+      };
+    }
+    return api.previewRun(input);
   }
 
   async function handleCreateAgent(input: {
@@ -429,15 +617,17 @@ export function App() {
       return;
     }
 
-    const created = await api.createAgent(input);
-    await refreshAll();
-    const targetId = created?.id;
-    if (input.template_id === "blank" && targetId) {
-      setRoute({ screen: "agent", agentId: targetId, subTab: "assembly" });
-    } else {
-      setRoute({ screen: "home" });
-    }
-    pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
+    await runWithErrorToast(async () => {
+      const created = await api.createAgent(input);
+      await refreshAll();
+      const targetId = created?.id;
+      if (input.template_id === "blank" && targetId) {
+        setRoute({ screen: "agent", agentId: targetId, subTab: "assembly" });
+      } else {
+        setRoute({ screen: "home" });
+      }
+      pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
+    });
   }
 
   async function handleToggleAgentState(agent: Agent) {
@@ -446,8 +636,29 @@ export function App() {
       setAgents((prev) => prev.map((a) => (a.id === agent.id ? { ...a, state: nextState } : a)));
       return;
     }
-    await api.updateAgent(agent.id, { state: nextState });
-    await refreshAll();
+    try {
+      await api.updateAgent(agent.id, { state: nextState });
+      await refreshAll();
+    } catch (err) {
+      pushToast({
+        title: "에이전트 상태를 바꾸지 못했어요",
+        body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+        importance: "normal",
+      });
+    }
+  }
+
+  async function handleResumeAgent(agent: Agent) {
+    if (offlineDemo) {
+      setAgents((prev) => prev.map((a) => (a.id === agent.id ? { ...a, state: "active" } : a)));
+      pushToast({ title: `"${agent.name}" 에이전트를 다시 켰어요.`, importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.updateAgent(agent.id, { state: "active" });
+      await refreshAll();
+      pushToast({ title: `"${agent.name}" 에이전트를 다시 켰어요.`, importance: "normal" });
+    });
   }
 
   async function handleEmergencyStop(agent: Agent) {
@@ -460,13 +671,21 @@ export function App() {
       });
       return;
     }
-    await api.emergencyStop(agent.id);
-    await refreshAll();
-    pushToast({
-      title: `"${agent.name}" 실행을 즉시 멈췄어요.`,
-      body: "진행 중인 작업이 안전하게 중단되었어요.",
-      importance: "urgent",
-    });
+    try {
+      await api.emergencyStop(agent.id);
+      await refreshAll();
+      pushToast({
+        title: `"${agent.name}" 실행을 즉시 멈췄어요.`,
+        body: "진행 중인 작업이 안전하게 중단되었어요.",
+        importance: "urgent",
+      });
+    } catch (err) {
+      pushToast({
+        title: "즉시 멈춤을 실행하지 못했어요",
+        body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+        importance: "urgent",
+      });
+    }
   }
 
   async function handleDeleteAgent(agentId: string) {
@@ -475,9 +694,11 @@ export function App() {
       pushToast({ title: "에이전트를 삭제했어요.", importance: "normal" });
       return;
     }
-    await api.deleteAgent(agentId);
-    await refreshAll();
-    pushToast({ title: "에이전트를 삭제했어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.deleteAgent(agentId);
+      await refreshAll();
+      pushToast({ title: "에이전트를 삭제했어요.", importance: "normal" });
+    });
   }
 
   async function handleSaveAssembly(agentId: string, blocks: RuntimeBlock[], saveAsCandidate: boolean) {
@@ -485,7 +706,11 @@ export function App() {
       setAgents((prev) =>
         prev.map((a) => {
           if (a.id !== agentId) return a;
-          const nextRevNum = (a.live_revision_number ?? 1) + 1;
+          const maxNum = Math.max(
+            a.live_revision_number ?? 1,
+            ...(a.revisions ?? []).map((r) => r.revision_number)
+          );
+          const nextRevNum = maxNum + 1;
           const nextRevId = `rev-${agentId}-${nextRevNum}`;
           const newRev = {
             id: nextRevId,
@@ -496,13 +721,18 @@ export function App() {
             created_at: new Date().toISOString(),
             summary: saveAsCandidate ? "후보 조립 저장" : "조립 변경 적용",
           };
+          const updatedRevs = (a.revisions ?? []).map((r) => {
+            if (!saveAsCandidate && r.label === "live") return { ...r, label: "archived" };
+            if (saveAsCandidate && r.label === "candidate") return { ...r, label: "archived" };
+            return r;
+          });
           return {
             ...a,
             blocks: saveAsCandidate ? a.blocks : blocks,
             live_revision_id: saveAsCandidate ? a.live_revision_id : nextRevId,
             live_revision_number: saveAsCandidate ? a.live_revision_number : nextRevNum,
             candidate_revision_id: saveAsCandidate ? nextRevId : a.candidate_revision_id,
-            revisions: [newRev, ...(a.revisions ?? [])],
+            revisions: [newRev, ...updatedRevs],
           };
         })
       );
@@ -513,9 +743,16 @@ export function App() {
       return;
     }
 
-    await withReauthRetry(async (reauthToken) => {
-      await api.updateAssembly(agentId, { blocks, save_as_candidate: saveAsCandidate, reauth_token: reauthToken });
-    });
+    await withReauthRetry(
+      async (reauthToken) => {
+        await api.updateAssembly(agentId, {
+          blocks,
+          save_as_candidate: saveAsCandidate,
+          reauth_token: reauthToken,
+        });
+      },
+      { boundKind: "policy_relax", targetId: agentId }
+    );
     await refreshAll();
     pushToast({
       title: saveAsCandidate ? "후보 조립 버전을 저장했어요." : "새 조립 버전을 생성하고 적용했어요.",
@@ -524,19 +761,156 @@ export function App() {
   }
 
   async function handlePromoteRevision(agentId: string, targetRevisionId?: string) {
-    if (!offlineDemo) {
-      await api.promoteRevision(agentId, targetRevisionId);
-      await refreshAll();
+    if (offlineDemo) {
+      setAgents((prev) =>
+        prev.map((a) => {
+          if (a.id !== agentId) return a;
+          const revs = a.revisions ?? [];
+          const target = targetRevisionId
+            ? revs.find((r) => r.id === targetRevisionId)
+            : revs.find((r) => r.id === a.candidate_revision_id || r.label === "candidate");
+          if (!target) return a;
+          const nextRevs = revs.map((r) => {
+            if (r.id === target.id) return { ...r, label: "live" };
+            if (r.label === "live") return { ...r, label: "archived" };
+            return r;
+          });
+          return {
+            ...a,
+            blocks: target.blocks,
+            live_revision_id: target.id,
+            live_revision_number: target.revision_number,
+            candidate_revision_id: a.candidate_revision_id === target.id ? undefined : a.candidate_revision_id,
+            revisions: nextRevs,
+          };
+        })
+      );
+      pushToast({ title: "선택한 조립 버전을 적용 중으로 승격했어요.", importance: "normal" });
+      return;
     }
+
+    await withReauthRetry(
+      async (reauthToken) => {
+        await api.promoteRevision(agentId, targetRevisionId, reauthToken);
+      },
+      { boundKind: "policy_relax", targetId: agentId }
+    );
+    await refreshAll();
     pushToast({ title: "후보 조립을 적용 중으로 승격했어요.", importance: "normal" });
   }
 
   async function handleRollbackRevision(agentId: string, targetRevisionId: string) {
-    if (!offlineDemo) {
-      await api.rollbackRevision(agentId, targetRevisionId);
-      await refreshAll();
+    if (offlineDemo) {
+      setAgents((prev) =>
+        prev.map((a) => {
+          if (a.id !== agentId) return a;
+          const revs = a.revisions ?? [];
+          const target = revs.find((r) => r.id === targetRevisionId);
+          if (!target) return a;
+          const maxNum = Math.max(a.live_revision_number ?? 1, ...revs.map((r) => r.revision_number));
+          const nextNum = maxNum + 1;
+          const nextId = `rev-${agentId}-${nextNum}`;
+          const newRev = {
+            id: nextId,
+            revision_number: nextNum,
+            label: "live",
+            brain_version: a.live_brain_version ?? 1,
+            blocks: target.blocks,
+            created_at: new Date().toISOString(),
+            summary: `r${target.revision_number}로 되돌림`,
+          };
+          const archivedRevs = revs.map((r) => (r.label === "live" ? { ...r, label: "archived" } : r));
+          return {
+            ...a,
+            blocks: target.blocks,
+            live_revision_id: nextId,
+            live_revision_number: nextNum,
+            revisions: [newRev, ...archivedRevs],
+          };
+        })
+      );
+      pushToast({ title: "선택한 조립 버전으로 새 버전을 만들어 되돌렸어요.", importance: "normal" });
+      return;
     }
+
+    await withReauthRetry(
+      async (reauthToken) => {
+        await api.rollbackRevision(agentId, targetRevisionId, reauthToken);
+      },
+      { boundKind: "policy_relax", targetId: agentId }
+    );
+    await refreshAll();
     pushToast({ title: "선택한 조립 버전으로 새 버전을 만들어 되돌렸어요.", importance: "normal" });
+  }
+
+  async function handleCreateTrigger(
+    agentId: string,
+    input: { kind: "schedule" | "webhook"; name?: string; cron_expr?: string; prompt?: string }
+  ): Promise<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }> {
+    if (offlineDemo) {
+      const id = `trig-${Date.now()}`;
+      const isWebhook = input.kind === "webhook";
+      const webhookUrl = isWebhook ? `https://localhost:8080/api/v1/webhooks/${id}` : undefined;
+      const webhookSecret = isWebhook ? `ddwh_${Math.random().toString(16).slice(2)}8f4a21c9` : undefined;
+      const trigger: AgentTrigger = {
+        id,
+        agent_id: agentId,
+        kind: input.kind,
+        name: input.name || (isWebhook ? "인바운드 웹훅" : `예약 (${input.cron_expr ?? ""})`),
+        cron_expr: input.cron_expr,
+        prompt: input.prompt,
+        webhook_url: webhookUrl,
+        enabled: true,
+        created_at: new Date().toISOString(),
+      };
+      setTriggersByAgent((prev) => ({
+        ...prev,
+        [agentId]: [trigger, ...(prev[agentId] ?? [])],
+      }));
+      pushToast({
+        title: isWebhook ? "웹훅 트리거를 생성했어요." : "예약 트리거를 추가했어요.",
+        importance: "normal",
+      });
+      return { trigger, webhook_url: webhookUrl, webhook_secret: webhookSecret };
+    }
+
+    return runWithErrorToast(async () => {
+      const res = await api.createTrigger(agentId, input);
+      const list = await api.listTriggers(agentId).catch(() => null);
+      if (list) {
+        setTriggersByAgent((prev) => ({ ...prev, [agentId]: list }));
+      } else if (res.trigger) {
+        setTriggersByAgent((prev) => ({
+          ...prev,
+          [agentId]: [res.trigger, ...(prev[agentId] ?? [])],
+        }));
+      }
+      pushToast({
+        title: input.kind === "webhook" ? "웹훅 트리거를 생성했어요." : "예약 트리거를 추가했어요.",
+        importance: "normal",
+      });
+      return res;
+    });
+  }
+
+  async function handleDeleteTrigger(agentId: string, triggerId: string) {
+    if (offlineDemo) {
+      setTriggersByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).filter((t) => t.id !== triggerId),
+      }));
+      pushToast({ title: "트리거를 삭제했어요.", importance: "normal" });
+      return;
+    }
+
+    await runWithErrorToast(async () => {
+      await api.deleteTrigger(agentId, triggerId);
+      setTriggersByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).filter((t) => t.id !== triggerId),
+      }));
+      pushToast({ title: "트리거를 삭제했어요.", importance: "normal" });
+    });
   }
 
   async function handleSaveBrain(agentId: string, input: BrainData & { save_as_candidate?: boolean; note?: string }) {
@@ -574,9 +948,12 @@ export function App() {
       return;
     }
 
-    await withReauthRetry(async (reauthToken) => {
-      await api.saveBrain(agentId, { ...input, reauth_token: reauthToken });
-    });
+    await withReauthRetry(
+      async (reauthToken) => {
+        await api.saveBrain(agentId, { ...input, reauth_token: reauthToken });
+      },
+      { boundKind: "policy_relax", targetId: agentId }
+    );
     const refreshedBrain = await api.getBrain(agentId).catch(() => null);
     if (refreshedBrain) {
       setBrainCache((prev) => ({ ...prev, [agentId]: refreshedBrain }));
@@ -607,9 +984,12 @@ export function App() {
       return;
     }
 
-    await withReauthRetry(async (reauthToken) => {
-      await api.rollbackBrain(agentId, { version_number: versionNumber, reauth_token: reauthToken });
-    });
+    await withReauthRetry(
+      async (reauthToken) => {
+        await api.rollbackBrain(agentId, { version_number: versionNumber, reauth_token: reauthToken });
+      },
+      { boundKind: "policy_relax", targetId: agentId }
+    );
     const refreshedBrain = await api.getBrain(agentId).catch(() => null);
     if (refreshedBrain) {
       setBrainCache((prev) => ({ ...prev, [agentId]: refreshedBrain }));
@@ -618,22 +998,38 @@ export function App() {
     pushToast({ title: `v${versionNumber} 내용으로 새 뇌 버전을 만들어 적용했어요.`, importance: "normal" });
   }
 
-  async function handleDiffBrain(agentId: string, fromVer: string, toVer: string): Promise<BrainDiffLine[]> {
+  async function handleDiffBrain(
+    agentId: string,
+    fromVer: string,
+    toVer: string
+  ): Promise<BrainDiffResponse> {
     const versions = brainCache[agentId]?.versions ?? [];
     const fromNum = Number(fromVer.replace(/^v/i, ""));
     const toNum = Number(toVer.replace(/^v/i, ""));
 
     if (!offlineDemo) {
       try {
-        const res = await api.diffBrain(agentId, fromVer, toVer);
-        if (res.lines.length > 0) return res.lines;
-      } catch {
-        // fall through to local diff
+        return await api.diffBrain(agentId, fromVer, toVer);
+      } catch (err) {
+        // NEVER swallow 409 brain_integrity_failed or any real API error — rethrow so BrainEditorScreen shows red tamper alert!
+        if (err instanceof ApiError && (err.status === 409 || err.code === "brain_integrity_failed")) {
+          throw err;
+        }
+        if (!(err instanceof BackendUnreachableError)) {
+          throw err;
+        }
       }
     }
+
     const vFrom = versions.find((v) => v.version_number === fromNum);
     const vTo = versions.find((v) => v.version_number === toNum);
-    return computeLocalBrainDiff(vFrom, vTo);
+    return {
+      from_version: fromVer,
+      to_version: toVer,
+      from_hash: vFrom?.sha256 ?? vFrom?.hash,
+      to_hash: vTo?.sha256 ?? vTo?.hash,
+      lines: computeLocalBrainDiff(vFrom, vTo),
+    };
   }
 
   async function handleSendChat(agentId: string, message: string, isTestRun: boolean) {
@@ -692,22 +1088,36 @@ export function App() {
       return;
     }
 
-    const res = await api.chat(agentId, { message, is_test_run: isTestRun });
-    const runObj = (res.run ?? res) as unknown as Run;
-    const replyText = String(
-      res.reply ?? res.response ?? res.output_text ?? runObj.output_text ?? "실행을 마쳤어요."
-    );
-    const replyMsg: ChatMessage = {
-      id: `m-a-${Date.now()}`,
-      role: "assistant",
-      content: replyText,
-      provenance: "model",
-      timestamp: new Date().toISOString(),
-      run: runObj && Array.isArray(runObj.steps) ? runObj : undefined,
-      is_test_run: isTestRun,
-    };
-    setChatByAgent((prev) => ({ ...prev, [agentId]: [...(prev[agentId] ?? []), replyMsg] }));
-    await refreshAll();
+    try {
+      const res = await api.chat(agentId, { message, is_test_run: isTestRun });
+      const runObj = (res.run ?? res) as unknown as Run;
+      const replyText = String(
+        res.reply ?? res.response ?? res.output_text ?? runObj.output_text ?? "실행을 마쳤어요."
+      );
+      const replyMsg: ChatMessage = {
+        id: `m-a-${Date.now()}`,
+        role: "assistant",
+        content: replyText,
+        provenance: "model",
+        timestamp: new Date().toISOString(),
+        run: runObj && Array.isArray(runObj.steps) ? runObj : undefined,
+        is_test_run: isTestRun,
+      };
+      setChatByAgent((prev) => ({ ...prev, [agentId]: [...(prev[agentId] ?? []), replyMsg] }));
+      await refreshAll();
+    } catch (err) {
+      // Remove optimistic message on send failure so user can cleanly retry without duplicates
+      setChatByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).filter((m) => m.id !== userMsg.id),
+      }));
+      pushToast({
+        title: "메시지를 보내지 못했어요",
+        body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+        importance: "normal",
+      });
+      throw err;
+    }
   }
 
   async function handleTestRunFromAssembly(agentId: string, message: string): Promise<{ output: string }> {
@@ -716,10 +1126,12 @@ export function App() {
         output: `**[시험 실행 결과]** "${message}" 요청에 대해 9단계 파이프라인을 바깥 영향 없이 점검했어요. 기본 가드 3종 모두 통과했어요.`,
       };
     }
-    const res = await api.chat(agentId, { message, is_test_run: true });
-    return {
-      output: String(res.reply ?? res.response ?? res.output_text ?? "시험 실행을 마쳤어요."),
-    };
+    return runWithErrorToast(async () => {
+      const res = await api.chat(agentId, { message, is_test_run: true });
+      return {
+        output: String(res.reply ?? res.response ?? res.output_text ?? "시험 실행을 마쳤어요."),
+      };
+    });
   }
 
   async function handleCompare(
@@ -737,7 +1149,9 @@ export function App() {
         revealed: false,
       };
     }
-    return api.compare(agentId, { input_text: inputText, revision_a_id: revA, revision_b_id: revB });
+    return runWithErrorToast(() =>
+      api.compare(agentId, { input_text: inputText, revision_a_id: revA, revision_b_id: revB })
+    );
   }
 
   async function handlePickCompareWinner(
@@ -746,6 +1160,9 @@ export function App() {
     winner: "A" | "B"
   ): Promise<CompareBatch> {
     if (offlineDemo) {
+      const targetAgent = agents.find((a) => a.id === agentId);
+      const rev0 = targetAgent?.revisions?.[0];
+      const rev1 = targetAgent?.revisions?.[1];
       return {
         batch_id: batchId,
         input_text: "",
@@ -753,41 +1170,134 @@ export function App() {
         output_b: `오늘 도착한 메일을 분석해 본 결과, 거래처 계약 확인 요청과 주간 회의 시간 변경 안내 두 건이 가장 중요해 보여요.`,
         winner,
         revealed: true,
-        metrics_a: { revision_id: "live", revision_label: "현재 적용 조립", latency_ms: 410, tokens: 86, guard_verdict: "통과" },
-        metrics_b: { revision_id: "candidate", revision_label: "비교 조립", latency_ms: 540, tokens: 124, guard_verdict: "통과" },
+        metrics_a: {
+          revision_id: rev0?.id ?? "live",
+          revision_label: rev0 ? `r${rev0.revision_number} (${rev0.label ?? "live"})` : "현재 적용 조립",
+          latency_ms: 410,
+          tokens: 86,
+          guard_verdict: "통과",
+        },
+        metrics_b: {
+          revision_id: rev1?.id ?? "candidate",
+          revision_label: rev1 ? `r${rev1.revision_number} (${rev1.label ?? "이전"})` : "비교 조립",
+          latency_ms: 540,
+          tokens: 124,
+          guard_verdict: "통과",
+        },
       };
     }
-    return api.pickCompareWinner(agentId, batchId, winner);
+    return runWithErrorToast(() => api.pickCompareWinner(agentId, batchId, winner));
   }
 
   async function handleDecideApproval(
     approvalId: string,
     decision: ApprovalDecision,
-    scope: ApprovalScope
+    scope: ApprovalScope,
+    editedText?: string
   ) {
+    const existingAppr = approvals.find((a) => a.id === approvalId);
     if (offlineDemo) {
       const nextStatus =
         decision === "approve"
           ? "approved"
           : decision === "mask_and_send"
             ? "masked_and_sent"
-            : decision === "cancel"
-              ? "cancelled"
-              : "rejected";
+            : decision === "edit"
+              ? "edited_and_sent"
+              : decision === "cancel"
+                ? "cancelled"
+                : "rejected";
+      const decidedAt = new Date().toISOString();
       setApprovals((prev) =>
         prev.map((a) =>
           a.id === approvalId
-            ? { ...a, status: nextStatus, decided_scope: scope, decided_at: new Date().toISOString() }
+            ? { ...a, status: nextStatus, decided_scope: scope, decided_at: decidedAt }
             : a
         )
       );
+      const resumedOutput =
+        decision === "approve"
+          ? "승인하신 작업을 안전하게 마쳤어요."
+          : decision === "mask_and_send"
+            ? "민감정보를 가린 내용으로 안전하게 보냈어요."
+            : decision === "edit"
+              ? `직접 고쳐 주신 내용으로 안전하게 보냈어요:\n\n${editedText ?? ""}`
+              : decision === "cancel"
+                ? "요청에 따라 바깥으로 보내지 않고 멈췄어요."
+                : "요청에 따라 해당 행동을 거절했어요.";
+      if (existingAppr?.run_id) {
+        setRuns((prev) =>
+          prev.map((r) =>
+            r.id === existingAppr.run_id
+              ? {
+                  ...r,
+                  status:
+                    decision === "approve" || decision === "mask_and_send" || decision === "edit"
+                      ? "completed"
+                      : "cancelled",
+                  output_text: resumedOutput,
+                  pending_approval_id: undefined,
+                  finished_at: decidedAt,
+                }
+              : r
+          )
+        );
+      }
+      if (existingAppr?.agent_id) {
+        setChatByAgent((prev) => ({
+          ...prev,
+          [existingAppr.agent_id]: [
+            ...(prev[existingAppr.agent_id] ?? []),
+            {
+              id: `m-appr-${Date.now()}`,
+              role: "assistant",
+              content: resumedOutput,
+              provenance: "model",
+              timestamp: decidedAt,
+              approval_id: approvalId,
+            },
+          ],
+        }));
+      }
       pushToast({ title: "승인 결정을 안전하게 반영했어요.", importance: "normal" });
       return;
     }
 
-    await withReauthRetry(async (reauthToken) => {
-      await api.decideApproval(approvalId, { decision, scope, reauth_token: reauthToken });
-    });
+    const res = await withReauthRetry(
+      async (reauthToken) =>
+        api.decideApproval(approvalId, {
+          decision,
+          scope,
+          edited_text: editedText,
+          reauth_token: reauthToken,
+        }),
+      { boundKind: "site_grant", targetId: approvalId }
+    );
+
+    // Update chat thread with resumed run.output_text after inline approval
+    let resumedRun = res?.run;
+    const targetAgentId = resumedRun?.agent_id ?? res?.approval?.agent_id ?? existingAppr?.agent_id;
+    const targetRunId = resumedRun?.id ?? res?.approval?.run_id ?? existingAppr?.run_id;
+
+    if (!resumedRun && targetRunId) {
+      resumedRun = await api.getRun(targetRunId).catch(() => undefined);
+    }
+    if (targetAgentId && resumedRun?.output_text) {
+      const resumedMsg: ChatMessage = {
+        id: `m-resumed-${resumedRun.id}-${Date.now()}`,
+        role: "assistant",
+        content: resumedRun.output_text,
+        provenance: "model",
+        timestamp: resumedRun.finished_at ?? new Date().toISOString(),
+        run: resumedRun,
+        approval_id: approvalId,
+      };
+      setChatByAgent((prev) => ({
+        ...prev,
+        [targetAgentId]: [...(prev[targetAgentId] ?? []), resumedMsg],
+      }));
+    }
+
     await refreshAll();
     pushToast({ title: "승인 결정을 안전하게 반영했어요.", importance: "normal" });
   }
@@ -795,27 +1305,42 @@ export function App() {
   async function handleInstallPlugin(pluginId: string, agentId: string) {
     if (offlineDemo) {
       setMarketplace((prev) =>
-        prev.map((p) => (p.id === pluginId ? { ...p, installed: true } : p))
+        prev.map((p) => {
+          if (p.id !== pluginId) return p;
+          const existing = p.installed_agent_ids ?? [];
+          const nextIds = existing.includes(agentId) ? existing : [...existing, agentId];
+          return { ...p, installed: true, installed_agent_ids: nextIds };
+        })
       );
       pushToast({ title: "플러그인을 설치했어요. 조립 화면 블록 서랍에서 꽂을 수 있어요.", importance: "normal" });
       return;
     }
-    await api.installPlugin({ plugin_id: pluginId, agent_id: agentId, consented: true });
-    await refreshAll();
-    pushToast({ title: "플러그인을 설치했어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.installPlugin({ plugin_id: pluginId, agent_id: agentId, consented: true });
+      await refreshAll();
+      pushToast({ title: "플러그인을 설치했어요.", importance: "normal" });
+    });
   }
 
   async function handleUninstallPlugin(pluginId: string) {
     if (offlineDemo) {
       setMarketplace((prev) =>
-        prev.map((p) => (p.id === pluginId ? { ...p, installed: false } : p))
+        prev.map((p) => (p.id === pluginId ? { ...p, installed: false, installed_agent_ids: [] } : p))
       );
       pushToast({ title: "플러그인을 제거했어요.", importance: "normal" });
       return;
     }
-    await api.uninstallPlugin({ plugin_id: pluginId });
-    await refreshAll();
-    pushToast({ title: "플러그인을 제거했어요.", importance: "normal" });
+    try {
+      await api.uninstallPlugin({ plugin_id: pluginId });
+      await refreshAll();
+      pushToast({ title: "플러그인을 제거했어요.", importance: "normal" });
+    } catch (err) {
+      pushToast({
+        title: "플러그인을 제거하지 못했어요",
+        body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+        importance: "normal",
+      });
+    }
   }
 
   async function handleRatePlugin(pluginId: string, score: number, review: string) {
@@ -826,7 +1351,10 @@ export function App() {
             ? {
                 ...p,
                 rating_count: p.rating_count + 1,
-                reviews: [{ author: user?.display_name || "나", score, review, created_at: new Date().toISOString() }, ...(p.reviews ?? [])],
+                reviews: [
+                  { author: user?.display_name || "나", score, review, created_at: new Date().toISOString() },
+                  ...(p.reviews ?? []),
+                ],
               }
             : p
         )
@@ -834,9 +1362,11 @@ export function App() {
       pushToast({ title: "평가를 남겼어요.", importance: "normal" });
       return;
     }
-    await api.ratePlugin({ plugin_id: pluginId, score, review });
-    await refreshAll();
-    pushToast({ title: "평가를 남겼어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.ratePlugin({ plugin_id: pluginId, score, review });
+      await refreshAll();
+      pushToast({ title: "평가를 남겼어요.", importance: "normal" });
+    });
   }
 
   async function handleAddCustomMarket(input: { name: string; url: string; public_key_hex: string }) {
@@ -848,11 +1378,39 @@ export function App() {
       pushToast({ title: `"${input.name}" 커스텀 마켓을 추가했어요.`, importance: "normal" });
       return;
     }
-    await withReauthRetry(async (token) => {
-      await api.addCustomMarket({ ...input, reauth_token: token || "" });
-    }, `커스텀 마켓 "${input.name}"의 공개키를 신뢰 목록에 등록하려면 본인 재확인이 필요해요.`);
+    await withReauthRetry(
+      async (token) => {
+        await api.addCustomMarket({ ...input, reauth_token: token || "" });
+      },
+      {
+        explicitReason: `커스텀 마켓 "${input.name}"의 공개키를 신뢰 목록에 등록하려면 본인 재확인이 필요해요.`,
+        boundKind: "custom_market_add",
+        targetId: input.name,
+      }
+    );
     await refreshAll();
     pushToast({ title: `"${input.name}" 커스텀 마켓을 추가했어요.`, importance: "normal" });
+  }
+
+  async function handleDeleteCustomMarket(market: CustomMarket) {
+    if (offlineDemo) {
+      setCustomMarkets((prev) => prev.filter((cm) => cm.id !== market.id && cm.name !== market.name));
+      pushToast({ title: `"${market.name}" 커스텀 마켓을 제거했어요.`, importance: "normal" });
+      return;
+    }
+    const target = market.id || market.name;
+    await withReauthRetry(
+      async (token) => {
+        await api.removeCustomMarket(target, token || "");
+      },
+      {
+        explicitReason: `커스텀 마켓 "${market.name}"을 신뢰 목록에서 제거하려면 본인 재확인이 필요해요.`,
+        boundKind: "custom_market_remove",
+        targetId: target,
+      }
+    );
+    await refreshAll();
+    pushToast({ title: `"${market.name}" 커스텀 마켓을 제거했어요.`, importance: "normal" });
   }
 
   async function handleVerifyAudit(): Promise<AuditStatus> {
@@ -866,13 +1424,15 @@ export function App() {
       pushToast({ title: `감사 해시 사슬 ${next.total_entries}건 무결성 검증을 통과했어요.`, importance: "normal" });
       return next;
     }
-    const res = await api.verifyAuditChain();
-    setAuditStatus(res);
-    pushToast({
-      title: res.valid ? "감사 해시 사슬 무결성 검증을 통과했어요." : "감사 해시 사슬 검증에서 이상이 발견됐어요!",
-      importance: res.valid ? "normal" : "urgent",
+    return runWithErrorToast(async () => {
+      const res = await api.verifyAuditChain();
+      setAuditStatus(res);
+      pushToast({
+        title: res.valid ? "감사 해시 사슬 무결성 검증을 통과했어요." : "감사 해시 사슬 검증에서 이상이 발견됐어요!",
+        importance: res.valid ? "normal" : "urgent",
+      });
+      return res;
     });
-    return res;
   }
 
   async function handleAddConnection(input: {
@@ -883,15 +1443,24 @@ export function App() {
   }) {
     if (offlineDemo) {
       setConnections((prev) => [
-        { id: `conn-${Date.now()}`, service_name: input.service_name, host: input.host, scope: input.scope, status: "connected", created_at: new Date().toISOString() },
+        {
+          id: `conn-${Date.now()}`,
+          service_name: input.service_name,
+          host: input.host,
+          scope: input.scope,
+          status: "connected",
+          created_at: new Date().toISOString(),
+        },
         ...prev,
       ]);
       pushToast({ title: `"${input.service_name}" 연결을 안전하게 저장했어요.`, importance: "normal" });
       return;
     }
-    await api.addConnection(input);
-    await refreshAll();
-    pushToast({ title: `"${input.service_name}" 연결을 안전하게 저장했어요.`, importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.addConnection(input);
+      await refreshAll();
+      pushToast({ title: `"${input.service_name}" 연결을 안전하게 저장했어요.`, importance: "normal" });
+    });
   }
 
   async function handleDeleteConnection(connectionId: string, deleteMemories: boolean) {
@@ -900,9 +1469,11 @@ export function App() {
       pushToast({ title: "외부 계정 연결을 끊었어요.", importance: "normal" });
       return;
     }
-    await api.deleteConnection(connectionId, deleteMemories);
-    await refreshAll();
-    pushToast({ title: "외부 계정 연결을 끊었어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.deleteConnection(connectionId, deleteMemories);
+      await refreshAll();
+      pushToast({ title: "외부 계정 연결을 끊었어요.", importance: "normal" });
+    });
   }
 
   async function handleUploadKnowledge(input: { filename: string; content: string }) {
@@ -921,9 +1492,11 @@ export function App() {
       pushToast({ title: `"${input.filename}" 자료를 올렸어요 (출처: external).`, importance: "normal" });
       return;
     }
-    await api.uploadKnowledge(input);
-    await refreshAll();
-    pushToast({ title: `"${input.filename}" 자료를 올렸어요.`, importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.uploadKnowledge(input);
+      await refreshAll();
+      pushToast({ title: `"${input.filename}" 자료를 올렸어요.`, importance: "normal" });
+    });
   }
 
   async function handleDeleteKnowledge(docId: string) {
@@ -932,9 +1505,24 @@ export function App() {
       pushToast({ title: "자료와 색인을 즉시 완전히 삭제했어요.", importance: "normal" });
       return;
     }
-    await api.deleteKnowledge(docId);
-    await refreshAll();
-    pushToast({ title: "자료와 색인을 즉시 완전히 삭제했어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.deleteKnowledge(docId);
+      await refreshAll();
+      pushToast({ title: "자료와 색인을 즉시 완전히 삭제했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleUpdateMemory(memoryId: string, content: string) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.map((m) => (m.id === memoryId ? { ...m, content } : m)));
+      pushToast({ title: "기억 내용을 수정했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.updateMemory(memoryId, content);
+      await refreshAll();
+      pushToast({ title: "기억 내용을 수정했어요.", importance: "normal" });
+    });
   }
 
   async function handleDeleteMemory(memoryId: string) {
@@ -943,35 +1531,71 @@ export function App() {
       pushToast({ title: "선택한 기억을 즉시 잊었어요.", importance: "normal" });
       return;
     }
-    await api.deleteMemory(memoryId);
-    await refreshAll();
-    pushToast({ title: "선택한 기억을 즉시 잊었어요.", importance: "normal" });
+    await runWithErrorToast(async () => {
+      await api.deleteMemory(memoryId);
+      await refreshAll();
+      pushToast({ title: "선택한 기억을 즉시 잊었어요.", importance: "normal" });
+    });
   }
 
   async function handleMarkAllRead() {
+    const prevNotifications = notifications;
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     if (!offlineDemo) {
-      await api.markAllNotificationsRead().catch(() => undefined);
+      try {
+        await api.markAllNotificationsRead();
+      } catch (err) {
+        setNotifications(prevNotifications);
+        pushToast({
+          title: "알림 읽음 처리를 완료하지 못했어요",
+          body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+          importance: "normal",
+        });
+      }
     }
   }
 
   async function handleUpdateSettings(next: UserSettings) {
+    const prevSettings = settings;
     setSettings(next);
     if (!offlineDemo) {
-      await api.updateSettings({
-        theme: next.theme,
-        sound_enabled: next.sound_enabled,
-        quiet_hours_enabled: next.quiet_hours_enabled,
-        quiet_start: next.quiet_start,
-        quiet_end: next.quiet_end,
-      });
+      try {
+        await api.updateSettings({
+          theme: next.theme,
+          sound_enabled: next.sound_enabled,
+          quiet_hours_enabled: next.quiet_hours_enabled,
+          quiet_start: next.quiet_start,
+          quiet_end: next.quiet_end,
+          allow_urgent_in_quiet_hours: Boolean(next.allow_urgent_in_quiet_hours),
+          edge_glow_enabled: Boolean(next.edge_glow_enabled),
+          reduced_motion: Boolean(next.reduced_motion),
+        });
+      } catch (err) {
+        setSettings(prevSettings);
+        pushToast({
+          title: "설정을 저장하지 못했어요",
+          body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+          importance: "normal",
+        });
+        throw err;
+      }
     }
     pushToast({ title: "설정을 저장했어요.", importance: "low" });
   }
 
   function handleToggleThemeQuick() {
     const next: UserSettings = { ...settings, theme: settings.theme === "light" ? "dark" : "light" };
-    void handleUpdateSettings(next);
+    void handleUpdateSettings(next).catch(() => undefined);
+  }
+
+  function handleOpenInbox() {
+    setRoute({ screen: "home" });
+    window.setTimeout(() => {
+      const el = document.getElementById("inbox-heading");
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth" });
+      }
+    }, 50);
   }
 
   // ---- Render Gates ----
@@ -1019,6 +1643,7 @@ export function App() {
       <TopNav
         activeTab={activeTopTab}
         onNavigate={(tab) => setRoute({ screen: tab })}
+        onOpenInbox={handleOpenInbox}
         pendingApprovalCount={pendingApprovalCount}
         unreadNotificationCount={unreadNotificationCount}
         theme={settings.theme}
@@ -1056,6 +1681,7 @@ export function App() {
           <CreateAgentWizard
             onCancel={() => setRoute({ screen: "home" })}
             onCreate={handleCreateAgent}
+            onPreviewRun={handlePreviewRun}
           />
         )}
 
@@ -1063,6 +1689,8 @@ export function App() {
           <AssemblyScreen
             agent={activeAgent}
             marketplace={marketplace}
+            connections={connections}
+            triggers={triggersByAgent[activeAgent.id] ?? []}
             onSwitchSubTab={(subTab) =>
               subTab === "activity"
                 ? setRoute({ screen: "activity", agentFilter: activeAgent.id })
@@ -1079,6 +1707,8 @@ export function App() {
             onPickCompareWinner={(batchId, winner) =>
               handlePickCompareWinner(activeAgent.id, batchId, winner)
             }
+            onCreateTrigger={(input) => handleCreateTrigger(activeAgent.id, input)}
+            onDeleteTrigger={(triggerId) => handleDeleteTrigger(activeAgent.id, triggerId)}
           />
         )}
 
@@ -1118,6 +1748,7 @@ export function App() {
             onSendMessage={(msg, isTest) => handleSendChat(activeAgent.id, msg, isTest)}
             onUploadAttachment={(filename, content) => handleUploadKnowledge({ filename, content })}
             onDecideApproval={handleDecideApproval}
+            onResumeAgent={handleResumeAgent}
           />
         )}
 
@@ -1146,6 +1777,7 @@ export function App() {
             onUninstallPlugin={handleUninstallPlugin}
             onRatePlugin={handleRatePlugin}
             onAddCustomMarket={handleAddCustomMarket}
+            onRemoveCustomMarket={handleDeleteCustomMarket}
           />
         )}
 
@@ -1162,6 +1794,7 @@ export function App() {
             onDeleteConnection={handleDeleteConnection}
             onUploadKnowledge={handleUploadKnowledge}
             onDeleteKnowledge={handleDeleteKnowledge}
+            onUpdateMemory={handleUpdateMemory}
             onDeleteMemory={handleDeleteMemory}
           />
         )}
@@ -1182,10 +1815,10 @@ export function App() {
       <ReauthModal
         open={Boolean(reauthPrompt)}
         reason={reauthPrompt?.reason ?? ""}
-        onCancel={() => setReauthPrompt(null)}
+        onCancel={() => reauthPrompt?.onCancel()}
         onVerifyPassword={async (password) => {
-          const { reauth_token } = await api.reauth(password);
-          await reauthPrompt?.onToken(reauth_token);
+          if (!reauthPrompt) return;
+          await reauthPrompt.onVerifyPassword(password);
         }}
       />
     </>
