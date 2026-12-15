@@ -1076,6 +1076,13 @@ func (s *Service) SetRevocationFetchedAt(t time.Time) {
 	s.revocationFetchedAt = t
 }
 
+// RefreshRevocationTimestamp records a fresh local revocation feed check (F-610 / QA-13).
+func (s *Service) RefreshRevocationTimestamp() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revocationFetchedAt = s.clock().UTC()
+}
+
 // CheckPluginExecution implements F-610 / internal /internal/v1/plugin/check for engine CP-27 (QA-13, OD-140, OD-145).
 func (s *Service) CheckPluginExecution(req rpc.PluginCheckReq) rpc.PluginCheckResp {
 	s.mu.RLock()

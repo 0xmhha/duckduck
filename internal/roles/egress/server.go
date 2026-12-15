@@ -164,6 +164,8 @@ func NewServer(cfg Config) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/egress/v1/model/call", serviceauth.RequireCaller(cfg.Identity, "model.call", http.HandlerFunc(s.handleModelCall)))
+	mux.Handle("/egress/v1/model/terms", serviceauth.RequireCaller(cfg.Identity, "model.terms_sync", http.HandlerFunc(s.handleModelTermsSync)))
+	mux.Handle("/egress/v1/model/test", serviceauth.RequireCaller(cfg.Identity, "model.test", http.HandlerFunc(s.handleModelTest)))
 	mux.Handle("/egress/v1/http/proxy", serviceauth.RequireCaller(cfg.Identity, "http.proxy", http.HandlerFunc(s.handleHTTPProxy)))
 	mux.Handle("/egress/v1/webhook/verify", serviceauth.RequireCaller(cfg.Identity, "webhook.verify", http.HandlerFunc(s.handleWebhookVerify)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -485,6 +487,75 @@ func (s *Server) handleModelCall(w http.ResponseWriter, r *http.Request) {
 			errors.Is(err, models.ErrInsecureEndpoint):
 			status = http.StatusBadRequest
 		case errors.Is(err, models.ErrSecretReleaseFailed):
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleModelTermsSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.ModelProviderTermsSyncReq
+	if err := decodeJSON(r.Body, 256<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	prov := strings.ToLower(strings.TrimSpace(req.Provider))
+	if prov == "" {
+		http.Error(w, "provider is required", http.StatusBadRequest)
+		return
+	}
+	if !req.Active {
+		if prov != models.ProviderLocalMock {
+			s.models.Terms().Revoke(prov)
+		}
+		writeJSON(w, http.StatusOK, rpc.ModelProviderTermsSyncResp{Provider: prov, Active: false})
+		return
+	}
+	maxGrade := strings.TrimSpace(req.AllowedMaxGrade)
+	if maxGrade == "" {
+		maxGrade = "D-C3"
+	}
+	terms := models.ProviderTerms{
+		Provider:          prov,
+		ZeroDataRetention: req.ZeroDataRetention,
+		NoTraining:        req.NoTraining,
+		RetentionPolicy:   strings.TrimSpace(req.RetentionPolicy),
+		Region:            strings.TrimSpace(req.Region),
+		EvidenceURL:       strings.TrimSpace(req.EvidenceURL),
+		ConfirmedBy:       strings.TrimSpace(req.ConfirmedBy),
+		AllowedMaxGrade:   maxGrade,
+		ApprovedAt:        req.ConfirmedAt,
+		ExpiresAt:         req.ExpiresAt,
+		Active:            true,
+	}
+	if err := models.ValidateStrictD85Terms(terms); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.models.Terms().Register(terms)
+	writeJSON(w, http.StatusOK, rpc.ModelProviderTermsSyncResp{Provider: prov, Active: true})
+}
+
+func (s *Server) handleModelTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.ModelProviderTestReq
+	if err := decodeJSON(r.Body, 256<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp, err := s.models.TestConnection(r.Context(), req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, models.ErrSecretReleaseFailed) {
 			status = http.StatusForbidden
 		}
 		http.Error(w, err.Error(), status)

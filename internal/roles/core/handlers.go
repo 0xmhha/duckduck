@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -194,6 +196,27 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case path == "/marketplace/rate" && r.Method == http.MethodPost:
 		s.handleRatePlugin(w, r, ra)
 		return
+	case path == "/marketplace/revoke" && r.Method == http.MethodPost:
+		s.handleRevokePlugin(w, r, ra)
+		return
+
+	// Model Providers (F-814, D-85, SR-25/SR-27)
+	case path == "/model-providers" && r.Method == http.MethodGet:
+		s.handleListModelProviders(w, r, ra)
+		return
+	case path == "/model-providers" && r.Method == http.MethodPost:
+		s.handleCreateModelProvider(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/model-providers/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost:
+		mpID := strings.TrimSuffix(strings.TrimPrefix(path, "/model-providers/"), "/test")
+		s.handleTestModelProvider(w, r, ra, mpID)
+		return
+	case strings.HasPrefix(path, "/model-providers/") && r.Method == http.MethodPatch:
+		s.handleUpdateModelProvider(w, r, ra, strings.TrimPrefix(path, "/model-providers/"))
+		return
+	case strings.HasPrefix(path, "/model-providers/") && r.Method == http.MethodDelete:
+		s.handleDeleteModelProvider(w, r, ra, strings.TrimPrefix(path, "/model-providers/"))
+		return
 
 	// Security Center & Audit Verify (CP-10)
 	case path == "/security/overview" && r.Method == http.MethodGet:
@@ -302,6 +325,8 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		s.handlePickCompareWinner(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "emergency-stop" && r.Method == http.MethodPost:
 		s.handleEmergencyStop(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "unpause" && r.Method == http.MethodPost:
+		s.handleUnpauseAgent(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "triggers" && r.Method == http.MethodGet:
 		s.handleListTriggers(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "triggers" && r.Method == http.MethodPost:
@@ -398,6 +423,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			CustomMarkets:    []CustomMarketDTO{},
 			GuardEvents:      []GuardEventDTO{},
 			Connections:      []*Connection{},
+			ModelProviders:   []*ModelProvider{},
 			Knowledge:        []KnowledgeDocDTO{},
 			Memories:         []MemoryItemDTO{},
 			AuditStatus:      AuditStatusDTO{Valid: true, TotalEntries: 0},
@@ -420,6 +446,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			CustomMarkets:    []CustomMarketDTO{},
 			GuardEvents:      []GuardEventDTO{},
 			Connections:      []*Connection{},
+			ModelProviders:   []*ModelProvider{},
 			Knowledge:        []KnowledgeDocDTO{},
 			Memories:         []MemoryItemDTO{},
 			AuditStatus:      AuditStatusDTO{Valid: true, TotalEntries: 0},
@@ -440,11 +467,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Email         string `json:"email"`
-		Password      string `json:"password"`
-		DisplayName   string `json:"display_name"`
-		WorkspaceName string `json:"workspace_name"`
-		PreviewAck    bool   `json:"preview_ack"`
+		Email         string                    `json:"email"`
+		Password      string                    `json:"password"`
+		DisplayName   string                    `json:"display_name"`
+		WorkspaceName string                    `json:"workspace_name"`
+		PreviewAck    bool                      `json:"preview_ack"`
+		ModelProvider *createModelProviderInput `json:"model_provider,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -461,6 +489,40 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if alreadyInit {
 		writeError(w, http.StatusConflict, "already_initialized", "이미 초기 설정이 완료되었어요.")
 		return
+	}
+
+	// Pre-validate optional F-824 #4 model provider config before committing installation setup.
+	if req.ModelProvider != nil && strings.TrimSpace(req.ModelProvider.Provider) != "" && strings.ToLower(strings.TrimSpace(req.ModelProvider.Provider)) != "local_mock" {
+		provType := strings.ToLower(strings.TrimSpace(req.ModelProvider.Provider))
+		if _, _, epErr := extractProviderHost(provType, req.ModelProvider.EndpointURL); epErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_endpoint", epErr.Error())
+			return
+		}
+		if strings.TrimSpace(req.ModelProvider.APIKey) == "" {
+			writeError(w, http.StatusBadRequest, "api_key_required", "외부 모델 제공자는 API 키를 입력해야 해요.")
+			return
+		}
+		kind := strings.ToLower(strings.TrimSpace(req.ModelProvider.Kind))
+		if kind == "" {
+			kind = "llm"
+		}
+		now := s.clock().UTC()
+		probeMP := &ModelProvider{
+			Provider:          provType,
+			Kind:              kind,
+			ZeroDataRetention: req.ModelProvider.ZeroDataRetention,
+			NoTraining:        req.ModelProvider.NoTraining,
+			RetentionPolicy:   strings.TrimSpace(req.ModelProvider.RetentionPolicy),
+			Region:            strings.TrimSpace(req.ModelProvider.Region),
+			EvidenceURL:       strings.TrimSpace(req.ModelProvider.EvidenceURL),
+			AllowedMaxGrade:   strings.TrimSpace(req.ModelProvider.AllowedMaxGrade),
+			ConfirmedAt:       now.Format(time.RFC3339),
+			ConfirmedBy:       "setup-wizard",
+		}
+		if err := validateModelProviderD85(probeMP, now); err != nil {
+			writeError(w, http.StatusBadRequest, "terms_incomplete", err.Error())
+			return
+		}
 	}
 
 	acct, err := s.authSvc.CreateAccount(req.Email, req.Password, req.DisplayName, true)
@@ -540,7 +602,6 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		Result:          "ok",
 	})
 
-	auth.SetSessionCookies(w, tokens, s.secureCookies)
 	ra := reqAuth{
 		principal: auth.Principal{
 			AccountID:   acct.ID,
@@ -552,6 +613,17 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		wsID: wsID,
 		role: RoleOwner,
 	}
+
+	// F-824 #4: Register optional initial model provider during setup wizard.
+	if req.ModelProvider != nil && strings.TrimSpace(req.ModelProvider.Provider) != "" {
+		mpIn := *req.ModelProvider
+		if mpIn.Scope == "" {
+			mpIn.Scope = "platform"
+		}
+		_, _, _, _ = s.createModelProviderInternal(r.Context(), ra, mpIn)
+	}
+
+	auth.SetSessionCookies(w, tokens, s.secureCookies)
 	boot := s.buildBootstrapFor(r.Context(), ra, s.fetchSandboxStatus(r.Context()))
 	writeJSON(w, http.StatusOK, boot)
 }
@@ -622,14 +694,7 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 		memDTOs = append(memDTOs, mapMemoryToDTO(m))
 	}
 
-	rep, _ := s.auditSvc.VerifyChainReport(audit.ScopeWorkspace, ra.wsID)
-	auditStatus := AuditStatusDTO{
-		Valid:          rep.OK,
-		TotalEntries:   rep.Count,
-		HeadHash:       rep.HeadHash,
-		LastVerifiedAt: s.clock().UTC().Format(time.RFC3339),
-		Error:          rep.FailureReason,
-	}
+	auditStatus, _ := s.buildAuditStatusDTO(ra.wsID)
 
 	return BootstrapResponse{
 		Initialized:   true,
@@ -650,6 +715,7 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 		CustomMarkets:    customMarkets,
 		GuardEvents:      s.fetchGuardEvents(ctx, ra.wsID, 50),
 		Connections:      conns,
+		ModelProviders:   s.listModelProvidersForWorkspace(ra.wsID),
 		Knowledge:        docDTOs,
 		Memories:         memDTOs,
 		AuditStatus:      auditStatus,
@@ -1052,6 +1118,10 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 		writeError(w, http.StatusBadRequest, "invalid_name", "에이전트 이름을 입력해 주세요.")
 		return
 	}
+	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, strings.TrimSpace(req.Name)+"\n"+strings.TrimSpace(req.Description)); gpStatus != 0 {
+		writeError(w, gpStatus, gpCode, gpMsg)
+		return
+	}
 	autonomy := req.AutonomyLevel
 	if autonomy == "" {
 		autonomy = manifest.AutonomyL1
@@ -1143,9 +1213,6 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 }
 
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
-	if !s.checkPermission(w, r, ra, PermAgentEdit) {
-		return
-	}
 	var req struct {
 		Name          *string                 `json:"name"`
 		Description   *string                 `json:"description"`
@@ -1158,12 +1225,59 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 		return
 	}
 
+	// F-104 MUST 5: Turning an agent OFF ("paused") is allowed for run-executors too;
+	// turning ON ("active") or editing settings requires PermAgentEdit.
+	onlyDisable := req.State != nil && strings.TrimSpace(*req.State) == "paused" &&
+		req.Name == nil && req.Description == nil && req.AutonomyLevel == nil
+	if onlyDisable {
+		if !s.checkPermission(w, r, ra, PermRunExecute) {
+			return
+		}
+	} else {
+		if !s.checkPermission(w, r, ra, PermAgentEdit) {
+			return
+		}
+	}
+
+	// GP-9 save-time inspection on updated name/description (F-444).
+	if req.Name != nil || req.Description != nil {
+		var sb strings.Builder
+		if req.Name != nil {
+			sb.WriteString(strings.TrimSpace(*req.Name))
+			sb.WriteByte('\n')
+		}
+		if req.Description != nil {
+			sb.WriteString(strings.TrimSpace(*req.Description))
+		}
+		if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, sb.String()); gpStatus != 0 {
+			writeError(w, gpStatus, gpCode, gpMsg)
+			return
+		}
+	}
+
 	s.mu.Lock()
 	ag, ok := s.agents[agentID]
 	if !ok || ag.WorkspaceID != ra.wsID || ag.State == "deleting" {
 		s.mu.Unlock()
 		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
 		return
+	}
+
+	prevState := ag.State
+
+	// F-104 MUST 1 & MUST NOT 5 (OD-73): Never allow PATCH state="active" to unpause an
+	// emergency-stopped agent, and verify all enable preconditions before activating.
+	if req.State != nil && strings.TrimSpace(*req.State) == "active" {
+		if ag.State == "stopped" {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "agent_paused", "비상 정지된 에이전트는 일반 켜기로 다시 켤 수 없어요. '일시 정지 풀기'를 사용해 주세요.")
+			return
+		}
+		if errCode, errMsg := s.checkAgentEnablePreconditionsLocked(ra.wsID, ag); errCode != "" {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, errCode, errMsg)
+			return
+		}
 	}
 
 	// Raising autonomy level requires F-215 re-auth (OD-164).
@@ -1201,15 +1315,22 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 			ag.State = st
 		}
 	}
+	stateChanged := ag.State != prevState
 	ag.UpdatedAt = s.clock().UTC().Format(time.RFC3339)
 	cp := cloneAgent(ag)
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
 
-	if req.State != nil && strings.TrimSpace(*req.State) == "active" && s.engineClient != nil {
-		_, _ = s.callEngineUnpause(r.Context(), ra.wsID, agentID)
+	if stateChanged {
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "agent_status_changed",
+			WorkspaceID:    ra.wsID,
+			ActorKind:      "person",
+			ActorAccountID: ra.principal.AccountID,
+			TargetRefs:     []string{"agent:" + agentID, "state:" + cp.State},
+			Result:         "ok",
+		})
 	}
-
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "agent_settings_changed",
 		WorkspaceID:    ra.wsID,
@@ -1223,6 +1344,135 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 	}
 	cp.BrainVersions = s.brainStore.ListVersions(agentID)
 	writeJSON(w, http.StatusOK, cp)
+}
+
+// handleUnpauseAgent implements the dedicated F-104 / F-324 (OD-73) pause-lift path,
+// separated from normal enable/disable and recording canonical pause_lifted audit events.
+func (s *Server) handleUnpauseAgent(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+
+	s.mu.RLock()
+	ag, ok := s.agents[agentID]
+	if !ok || ag.WorkspaceID != ra.wsID || ag.State == "deleting" {
+		s.mu.RUnlock()
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	errCode, errMsg := s.checkAgentEnablePreconditionsLocked(ra.wsID, ag)
+	s.mu.RUnlock()
+
+	if errCode != "" {
+		writeError(w, http.StatusConflict, errCode, errMsg)
+		return
+	}
+
+	if s.engineClient != nil {
+		if _, err := s.callEngineUnpause(r.Context(), ra.wsID, agentID); err != nil {
+			s.writeEngineError(w, err, "engine_unpause_failed")
+			return
+		}
+	}
+
+	nowStr := s.clock().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	cur := s.agents[agentID]
+	if cur == nil || cur.WorkspaceID != ra.wsID || cur.State == "deleting" {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	cur.State = "active"
+	cur.UpdatedAt = nowStr
+	cp := cloneAgent(cur)
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+
+	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+		EventKind:      "pause_lifted",
+		ChainScope:     audit.ScopeWorkspace,
+		WorkspaceID:    ra.wsID,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"agent:" + agentID},
+		Result:         "ok",
+	})
+	s.persistState()
+	s.notifyRouter.PublishSSE("agent_updated", ra.wsID, "", map[string]any{
+		"agent_id": agentID,
+		"state":    cp.State,
+	})
+	if liveB, ok := s.brainStore.GetLive(agentID); ok {
+		cp.Brain = liveB
+	}
+	cp.BrainVersions = s.brainStore.ListVersions(agentID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"unpaused": true,
+		"agent":    cp,
+	})
+}
+
+func (s *Server) checkAgentEnablePreconditionsLocked(wsID string, ag *Agent) (string, string) {
+	// 1. Live revision exists and its content hash + Brain integrity both verify (F-104 #1, F-204).
+	rev, found := findRevision(ag.Revisions, ag.LiveRevisionID)
+	if !found || ag.LiveRevisionID == "" {
+		return "no_live_revision", "활성화된 조립 버전(live)이 없어 에이전트를 켤 수 없어요."
+	}
+	if rev.ContentHash != "" {
+		expected := ComputeRevisionHash(rev.RevisionNumber, rev.BrainHash, rev.Blocks)
+		if expected != "" && rev.ContentHash != expected {
+			return "revision_integrity_failed", "조립 버전의 무결성 해시가 일치하지 않아 안전을 위해 켤 수 없어요."
+		}
+	}
+	var bVer *brain.Version
+	if rev.BrainVersionID != "" {
+		bVer, _ = s.brainStore.GetVersion(ag.ID, rev.BrainVersionID)
+	}
+	if bVer == nil {
+		bVer, _ = s.brainStore.GetLive(ag.ID)
+	}
+	if bVer == nil {
+		return "brain_missing", "에이전트 뇌 버전이 없어 켤 수 없어요."
+	}
+	if err := bVer.VerifyIntegrity(); err != nil {
+		return "brain_integrity_failed", "에이전트 뇌 무결성 검증에 실패해 안전을 위해 켤 수 없어요."
+	}
+
+	now := s.clock().UTC()
+	for _, b := range rev.Blocks {
+		if !b.Enabled {
+			continue
+		}
+		// 2. Required external connection / model provider checks (F-813 / F-814).
+		if b.Config != nil {
+			if connID, ok := b.Config["connection_id"].(string); ok && strings.TrimSpace(connID) != "" {
+				c := s.connections[strings.TrimSpace(connID)]
+				if c == nil || c.WorkspaceID != wsID || c.Status != "connected" {
+					return "connection_missing", fmt.Sprintf("블록 %q에 필요한 외부 연결이 없어 에이전트를 켤 수 없어요.", b.Name)
+				}
+			}
+			if mpID, ok := b.Config["model_provider_id"].(string); ok && strings.TrimSpace(mpID) != "" {
+				mp := s.modelProviders[strings.TrimSpace(mpID)]
+				if mp == nil || !mp.Active || (mp.Scope != "platform" && mp.WorkspaceID != wsID) || isProviderExpired(mp, now) {
+					return "model_provider_inactive", fmt.Sprintf("블록 %q에 연결된 모델 제공자가 꺼져 있거나 만료되었어요.", b.Name)
+				}
+			}
+		}
+		// 3 & 4. Marketplace plugin consent (F-651) and revocation check (F-661 / OD-14).
+		if b.PluginID != "" {
+			chk := s.marketSvc.CheckPluginExecution(rpc.PluginCheckReq{
+				WorkspaceID:  wsID,
+				AgentID:      ag.ID,
+				PluginID:     b.PluginID,
+				PluginDigest: b.PluginDigest,
+			})
+			if !chk.Allowed {
+				return "plugin_check_failed", fmt.Sprintf("플러그인 %q 실행 조건을 만족하지 않아 켤 수 없어요 (%s: %s).", b.PluginID, chk.Status, chk.Reason)
+			}
+		}
+	}
+	return "", ""
 }
 
 // handleDeleteAgent implements promoted F-103 cascading Agent Delete via CP-13 Deletion Coordinator (D-94).
@@ -1293,6 +1543,27 @@ func (s *Server) handleUpdateAssembly(w http.ResponseWriter, r *http.Request, ra
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_assembly", err.Error())
 		return
+	}
+
+	// F-123 / F-444: GP-9 save-time inspection across block metadata & config values.
+	if s.guardClient != nil {
+		var sb strings.Builder
+		for _, blk := range normBlocks {
+			sb.WriteString(blk.Name)
+			sb.WriteByte('\n')
+			sb.WriteString(blk.Description)
+			sb.WriteByte('\n')
+			if len(blk.Config) > 0 {
+				if rawCfg, mErr := json.Marshal(blk.Config); mErr == nil {
+					sb.Write(rawCfg)
+					sb.WriteByte('\n')
+				}
+			}
+		}
+		if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, sb.String()); gpStatus != 0 {
+			writeError(w, gpStatus, gpCode, gpMsg)
+			return
+		}
 	}
 
 	s.mu.Lock()
@@ -1651,23 +1922,16 @@ func (s *Server) handleSaveBrain(w http.ResponseWriter, r *http.Request, ra reqA
 		}
 	}
 
-	// GP-9 save-time inspection via guard when configured (F-202).
-	if s.guardClient != nil {
-		serialized := brain.SerializeToText(content)
-		gResp, gErr := s.callGuardCheck(r.Context(), rpc.GuardCheckReq{
-			GP:          rpc.GP9,
-			WorkspaceID: ra.wsID,
-			Provenance:  manifest.ProvenanceOwner,
-			Content:     serialized,
-		})
-		if gErr != nil {
-			writeError(w, http.StatusServiceUnavailable, "guard_unavailable", "저장 안전 검사를 수행할 수 없어 저장을 막았어요.")
-			return
-		}
-		if gResp != nil && gResp.Verdict == rpc.VerdictBlock {
-			writeError(w, http.StatusBadRequest, "guard_blocked", "민감정보나 보안 규칙 위반 내용이 포함되어 저장을 막았어요.")
-			return
-		}
+	// F-440: Strictly reject wildcards (*) and IP literals in Brain allowed_domains.
+	if err := validateAllowedDomainsF440(content.AllowedDomains); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_domain", err.Error())
+		return
+	}
+
+	// GP-9 save-time inspection via guard when configured (F-202: reject BOTH secrets AND PII).
+	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, brain.SerializeToText(content)); gpStatus != 0 {
+		writeError(w, gpStatus, gpCode, gpMsg)
+		return
 	}
 
 	// Check narrowed OD-164 structural relaxation before committing!
@@ -1988,6 +2252,7 @@ func (s *Server) handlePreviewRun(w http.ResponseWriter, r *http.Request, ra req
 		wsCap = ws.AutonomyCap
 	}
 	wsConns := s.copyWorkspaceConnectionsLocked(ra.wsID)
+	wsMPs := s.copyModelProvidersForWorkspaceLocked(ra.wsID)
 	s.mu.RUnlock()
 
 	previewAgentID := newCoreID("preview")
@@ -2006,7 +2271,7 @@ func (s *Server) handlePreviewRun(w http.ResponseWriter, r *http.Request, ra req
 		PolicyDont:         append([]string(nil), initBrain.PolicyDont...),
 		PolicyAskFirst:     append([]string(nil), initBrain.PolicyAskFirst...),
 		AllowedDomains:     append([]string(nil), initBrain.AllowedDomains...),
-		Blocks:             blocksToRPC(ra.wsID, normBlocks, s.marketSvc, wsConns),
+		Blocks:             blocksToRPC(ra.wsID, normBlocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
 	}
 
 	startTime := s.clock().UTC()
@@ -2058,11 +2323,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
 		return
 	}
-	if ag.State == "paused" || ag.State == "stopped" || ag.State == "deleting" {
-		writeError(w, http.StatusConflict, "agent_paused", "에이전트가 멈춰 있어 실행할 수 없어요.")
-		return
-	}
-
 	var req struct {
 		Message        string `json:"message"`
 		IsTestRun      bool   `json:"is_test_run"`
@@ -2070,6 +2330,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	// F-104 (OD-73 / OD-95 / TC-305-9):
+	// - stopped (emergency paused) / deleting / draft: rejects BOTH normal and test runs.
+	// - paused ("꺼짐"): rejects normal runs, permits is_test_run=true.
+	if ag.State == "stopped" || ag.State == "deleting" || ag.State == "draft" || (ag.State == "paused" && !req.IsTestRun) {
+		writeError(w, http.StatusConflict, "agent_paused", "에이전트가 멈춰 있어 실행할 수 없어요.")
 		return
 	}
 	msg := strings.TrimSpace(req.Message)
@@ -2181,8 +2448,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		return
 	}
 
-	// 3. Build uncached live AgentRuntimeSpec snapshot (QA-03)!
-	spec := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, ag.LiveRevisionID, msg)
+	// 3. Build uncached live AgentRuntimeSpec snapshot with F-204 Brain integrity verification (QA-03)!
+	spec, specErr := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, ag.LiveRevisionID, msg)
+	if specErr != nil {
+		writeError(w, http.StatusConflict, "brain_integrity_failed", "에이전트 뇌 무결성 검증에 실패해 안전을 위해 실행을 막았어요.")
+		return
+	}
 	startTime := s.clock().UTC()
 
 	var trigResp *rpc.TriggerRunResp
@@ -2349,8 +2620,16 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request, ra reqAut
 		revBID = ag.LiveRevisionID
 	}
 
-	specA := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revAID, inputText)
-	specB := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revBID, inputText)
+	specA, errA := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revAID, inputText)
+	if errA != nil {
+		writeError(w, http.StatusConflict, "brain_integrity_failed", "에이전트 뇌 무결성 검증에 실패해 비교를 실행할 수 없어요.")
+		return
+	}
+	specB, errB := s.buildRuntimeSpec(r.Context(), ra.wsID, ag, revBID, inputText)
+	if errB != nil {
+		writeError(w, http.StatusConflict, "brain_integrity_failed", "에이전트 뇌 무결성 검증에 실패해 비교를 실행할 수 없어요.")
+		return
+	}
 
 	runOne := func(spec *rpc.AgentRuntimeSpec) (*rpc.TriggerRunResp, error) {
 		if s.engineClient != nil {
@@ -3044,6 +3323,10 @@ func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request, r
 		writeError(w, http.StatusBadRequest, "uninstall_failed", err.Error())
 		return
 	}
+	// F-610: Immediately invalidate engine's 30s plugin-check cache on uninstall.
+	if s.engineClient != nil {
+		_, _ = s.callEngineInvalidatePlugin(r.Context(), req.PluginID)
+	}
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "plugin_removed",
 		WorkspaceID:    ra.wsID,
@@ -3056,7 +3339,72 @@ func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request, r
 	writeJSON(w, http.StatusOK, map[string]any{"uninstalled": true})
 }
 
+func (s *Server) handleRevokePlugin(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	if !ra.principal.IsInstAdmin {
+		writeError(w, http.StatusForbidden, "admin_required", "설치본 관리자만 플러그인을 긴급 회수할 수 있어요.")
+		return
+	}
+	var req struct {
+		PluginID       string `json:"plugin_id"`
+		Version        string `json:"version"`
+		DigestSHA256   string `json:"digest_sha256"`
+		Status         string `json:"status"` // "revoked" | "suspended"
+		ReasonCategory string `json:"reason_category"`
+		ReauthToken    string `json:"reauth_token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	pid := strings.TrimSpace(req.PluginID)
+	digest := strings.TrimSpace(req.DigestSHA256)
+	if pid == "" && digest == "" {
+		writeError(w, http.StatusBadRequest, "invalid_revoke", "plugin_id 또는 digest_sha256을 입력해 주세요.")
+		return
+	}
+	targetID := pid
+	if targetID == "" {
+		targetID = digest
+	}
+	tok := extractReauthToken(r, req.ReauthToken)
+	if err := s.authSvc.ConsumeReauthToken(ra.principal.AccountID, ra.principal.SessionID, tok, &auth.BoundChange{
+		Kind:     "plugin_revoke",
+		TargetID: targetID,
+	}); err != nil {
+		writeError(w, http.StatusForbidden, "reauth_required", "플러그인 긴급 회수를 실행하려면 본인 재확인이 필요해요.")
+		return
+	}
+	st := manifest.RevocationStatus(strings.ToLower(strings.TrimSpace(req.Status)))
+	if st != manifest.StatusSuspended {
+		st = manifest.StatusRevoked
+	}
+	reason := manifest.RevocationReasonCategory(strings.ToLower(strings.TrimSpace(req.ReasonCategory)))
+	if !reason.Valid() {
+		reason = manifest.ReasonSecurity
+	}
+	entry := manifest.RevocationEntry{
+		ID:             pid,
+		Version:        strings.TrimSpace(req.Version),
+		DigestSHA256:   digest,
+		Status:         st,
+		ReasonCategory: reason,
+		RevokedAt:      s.clock().UTC(),
+	}
+	if err := s.RevokePluginAndEnforce(r.Context(), entry); err != nil {
+		writeError(w, http.StatusInternalServerError, "revoke_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked":   true,
+		"plugin_id": pid,
+		"status":    string(st),
+	})
+}
+
 func (s *Server) handleRatePlugin(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
 	var req struct {
 		PluginID string `json:"plugin_id"`
 		Score    int    `json:"score"`
@@ -3064,6 +3412,10 @@ func (s *Server) handleRatePlugin(w http.ResponseWriter, r *http.Request, ra req
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, req.Review); gpStatus != 0 {
+		writeError(w, gpStatus, gpCode, gpMsg)
 		return
 	}
 	rev, err := s.marketSvc.RatePlugin(ra.wsID, ra.principal.AccountID, ra.principal.DisplayName, req.PluginID, req.Score, req.Review)
@@ -3077,17 +3429,38 @@ func (s *Server) handleRatePlugin(w http.ResponseWriter, r *http.Request, ra req
 
 // --- Security Overview & Audit Verification (CP-10) ---
 
+func (s *Server) buildAuditStatusDTO(wsID string) (AuditStatusDTO, error) {
+	wsRep, err := s.auditSvc.VerifyChainReport(audit.ScopeWorkspace, wsID)
+	if err != nil {
+		return AuditStatusDTO{}, err
+	}
+	platRep, err := s.auditSvc.VerifyChainReport(audit.ScopePlatform, "")
+	if err != nil {
+		return AuditStatusDTO{}, err
+	}
+	errMsgs := make([]string, 0, 2)
+	if !wsRep.OK && wsRep.FailureReason != "" {
+		errMsgs = append(errMsgs, "workspace: "+wsRep.FailureReason)
+	}
+	if !platRep.OK && platRep.FailureReason != "" {
+		errMsgs = append(errMsgs, "platform: "+platRep.FailureReason)
+	}
+	return AuditStatusDTO{
+		Valid:           wsRep.OK && platRep.OK,
+		TotalEntries:    wsRep.Count,
+		HeadHash:        wsRep.HeadHash,
+		PlatformValid:   platRep.OK,
+		PlatformEntries: platRep.Count,
+		LastVerifiedAt:  s.clock().UTC().Format(time.RFC3339),
+		Error:           strings.Join(errMsgs, "; "),
+	}, nil
+}
+
 func (s *Server) handleSecurityOverview(w http.ResponseWriter, r *http.Request, ra reqAuth) {
-	rep, _ := s.auditSvc.VerifyChainReport(audit.ScopeWorkspace, ra.wsID)
+	auditStatus, _ := s.buildAuditStatusDTO(ra.wsID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"guard_events": s.fetchGuardEvents(r.Context(), ra.wsID, 50),
-		"audit_status": AuditStatusDTO{
-			Valid:          rep.OK,
-			TotalEntries:   rep.Count,
-			HeadHash:       rep.HeadHash,
-			LastVerifiedAt: s.clock().UTC().Format(time.RFC3339),
-			Error:          rep.FailureReason,
-		},
+		"guard_events":   s.fetchGuardEvents(r.Context(), ra.wsID, 50),
+		"audit_status":   auditStatus,
 		"sandbox_status": s.fetchSandboxStatus(r.Context()),
 	})
 }
@@ -3096,18 +3469,12 @@ func (s *Server) handleVerifyAudit(w http.ResponseWriter, r *http.Request, ra re
 	if !s.checkPermission(w, r, ra, PermAuditRead) {
 		return
 	}
-	rep, err := s.auditSvc.VerifyChainReport(audit.ScopeWorkspace, ra.wsID)
+	status, err := s.buildAuditStatusDTO(ra.wsID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "audit_verify_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, AuditStatusDTO{
-		Valid:          rep.OK,
-		TotalEntries:   rep.Count,
-		HeadHash:       rep.HeadHash,
-		LastVerifiedAt: s.clock().UTC().Format(time.RFC3339),
-		Error:          rep.FailureReason,
-	})
+	writeJSON(w, http.StatusOK, status)
 }
 
 // --- External Connections (CP-08) ---
@@ -3850,7 +4217,10 @@ func (s *Server) executeTriggeredRun(
 	if q := s.usageMeter.CheckQuota(tr.WorkspaceID); !q.Allowed {
 		return nil, ErrWorkspaceQuotaHit
 	}
-	spec := s.buildRuntimeSpec(ctx, tr.WorkspaceID, ag, ag.LiveRevisionID, inputText)
+	spec, specErr := s.buildRuntimeSpec(ctx, tr.WorkspaceID, ag, ag.LiveRevisionID, inputText)
+	if specErr != nil {
+		return nil, specErr
+	}
 	startTime := s.clock().UTC()
 
 	var trigResp *rpc.TriggerRunResp
@@ -4080,7 +4450,50 @@ func (s *Server) listCustomMarketDTOs() []CustomMarketDTO {
 	return out
 }
 
-func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, revID, query string) *rpc.AgentRuntimeSpec {
+func (s *Server) checkSaveTimeGP9(ctx context.Context, wsID, content string) (int, string, string) {
+	if s.guardClient == nil || strings.TrimSpace(content) == "" {
+		return 0, "", ""
+	}
+	gResp, gErr := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:          rpc.GP9,
+		WorkspaceID: wsID,
+		Provenance:  manifest.ProvenanceOwner,
+		Content:     content,
+	})
+	if gErr != nil {
+		return http.StatusServiceUnavailable, "guard_unavailable", "저장 안전 검사를 수행할 수 없어 저장을 막았어요."
+	}
+	if gResp != nil && (gResp.Verdict == rpc.VerdictBlock || (gResp.Verdict == rpc.VerdictMask && len(gResp.Findings) > 0) || gResp.InjectionTaint) {
+		return http.StatusBadRequest, "guard_blocked", "민감정보, 개인정보 또는 보안 규칙 위반 내용이 포함되어 저장을 막았어요."
+	}
+	return 0, "", ""
+}
+
+func validateAllowedDomainsF440(domains []string) error {
+	for _, raw := range domains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		if d == "" {
+			continue
+		}
+		if strings.Contains(d, "*") {
+			return fmt.Errorf("허용 도메인에는 와일드카드(*)를 사용할 수 없어요: %q (F-440)", raw)
+		}
+		if strings.Contains(d, "://") || strings.ContainsAny(d, "/ \t\r\n") {
+			return fmt.Errorf("허용 도메인은 호스트 이름만 입력해 주세요: %q (F-440)", raw)
+		}
+		host := d
+		if h, _, err := net.SplitHostPort(d); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if net.ParseIP(host) != nil {
+			return fmt.Errorf("허용 도메인에는 IP 주소를 직접 사용할 수 없어요: %q (F-440)", raw)
+		}
+	}
+	return nil
+}
+
+func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, revID, query string) (*rpc.AgentRuntimeSpec, error) {
 	rev, found := findRevision(ag.Revisions, revID)
 	if !found && len(ag.Revisions) > 0 {
 		rev = ag.Revisions[0]
@@ -4094,6 +4507,20 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		bVer, _ = s.brainStore.GetLive(ag.ID)
 	}
 
+	// F-204: Verify immutable Brain SHA-256 content integrity before execution (fail-closed!).
+	if bVer != nil {
+		if err := bVer.VerifyIntegrity(); err != nil {
+			_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
+				EventKind:   "brain_integrity_failed",
+				WorkspaceID: wsID,
+				ActorKind:   "platform",
+				TargetRefs:  []string{"agent:" + ag.ID, "brain:" + bVer.ID},
+				Result:      "error",
+			})
+			return nil, fmt.Errorf("brain integrity verification failed: %w", err)
+		}
+	}
+
 	s.mu.RLock()
 	ws := s.workspaces[wsID]
 	wsCap := manifest.AutonomyL2
@@ -4102,6 +4529,7 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 	}
 	history := append([]ChatMessageRecord(nil), s.chatHistory[wsID+":"+ag.ID]...)
 	wsConns := s.copyWorkspaceConnectionsLocked(wsID)
+	wsMPs := s.copyModelProvidersForWorkspaceLocked(wsID)
 	s.mu.RUnlock()
 
 	if len(history) > 12 {
@@ -4145,7 +4573,7 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		RevisionNumber:    rev.RevisionNumber,
 		AutonomyLevel:     ag.AutonomyLevel,
 		WorkspaceCap:      wsCap,
-		Blocks:            blocksToRPC(wsID, rev.Blocks, s.marketSvc, wsConns),
+		Blocks:            blocksToRPC(wsID, rev.Blocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
 		KnowledgeSnippets: kSnips,
 		MemorySnippets:    mSnips,
 		ChatHistory:       chatMsgs,
@@ -4162,7 +4590,7 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		spec.PolicyAskFirst = append([]string(nil), bVer.PolicyAskFirst...)
 		spec.AllowedDomains = append([]string(nil), bVer.AllowedDomains...)
 	}
-	return spec
+	return spec, nil
 }
 
 func (s *Server) runLocalFallback(ctx context.Context, wsID string, spec *rpc.AgentRuntimeSpec, msg string, isTest bool) *rpc.TriggerRunResp {

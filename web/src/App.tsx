@@ -31,11 +31,14 @@ import type {
   ChatMessage,
   CompareBatch,
   Connection,
+  CreateModelProviderInput,
   CustomMarket,
   GuardEvent,
   KnowledgeDoc,
   MarketPlugin,
   MemoryItem,
+  ModelProvider,
+  ModelProviderTestResult,
   Notification,
   NotifyImportance,
   PreviewRunResponse,
@@ -143,6 +146,7 @@ export function App() {
   const [customMarkets, setCustomMarkets] = useState<CustomMarket[]>([]);
   const [guardEvents, setGuardEvents] = useState<GuardEvent[]>([]);
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [modelProviders, setModelProviders] = useState<ModelProvider[]>([]);
   const [knowledge, setKnowledge] = useState<KnowledgeDoc[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
@@ -240,6 +244,7 @@ export function App() {
     setCustomMarkets(data.custom_markets ?? []);
     setGuardEvents(data.guard_events ?? []);
     setConnections(data.connections ?? []);
+    setModelProviders(data.model_providers ?? []);
     setKnowledge(data.knowledge ?? []);
     setMemories(data.memories ?? []);
     setAuditStatus(data.audit_status ?? { valid: true, total_entries: 0 });
@@ -486,13 +491,16 @@ export function App() {
     display_name: string;
     workspace_name: string;
     preview_ack: true;
+    model_provider?: CreateModelProviderInput;
   }) {
     const res = await api.setup(input);
     hydrateFromBootstrap({ ...res, initialized: true, authenticated: true });
     await refreshAll();
     pushToast({
       title: "DuckDuck 작업 공간이 준비됐어요!",
-      body: "기본 가드가 켜진 상태로 안전하게 시작해요.",
+      body: input.model_provider
+        ? "AI 모델 제공자와 기본 가드가 켜진 상태로 시작해요."
+        : "기본 가드가 켜진 상태로 안전하게 시작해요.",
       importance: "normal",
     });
   }
@@ -520,6 +528,7 @@ export function App() {
     setCustomMarkets([]);
     setGuardEvents([]);
     setConnections([]);
+    setModelProviders([]);
     setKnowledge([]);
     setMemories([]);
     setRuns([]);
@@ -658,6 +667,19 @@ export function App() {
       await api.updateAgent(agent.id, { state: "active" });
       await refreshAll();
       pushToast({ title: `"${agent.name}" 에이전트를 다시 켰어요.`, importance: "normal" });
+    });
+  }
+
+  async function handleUnpauseAgent(agent: Agent) {
+    if (offlineDemo) {
+      setAgents((prev) => prev.map((a) => (a.id === agent.id ? { ...a, state: "active" } : a)));
+      pushToast({ title: `"${agent.name}" 일시 정지를 풀었어요.`, importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.unpauseAgent(agent.id);
+      await refreshAll();
+      pushToast({ title: `"${agent.name}" 일시 정지를 풀었어요.`, importance: "normal" });
     });
   }
 
@@ -1476,6 +1498,108 @@ export function App() {
     });
   }
 
+  // ---- F-814 Model Provider Handlers ----
+  async function handleCreateModelProvider(input: CreateModelProviderInput): Promise<ModelProvider> {
+    if (offlineDemo) {
+      const now = new Date().toISOString();
+      const created: ModelProvider = {
+        id: `mp-${Date.now()}`,
+        scope: input.scope ?? "workspace",
+        kind: input.kind ?? "llm",
+        display_name: input.display_name || `${input.provider} (${input.default_model || "gpt-4o-mini"})`,
+        provider: input.provider,
+        default_model: input.default_model || "gpt-4o-mini",
+        endpoint_url: input.endpoint_url,
+        has_api_key: Boolean(input.api_key),
+        zero_data_retention: input.zero_data_retention,
+        no_training: input.no_training,
+        retention_policy: input.retention_policy,
+        region: input.region,
+        evidence_url: input.evidence_url,
+        allowed_max_grade: input.allowed_max_grade || "D-C3",
+        confirmed_at: now,
+        confirmed_by: user?.id || "demo-owner",
+        is_default: input.is_default !== false,
+        active: input.active !== false,
+        created_at: now,
+        updated_at: now,
+      };
+      setModelProviders((prev) => [created, ...prev.map((m) => (created.is_default ? { ...m, is_default: false } : m))]);
+      pushToast({ title: `"${created.display_name}" 모델 제공자를 등록했어요.`, importance: "normal" });
+      return created;
+    }
+    return runWithErrorToast(async () => {
+      const created = await api.createModelProvider(input);
+      await refreshAll();
+      pushToast({
+        title: created.active
+          ? `"${created.display_name}" 모델 제공자를 등록하고 켰어요.`
+          : `"${created.display_name}" 모델 제공자를 비활성 상태로 보관했어요.`,
+        body: created.last_test_error || undefined,
+        importance: "normal",
+      });
+      return created;
+    });
+  }
+
+  async function handleTestModelProvider(
+    providerId: string,
+    activateOnSuccess = false
+  ): Promise<ModelProviderTestResult> {
+    if (offlineDemo) {
+      return { ok: true, tls_verified: true, status_code: 200, latency_ms: 42 };
+    }
+    return runWithErrorToast(async () => {
+      const res = await api.testModelProvider(providerId, activateOnSuccess);
+      await refreshAll();
+      pushToast({
+        title: res.ok ? "모델 제공자 HTTPS 연결 시험을 통과했어요." : "모델 제공자 연결 시험에 실패했어요.",
+        body: res.ok ? `TLS 검증 통과 · ${res.latency_ms}ms` : res.error_summary,
+        importance: res.ok ? "normal" : "urgent",
+      });
+      return res;
+    });
+  }
+
+  async function handleUpdateModelProvider(
+    providerId: string,
+    patch: Partial<CreateModelProviderInput> & { reconfirm_terms?: boolean }
+  ): Promise<ModelProvider> {
+    if (offlineDemo) {
+      let updated: ModelProvider | undefined;
+      setModelProviders((prev) =>
+        prev.map((m) => {
+          if (m.id === providerId) {
+            updated = { ...m, ...patch, updated_at: new Date().toISOString() };
+            return updated;
+          }
+          return patch.is_default ? { ...m, is_default: false } : m;
+        })
+      );
+      pushToast({ title: "모델 제공자 설정을 바꿨어요.", importance: "normal" });
+      return updated!;
+    }
+    return runWithErrorToast(async () => {
+      const updated = await api.updateModelProvider(providerId, patch);
+      await refreshAll();
+      pushToast({ title: `"${updated.display_name}" 설정을 반영했어요.`, importance: "normal" });
+      return updated;
+    });
+  }
+
+  async function handleDeleteModelProvider(providerId: string) {
+    if (offlineDemo) {
+      setModelProviders((prev) => prev.filter((m) => m.id !== providerId));
+      pushToast({ title: "모델 제공자와 시크릿 키를 삭제했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.deleteModelProvider(providerId);
+      await refreshAll();
+      pushToast({ title: "모델 제공자와 시크릿 키를 삭제했어요.", importance: "normal" });
+    });
+  }
+
   async function handleUploadKnowledge(input: { filename: string; content: string }) {
     if (offlineDemo) {
       setKnowledge((prev) => [
@@ -1670,6 +1794,7 @@ export function App() {
                 : setRoute({ screen: "agent", agentId, subTab })
             }
             onToggleAgentState={handleToggleAgentState}
+            onUnpauseAgent={handleUnpauseAgent}
             onEmergencyStop={handleEmergencyStop}
             onDeleteAgent={handleDeleteAgent}
             onGoApprovals={() => setRoute({ screen: "approvals" })}
@@ -1690,6 +1815,7 @@ export function App() {
             agent={activeAgent}
             marketplace={marketplace}
             connections={connections}
+            modelProviders={modelProviders}
             triggers={triggersByAgent[activeAgent.id] ?? []}
             onSwitchSubTab={(subTab) =>
               subTab === "activity"
@@ -1697,6 +1823,7 @@ export function App() {
                 : setRoute({ screen: "agent", agentId: activeAgent.id, subTab })
             }
             onGoMarket={() => setRoute({ screen: "market" })}
+            onGoSettings={() => setRoute({ screen: "settings" })}
             onSaveAssembly={(blocks, saveAsCandidate) =>
               handleSaveAssembly(activeAgent.id, blocks, saveAsCandidate)
             }
@@ -1740,15 +1867,18 @@ export function App() {
             agent={activeAgent}
             messages={chatByAgent[activeAgent.id] ?? []}
             pendingApprovals={approvals}
+            modelProviders={modelProviders}
             onSwitchSubTab={(subTab) =>
               subTab === "activity"
                 ? setRoute({ screen: "activity", agentFilter: activeAgent.id })
                 : setRoute({ screen: "agent", agentId: activeAgent.id, subTab })
             }
+            onGoSettings={() => setRoute({ screen: "settings" })}
             onSendMessage={(msg, isTest) => handleSendChat(activeAgent.id, msg, isTest)}
             onUploadAttachment={(filename, content) => handleUploadKnowledge({ filename, content })}
             onDecideApproval={handleDecideApproval}
             onResumeAgent={handleResumeAgent}
+            onUnpauseAgent={handleUnpauseAgent}
           />
         )}
 
@@ -1805,6 +1935,11 @@ export function App() {
             user={user}
             workspace={workspace}
             previewMode={previewMode}
+            modelProviders={modelProviders}
+            onCreateModelProvider={handleCreateModelProvider}
+            onTestModelProvider={handleTestModelProvider}
+            onUpdateModelProvider={handleUpdateModelProvider}
+            onDeleteModelProvider={handleDeleteModelProvider}
             onUpdateSettings={handleUpdateSettings}
             onPreviewSound={() => duckSound.previewDuckDuck()}
             onLogout={handleLogout}

@@ -23,7 +23,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     defaultBlocks: [
       { id: "blk-trig-cron", plugin_id: "duckduck.platform/schedule-trigger", name: "예약 시각 (매일 08:00)", kind: "trigger", slot: "trigger", priority: 1, enabled: true, config: { cron_expr: "0 8 * * *" } },
       { id: "blk-ctx-docs", plugin_id: "duckduck.platform/knowledge-docs", name: "내 자료 모음", kind: "knowledge", slot: "context", priority: 1, enabled: true },
-      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: { provider: "local_mock", model: "duckduck-local-v1" } },
+      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: undefined },
       { id: "blk-tool-cal", plugin_id: "duckduck.platform/calendar-read", name: "달력 읽기", kind: "tool", slot: "act", priority: 1, enabled: true, action_kind: "read" },
       { id: "blk-ch-app", plugin_id: "duckduck.platform/app-chat-channel", name: "앱 알림", kind: "channel", slot: "respond", priority: 1, enabled: true },
     ],
@@ -36,7 +36,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     defaultAutonomy: "L1",
     defaultBlocks: [
       { id: "blk-trig-web", plugin_id: "duckduck.platform/web-watch-trigger", name: "웹 페이지 변화 감시", kind: "trigger", slot: "trigger", priority: 1, enabled: true },
-      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: { provider: "local_mock", model: "duckduck-local-v1" } },
+      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: undefined },
       { id: "blk-tool-fetch", plugin_id: "duckduck.platform/safe-web-read", name: "웹 페이지 읽기", kind: "tool", slot: "act", priority: 1, enabled: true, action_kind: "read" },
       { id: "blk-guard-pii", plugin_id: "duckduck.platform/pii-guard", name: "이름·연락처 가리기", kind: "guard", slot: "result", priority: 1, enabled: true, config: { guard_action: "mask" } },
       { id: "blk-ch-app", plugin_id: "duckduck.platform/app-chat-channel", name: "앱 알림", kind: "channel", slot: "respond", priority: 1, enabled: true },
@@ -51,7 +51,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     defaultBlocks: [
       { id: "blk-trig-mail", plugin_id: "duckduck.platform/mail-trigger", name: "새 메일이 오면", kind: "trigger", slot: "trigger", priority: 1, enabled: true },
       { id: "blk-ctx-contacts", plugin_id: "duckduck.platform/contacts-context", name: "내 연락처", kind: "knowledge", slot: "context", priority: 1, enabled: true },
-      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: { provider: "local_mock", model: "duckduck-local-v1" } },
+      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: undefined },
       { id: "blk-tool-mail-read", plugin_id: "duckduck.platform/mail-read", name: "메일 읽기", kind: "tool", slot: "act", priority: 1, enabled: true, action_kind: "read" },
       { id: "blk-tool-mail-send", plugin_id: "duckduck.platform/mail-send", name: "답장 보내기", kind: "tool", slot: "act", priority: 2, enabled: true, requires_approval: true, action_kind: "external_send" },
       { id: "blk-ch-app", plugin_id: "duckduck.platform/app-chat-channel", name: "앱 알림", kind: "channel", slot: "respond", priority: 1, enabled: true },
@@ -64,7 +64,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     flowSummary: "조립 스튜디오에서 시작, 행동, 답하기 블록을 자유롭게 고르세요",
     defaultAutonomy: "L1",
     defaultBlocks: [
-      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: { provider: "local_mock", model: "duckduck-local-v1" } },
+      { id: "blk-model-default", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", kind: "model", slot: "think", priority: 1, enabled: true, config: undefined },
       { id: "blk-ch-app", plugin_id: "duckduck.platform/app-chat-channel", name: "앱 알림", kind: "channel", slot: "respond", priority: 1, enabled: true },
     ],
   },
@@ -77,7 +77,7 @@ export const BUILTIN_DRAWER_BLOCKS: RuntimeBlock[] = [
   { id: "drawer-trig-web", plugin_id: "duckduck.platform/web-watch-trigger", name: "웹 페이지 변화 감시", description: "지정 주소가 바뀌면 깨어나요", kind: "trigger", slot: "trigger", priority: 99, enabled: true },
   { id: "drawer-ctx-docs", plugin_id: "duckduck.platform/knowledge-docs", name: "내 자료 모음", description: "업로드한 문서를 참고해요", kind: "knowledge", slot: "context", priority: 99, enabled: true },
   { id: "drawer-ctx-contacts", plugin_id: "duckduck.platform/contacts-context", name: "내 연락처", description: "저장된 연락처를 확인해요", kind: "knowledge", slot: "context", priority: 99, enabled: true },
-  { id: "drawer-model-std", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", description: "균형 잡힌 판단 모델이에요 (로컬/OpenAI/Anthropic 설정 가능)", kind: "model", slot: "think", priority: 99, enabled: true, config: { provider: "local_mock", model: "duckduck-local-v1" } },
+  { id: "drawer-model-std", plugin_id: "duckduck.platform/default-model", name: "기본 언어 모델", description: "균형 잡힌 판단 모델이에요 (로컬/OpenAI/Anthropic 설정 가능)", kind: "model", slot: "think", priority: 99, enabled: true, config: undefined },
   { id: "drawer-tool-mail-read", plugin_id: "duckduck.platform/mail-read", name: "메일 읽기", description: "받은 편지함을 읽어요", kind: "tool", slot: "act", priority: 99, enabled: true, action_kind: "read" },
   { id: "drawer-tool-mail-send", plugin_id: "duckduck.platform/mail-send", name: "답장 보내기", description: "외부로 메일을 발송해요", kind: "tool", slot: "act", priority: 99, enabled: true, requires_approval: true, action_kind: "external_send" },
   { id: "drawer-tool-calendar", plugin_id: "duckduck.platform/calendar-read", name: "달력 읽기", description: "오늘과 이번 주 일정을 확인해요", kind: "tool", slot: "act", priority: 99, enabled: true, action_kind: "read" },

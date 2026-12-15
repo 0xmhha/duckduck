@@ -2283,15 +2283,28 @@ func TestDecideApprovalEditChainedAlwaysAndEngineHooks(t *testing.T) {
 		t.Fatalf("expected resumed OutputText in chatHistory, got: %s", rec.Body.String())
 	}
 
-	// Step 3: Verify PATCH agent state="active" invokes /engine/v1/agent/unpause!
-	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); r.Code != http.StatusOK {
-		t.Fatalf("patch agent state=active expected 200, got %d", r.Code)
+	// Step 3: F-104 (OD-73) Verify emergency-stopped agent refuses PATCH state="active" (409)
+	//         and dedicated POST /agents/{id}/unpause invokes /engine/v1/agent/unpause!
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/emergency-stop", map[string]any{}, nil); r.Code != http.StatusOK {
+		t.Fatalf("emergency-stop expected 200, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); r.Code != http.StatusConflict {
+		t.Fatalf("OD-73 violation: patch state=active on stopped agent expected 409, got %d: %s", r.Code, r.Body.String())
+	}
+	mu.Lock()
+	didUnpauseEarly := unpauseCalled
+	mu.Unlock()
+	if didUnpauseEarly {
+		t.Fatal("OD-73 violation: handleUpdateAgent state=active MUST NOT call /engine/v1/agent/unpause")
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/unpause", map[string]any{}, nil); r.Code != http.StatusOK {
+		t.Fatalf("POST /agents/{id}/unpause expected 200, got %d: %s", r.Code, r.Body.String())
 	}
 	mu.Lock()
 	didUnpause := unpauseCalled
 	mu.Unlock()
 	if !didUnpause {
-		t.Fatal("expected handleUpdateAgent state=active to call /engine/v1/agent/unpause")
+		t.Fatal("expected handleUnpauseAgent to call /engine/v1/agent/unpause")
 	}
 
 	// Step 4: Verify RevokePluginAndEnforce invokes /engine/v1/plugin/invalidate!
@@ -2470,4 +2483,199 @@ func TestSnapshotKeyLifecycleAndResetSafety(t *testing.T) {
 			t.Fatalf("expected srvNew account intact after stale Close, got %d: %s", recLogin.Code, recLogin.Body.String())
 		}
 	})
+}
+
+// 16. PR-A Verification: F-814 Model Provider CRUD/D-85/SR-27, F-824 #4 Setup Model Provider,
+//     F-104 OD-73/OD-95 pause/enable separation, F-204 Brain integrity fail-closed,
+//     F-440 wildcard/IP domain ban, F-661/F-670/F-808 marketplace revoke & RBAC, F-815 dual-chain verify.
+func TestM0PRAFeaturesCore(t *testing.T) {
+	srv := newTestServer(t, core.Config{})
+	cli := &apiClient{t: t, handler: srv.Handler()}
+	setupRec := cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email":          "pra@duckduck.local",
+		"password":       "StrongPass!2026",
+		"display_name":   "PRA Admin",
+		"workspace_name": "PRA Workspace",
+		"preview_ack":    true,
+	}, nil)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("setup expected 200, got %d: %s", setupRec.Code, setupRec.Body.String())
+	}
+
+	// 1. F-814: Incomplete D-85 terms rejected (AC-814-1 / TC-814-1 / TC-814-5 embedding).
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"missing_evidence_url", map[string]any{
+			"provider": "openai_compat", "api_key": "sk-test-123456", "zero_data_retention": true, "no_training": true,
+			"retention_policy": "0 days", "region": "us",
+		}},
+		{"missing_no_training", map[string]any{
+			"provider": "openai_compat", "api_key": "sk-test-123456", "zero_data_retention": true, "no_training": false,
+			"retention_policy": "0 days", "region": "us", "evidence_url": "https://openai.com/enterprise-privacy",
+		}},
+		{"insecure_http_endpoint", map[string]any{
+			"provider": "openai_compat", "endpoint_url": "http://api.openai.com/v1/chat/completions", "api_key": "sk-test-123456",
+			"zero_data_retention": true, "no_training": true, "retention_policy": "0 days", "region": "us",
+			"evidence_url": "https://openai.com/enterprise-privacy",
+		}},
+		{"embedding_without_terms", map[string]any{
+			"provider": "openai_compat", "kind": "embedding", "api_key": "sk-test-123456",
+			"zero_data_retention": false, "no_training": false,
+		}},
+		{"forbidden_dc4_grade", map[string]any{
+			"provider": "openai_compat", "api_key": "sk-test-123456", "zero_data_retention": true, "no_training": true,
+			"retention_policy": "0 days", "region": "us", "evidence_url": "https://openai.com/enterprise-privacy",
+			"allowed_max_grade": "D-C4",
+		}},
+	} {
+		rec := cli.do(http.MethodPost, "/api/v1/model-providers", tc.body, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("F-814 case %s expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. F-814: Valid D-85 registration succeeds, never leaks API key, appears in GET & bootstrap, updates & deletes cleanly.
+	const fakeAPIKey = "sk-proj-fake-test-key-never-echo-987654321"
+	rec := cli.do(http.MethodPost, "/api/v1/model-providers", map[string]any{
+		"display_name":        "OpenAI 프로덕션",
+		"provider":            "openai_compat",
+		"default_model":       "gpt-4o-mini",
+		"endpoint_url":        "https://api.openai.com/v1/chat/completions",
+		"api_key":             fakeAPIKey,
+		"zero_data_retention": true,
+		"no_training":         true,
+		"retention_policy":    "0일 (Zero Data Retention)",
+		"region":              "us",
+		"evidence_url":        "https://openai.com/enterprise-privacy",
+		"is_default":          true,
+		"active":              true,
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create valid model provider expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), fakeAPIKey) {
+		t.Fatal("F-814/F-812 violation: plaintext API key echoed in POST /model-providers response!")
+	}
+	var mp core.ModelProvider
+	decodeBody(t, rec, &mp)
+	if mp.ID == "" || !mp.HasAPIKey || !mp.Active || mp.ExpiresAt == "" {
+		t.Fatalf("unexpected model provider DTO: %+v", mp)
+	}
+
+	listRec := cli.do(http.MethodGet, "/api/v1/model-providers", nil, nil)
+	if listRec.Code != http.StatusOK || strings.Contains(listRec.Body.String(), fakeAPIKey) || !strings.Contains(listRec.Body.String(), mp.ID) {
+		t.Fatalf("GET /model-providers failed or leaked key: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	patchRec := cli.do(http.MethodPatch, "/api/v1/model-providers/"+mp.ID, map[string]any{
+		"default_model": "gpt-4.1-mini",
+	}, nil)
+	if patchRec.Code != http.StatusOK || !strings.Contains(patchRec.Body.String(), "gpt-4.1-mini") {
+		t.Fatalf("PATCH /model-providers expected 200, got %d: %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	delRec := cli.do(http.MethodDelete, "/api/v1/model-providers/"+mp.ID, nil, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /model-providers expected 200, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// 3. F-104 (OD-95 & OD-73): paused agent blocks normal chat (409) but allows is_test_run=true (200);
+	//    emergency-stopped agent blocks BOTH normal AND test runs (409), refuses PATCH state=active (409),
+	//    and resumes via dedicated POST /agents/{id}/unpause!
+	agRec := cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
+		"name": "상태 분리 검증 에이전트", "template_id": "blank", "autonomy_level": "L1",
+	}, nil)
+	if agRec.Code != http.StatusCreated {
+		t.Fatalf("create agent expected 201, got %d", agRec.Code)
+	}
+	var ag core.Agent
+	decodeBody(t, agRec, &ag)
+
+	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "paused"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("pause agent expected 200, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "운영 실행"}, nil); r.Code != http.StatusConflict {
+		t.Fatalf("paused agent normal chat expected 409, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "시험 실행", "is_test_run": true}, nil); r.Code != http.StatusOK {
+		t.Fatalf("OD-95 violation: paused agent test run expected 200, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("re-enable paused agent expected 200, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Now emergency-stop -> blocks BOTH normal and test runs + refuses PATCH state=active!
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/emergency-stop", map[string]any{}, nil); r.Code != http.StatusOK {
+		t.Fatalf("emergency-stop expected 200, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "시험 실행", "is_test_run": true}, nil); r.Code != http.StatusConflict {
+		t.Fatalf("TC-305-9 violation: stopped agent test run expected 409, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); r.Code != http.StatusConflict {
+		t.Fatalf("OD-73 violation: PATCH state=active on stopped agent expected 409, got %d", r.Code)
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/unpause", map[string]any{}, nil); r.Code != http.StatusOK {
+		t.Fatalf("POST /agents/{id}/unpause expected 200, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 4. F-440: Brain save rejects wildcard & IP literal domains.
+	for _, badDom := range []string{"*", "*.example.com", "127.0.0.1", "::1"} {
+		r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/brain", map[string]any{
+			"persona":         "테스트",
+			"allowed_domains": []string{badDom},
+			"autonomy_level":  "L1",
+		}, nil)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("F-440 violation: allowed_domain %q expected 400, got %d: %s", badDom, r.Code, r.Body.String())
+		}
+	}
+
+	// 5. F-661: POST /api/v1/marketplace/revoke requires reauth and enforces revocation.
+	if r := cli.do(http.MethodPost, "/api/v1/marketplace/revoke", map[string]any{
+		"plugin_id": "duckduck.official/calendar-tool",
+	}, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("revoke without reauth expected 403, got %d", r.Code)
+	}
+	reauthRec := cli.do(http.MethodPost, "/api/v1/auth/reauth", map[string]any{
+		"password":   "StrongPass!2026",
+		"bound_kind": "plugin_revoke",
+		"target_id":  "duckduck.official/calendar-tool",
+	}, nil)
+	if reauthRec.Code != http.StatusOK {
+		t.Fatalf("reauth expected 200, got %d: %s", reauthRec.Code, reauthRec.Body.String())
+	}
+	var reauthResp struct {
+		ReauthToken string `json:"reauth_token"`
+	}
+	decodeBody(t, reauthRec, &reauthResp)
+	reauthTok := reauthResp.ReauthToken
+	if r := cli.do(http.MethodPost, "/api/v1/marketplace/revoke", map[string]any{
+		"plugin_id":    "duckduck.official/calendar-tool",
+		"reauth_token": reauthTok,
+	}, nil); r.Code != http.StatusOK {
+		t.Fatalf("revoke with reauth expected 200, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 6. F-815: Audit verify returns BOTH workspace and platform chain verification status.
+	vRec := cli.do(http.MethodPost, "/api/v1/security/audit/verify", map[string]any{}, nil)
+	if vRec.Code != http.StatusOK {
+		t.Fatalf("audit verify expected 200, got %d", vRec.Code)
+	}
+	var auditStatus core.AuditStatusDTO
+	decodeBody(t, vRec, &auditStatus)
+	if !auditStatus.Valid || !auditStatus.PlatformValid || auditStatus.PlatformEntries < 1 {
+		t.Fatalf("F-815 violation: expected both workspace & platform chains valid, got %+v", auditStatus)
+	}
+
+	// 7. F-204: Tampered Brain version fails closed on chat with 409 brain_integrity_failed!
+	snap := srv.Brain().ExportSnapshot()
+	if vers := snap.ByAgent[ag.ID]; len(vers) > 0 {
+		vers[len(vers)-1].Persona = "TAMPERED_OUT_OF_BAND"
+		srv.Brain().ImportSnapshot(snap)
+	}
+	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "변조 뇌 실행"}, nil); r.Code != http.StatusConflict {
+		t.Fatalf("F-204 violation: tampered Brain chat expected 409 brain_integrity_failed, got %d: %s", r.Code, r.Body.String())
+	}
 }

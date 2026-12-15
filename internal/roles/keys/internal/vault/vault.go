@@ -342,7 +342,8 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 		return nil, ErrSecretNotActive
 	}
 
-	// Condition 3: Secret MUST exist, belong to WorkspaceID, and be active.
+	// Condition 3: Secret MUST exist, belong to WorkspaceID (or be an active platform
+	// model provider secret when Purpose == PurposeModelCaller, F-814), and be active.
 	key := storageKey(req.WorkspaceID, req.SecretID)
 	v.mu.RLock()
 	if v.closed {
@@ -350,13 +351,25 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 		return nil, ErrSecretReleaseDenied
 	}
 	rec, ok := v.records[key]
-	if !ok || rec == nil || rec.WorkspaceID != req.WorkspaceID || rec.Status != StatusActive {
+	if (!ok || rec == nil || rec.WorkspaceID != req.WorkspaceID) && req.Purpose == PurposeModelCaller && req.WorkspaceID != "" {
+		if platRec, platOK := v.records[storageKey("", req.SecretID)]; platOK && platRec != nil && platRec.IsPlatformProvider {
+			rec = platRec
+			ok = true
+		}
+	}
+	if !ok || rec == nil || rec.Status != StatusActive {
+		v.mu.RUnlock()
+		v.emitDeniedAudit(ctx, caller, req, "", "not_found_or_inactive")
+		return nil, ErrSecretNotActive
+	}
+	if !rec.IsPlatformProvider && rec.WorkspaceID != req.WorkspaceID {
 		v.mu.RUnlock()
 		v.emitDeniedAudit(ctx, caller, req, "", "not_found_or_inactive")
 		return nil, ErrSecretNotActive
 	}
 	// Copy immutable fields needed outside the lock.
 	secretName := rec.Name
+	recWorkspaceID := rec.WorkspaceID
 	isPlatform := rec.IsPlatformProvider
 	allowedHosts := append([]string(nil), rec.AllowedHosts...)
 	wrappedDEK := append([]byte(nil), rec.WrappedDEK...)
@@ -378,7 +391,7 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 		var unwrapResp *rpc.UnwrapDEKResp
 		unwrapResp, err = v.ks.UnwrapDEK(serviceauth.RoleKeys, rpc.UnwrapDEKReq{
 			Scope:      rpc.KeyScopeWorkspace,
-			ScopeID:    req.WorkspaceID,
+			ScopeID:    recWorkspaceID,
 			Table:      "secret.credential",
 			RecordID:   req.SecretID,
 			WrappedDEK: wrappedDEK,
@@ -394,7 +407,7 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 	}
 	defer clear(dek)
 
-	aad := buildSecretBodyAAD(req.WorkspaceID, req.SecretID, isPlatform)
+	aad := buildSecretBodyAAD(recWorkspaceID, req.SecretID, isPlatform)
 	pt, err := openBodyAESGCM(dek, ciphertext, aad)
 	if err != nil {
 		v.emitDeniedAudit(ctx, caller, req, secretName, "decrypt_failed")

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -527,7 +528,7 @@ func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecR
 		return nil, fmt.Errorf("%w: sandboxd", ErrMissingPeerClient)
 	}
 	targetURL := extractTargetURL(req)
-	allowlist := mergeAllowlists(req.Block.AllowedDomains, req.AllowedDomains)
+	allowlist := IntersectAllowlists(req.AllowedDomains, req.Block.AllowedDomains)
 
 	var resp rpc.WebReadResp
 	err := h.sandboxd.PostJSON(ctx, PathSandboxWebRead, ActionSandboxWebRead, rpc.WebReadReq{
@@ -564,7 +565,7 @@ func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*T
 	}
 	targetURL := resolveDeclarativeURL(req)
 	method := resolveHTTPMethod(req)
-	allowlist := mergeAllowlists(req.Block.AllowedDomains, req.AllowedDomains)
+	allowlist := IntersectAllowlists(req.AllowedDomains, req.Block.AllowedDomains)
 
 	var headers map[string]string
 	var secretBindings map[string]string
@@ -712,19 +713,53 @@ func resolveDeclarativeBody(method string, args map[string]any) string {
 	return string(raw)
 }
 
-func mergeAllowlists(a, b []string) []string {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, item := range list {
-			norm := strings.ToLower(strings.TrimSpace(item))
-			if norm == "" || norm == "*" || norm == "*.*" {
-				continue
-			}
-			if _, ok := seen[norm]; !ok {
-				seen[norm] = struct{}{}
-				out = append(out, norm)
-			}
+// IntersectAllowlists enforces F-435 / F-440 allowlist intersection between the agent
+// policy layer and the block/plugin layer.
+// Rules:
+//   - Wildcards ("*", "*.example.com") and IP literals are always stripped/rejected.
+//   - If agentDomains is empty, returns nil (fail-closed: plugins cannot expand beyond an empty agent allowlist).
+//   - If blockDomains is empty (e.g., general built-in safe-web-read), returns sanitized agentDomains.
+//   - If both layers declare domains, returns strictly agentDomains ∩ blockDomains.
+func IntersectAllowlists(agentDomains, blockDomains []string) []string {
+	cleanAgent := sanitizeDomainList(agentDomains)
+	if len(cleanAgent) == 0 {
+		return nil
+	}
+	if len(blockDomains) == 0 {
+		return cleanAgent
+	}
+	cleanBlock := sanitizeDomainList(blockDomains)
+	if len(cleanBlock) == 0 {
+		return nil
+	}
+	blockSet := make(map[string]struct{}, len(cleanBlock))
+	for _, d := range cleanBlock {
+		blockSet[d] = struct{}{}
+	}
+	out := make([]string, 0, min(len(cleanAgent), len(cleanBlock)))
+	for _, d := range cleanAgent {
+		if _, ok := blockSet[d]; ok {
+			out = append(out, d)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sanitizeDomainList(list []string) []string {
+	seen := make(map[string]struct{}, len(list))
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		norm := strings.ToLower(strings.TrimSpace(item))
+		if norm == "" || strings.Contains(norm, "*") || strings.ContainsAny(norm, " /:\\@") {
+			continue
+		}
+		if net.ParseIP(strings.Trim(norm, "[]")) != nil {
+			continue
+		}
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
 		}
 	}
 	slices.Sort(out)

@@ -68,3 +68,8 @@ func (c *Client) SignAuditTip(ctx context.Context, req rpc.SignAuditTipReq) (*rp
 	var resp rpc.SignAuditTipResp
 	return &resp, c.uds.PostJSON(ctx, "/keys/v1/audit/sign-tip", "audit.sign_tip", req, &resp)
 }
+
+func (c *Client) GetAuditPublicKey(ctx context.Context) (*rpc.AuditPublicKeyResp, error) {
+	var resp rpc.AuditPublicKeyResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/audit/pubkey", "audit_pubkey.get", map[string]any{}, &resp)
+}

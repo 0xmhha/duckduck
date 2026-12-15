@@ -1249,6 +1249,29 @@ func (s *Store) SignAuditTip(caller serviceauth.Role, req rpc.SignAuditTipReq) (
 	}, nil
 }
 
+// GetAuditPublicKey returns the Ed25519 public key used by SignAuditTip so core
+// can cryptographically verify signed audit chain tips (F-815, ADR-034).
+func (s *Store) GetAuditPublicKey(caller serviceauth.Role) (*rpc.AuditPublicKeyResp, error) {
+	if caller != serviceauth.RoleCore {
+		return nil, fmt.Errorf("%w: only core may fetch audit tip public key", ErrAccessDenied)
+	}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, ErrStoreClosed
+	}
+	keyID := s.state.AuditTipKey.KeyID
+	pub := append([]byte(nil), s.state.AuditTipKey.PublicKey...)
+	s.mu.RUnlock()
+	if len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("keystore: audit tip public key unavailable")
+	}
+	return &rpc.AuditPublicKeyResp{
+		KeyID:     keyID,
+		PublicKey: pub,
+	}, nil
+}
+
 // CanonicalAuditTipPayload returns the canonical byte string signed by SignAuditTip.
 func CanonicalAuditTipPayload(chainScope, workspaceID string, chainSeq int64, tipHash string, signedAt int64) []byte {
 	return []byte(fmt.Sprintf("%s|%s|%s|%d|%s|%d", auditTipPrefix, chainScope, workspaceID, chainSeq, tipHash, signedAt))

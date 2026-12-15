@@ -22,6 +22,7 @@ export interface HomeScreenProps {
   onCreateNew: () => void;
   onOpenAgent: (agentId: string, subTab: "chat" | "assembly" | "brain" | "activity") => void;
   onToggleAgentState: (agent: Agent) => Promise<void>;
+  onUnpauseAgent?: (agent: Agent) => Promise<void>;
   onEmergencyStop: (agent: Agent) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
   onGoApprovals: () => void;
@@ -35,6 +36,7 @@ export function HomeScreen({
   onCreateNew,
   onOpenAgent,
   onToggleAgentState,
+  onUnpauseAgent,
   onEmergencyStop,
   onDeleteAgent,
   onGoApprovals,
@@ -109,6 +111,7 @@ export function HomeScreen({
         <section aria-label="에이전트 목록" className="dd-grid dd-grid--2">
           {agents.map((agent) => {
             const isActive = agent.state === "active";
+            const isEmergencyPaused = agent.state === "stopped";
             const autonomy = AUTONOMY_META[agent.autonomy_level] ?? AUTONOMY_META.L1;
             const agentApprovals = pendingApprovals.filter(
               (a) => a.agent_id === agent.id && a.status === "pending"
@@ -149,19 +152,34 @@ export function HomeScreen({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isActive}
-                    className="dd-switch"
-                    onClick={() => void onToggleAgentState(agent)}
-                    aria-label={`${agent.name} ${isActive ? "켜짐, 클릭해서 끄기" : "꺼짐, 클릭해서 켜기"}`}
-                  >
-                    <span className="dd-switch__track">
-                      <span className="dd-switch__thumb" />
-                    </span>
-                    <span>{isActive ? "켜짐" : "꺼짐"}</span>
-                  </button>
+                  {isEmergencyPaused ? (
+                    <div className="dd-row" style={{ gap: 8 }}>
+                      <StatusBadge variant="danger" label="일시 정지" icon="danger" />
+                      {onUnpauseAgent && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--primary dd-btn--sm"
+                          onClick={() => void onUnpauseAgent(agent)}
+                        >
+                          일시 정지 풀기
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isActive}
+                      className="dd-switch"
+                      onClick={() => void onToggleAgentState(agent)}
+                      aria-label={`${agent.name} ${isActive ? "켜짐, 클릭해서 끄기" : "꺼짐, 클릭해서 켜기"}`}
+                    >
+                      <span className="dd-switch__track">
+                        <span className="dd-switch__thumb" />
+                      </span>
+                      <span>{isActive ? "켜짐" : "꺼짐"}</span>
+                    </button>
+                  )}
                 </div>
 
                 <p className="dd-card__desc">{agent.description || "설명이 아직 없어요."}</p>

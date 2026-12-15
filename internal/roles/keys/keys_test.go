@@ -1747,3 +1747,81 @@ func BenchmarkWrapAndUnwrapDEK_HTTP(b *testing.B) {
 		}
 	}
 }
+
+func TestGetAuditPublicKeyAndPlatformModelSecretRelease(t *testing.T) {
+	env := startTestEnv(t, nil)
+	ctx := context.Background()
+
+	// 1. F-815: core fetches audit tip Ed25519 public key; non-core roles are rejected (F-828).
+	var pubResp rpc.AuditPublicKeyResp
+	if err := env.core.PostJSON(ctx, "/keys/v1/audit/pubkey", "audit_pubkey.get", map[string]any{}, &pubResp); err != nil {
+		t.Fatalf("core GetAuditPublicKey failed: %v", err)
+	}
+	if pubResp.KeyID == "" || len(pubResp.PublicKey) != ed25519.PublicKeySize {
+		t.Fatalf("unexpected audit pubkey response: %+v", pubResp)
+	}
+	var deniedResp rpc.AuditPublicKeyResp
+	if err := env.engine.PostJSON(ctx, "/keys/v1/audit/pubkey", "audit_pubkey.get", map[string]any{}, &deniedResp); err == nil {
+		t.Fatal("expected engine GetAuditPublicKey to be denied by F-828")
+	}
+
+	// 2. F-814/F-812: Platform model provider secret (WorkspaceID="") can be released to egress
+	//    for a workspace's model_caller request, while workspace-scoped secrets remain isolated.
+	if err := env.core.PostJSON(ctx, "/keys/v1/workspace/create", "workspace_keys.create", rpc.ScopeKeyReq{ScopeID: "ws-a"}, &rpc.ScopeKeyResp{}); err != nil {
+		t.Fatalf("create ws-a keys: %v", err)
+	}
+	if err := env.core.PostJSON(ctx, "/keys/v1/workspace/create", "workspace_keys.create", rpc.ScopeKeyReq{ScopeID: "ws-b"}, &rpc.ScopeKeyResp{}); err != nil {
+		t.Fatalf("create ws-b keys: %v", err)
+	}
+	var storePlat rpc.StoreSecretResp
+	if err := env.core.PostJSON(ctx, "/keys/v1/secret/store", "secret.store", rpc.StoreSecretReq{
+		SecretID:           "sec-plat-openai",
+		Name:               "platform openai",
+		IsPlatformProvider: true,
+		AllowedHosts:       []string{"api.openai.com"},
+		SecretValue:        "sk-plat-secret-value-12345",
+	}, &storePlat); err != nil {
+		t.Fatalf("store platform provider secret: %v", err)
+	}
+	var relPlat rpc.ReleaseSecretResp
+	if err := env.egress.PostJSON(ctx, "/keys/v1/secret/release", "secret.release", rpc.ReleaseSecretReq{
+		WorkspaceID: "ws-a",
+		SecretID:    "sec-plat-openai",
+		TargetHost:  "api.openai.com",
+		Purpose:     "model_caller",
+	}, &relPlat); err != nil {
+		t.Fatalf("release platform secret for ws-a model_caller failed: %v", err)
+	}
+	if relPlat.SecretValue != "sk-plat-secret-value-12345" {
+		t.Fatalf("unexpected platform secret value: %q", relPlat.SecretValue)
+	}
+
+	// Non-model_caller purpose must NOT fall back to platform secrets.
+	if err := env.egress.PostJSON(ctx, "/keys/v1/secret/release", "secret.release", rpc.ReleaseSecretReq{
+		WorkspaceID: "ws-a",
+		SecretID:    "sec-plat-openai",
+		TargetHost:  "api.openai.com",
+		Purpose:     "egress_proxy",
+	}, &relPlat); err == nil {
+		t.Fatal("expected egress_proxy release of platform provider secret with workspace_id to be denied")
+	}
+
+	// Workspace-scoped secret in ws-a MUST NEVER release to ws-b even for model_caller!
+	if err := env.core.PostJSON(ctx, "/keys/v1/secret/store", "secret.store", rpc.StoreSecretReq{
+		WorkspaceID:  "ws-a",
+		SecretID:     "sec-wsa-only",
+		Name:         "ws-a openai",
+		AllowedHosts: []string{"api.openai.com"},
+		SecretValue:  "sk-wsa-only-secret-99999",
+	}, &rpc.StoreSecretResp{}); err != nil {
+		t.Fatalf("store ws-a secret: %v", err)
+	}
+	if err := env.egress.PostJSON(ctx, "/keys/v1/secret/release", "secret.release", rpc.ReleaseSecretReq{
+		WorkspaceID: "ws-b",
+		SecretID:    "sec-wsa-only",
+		TargetHost:  "api.openai.com",
+		Purpose:     "model_caller",
+	}, &rpc.ReleaseSecretResp{}); err == nil {
+		t.Fatal("cross-workspace secret release MUST be denied!")
+	}
+}

@@ -44,6 +44,7 @@ export interface SandboxStatus {
 export interface RuntimeBlockConfig {
   provider?: string;
   model?: string;
+  model_provider_id?: string;
   endpoint?: string;
   connection_id?: string;
   pattern?: string;
@@ -308,6 +309,62 @@ export interface Connection {
   created_at?: string;
 }
 
+export interface ModelProvider {
+  id: string;
+  scope: "platform" | "workspace" | string;
+  workspace_id?: string;
+  kind: "llm" | "embedding" | string;
+  display_name: string;
+  provider: "openai_compat" | "anthropic_compat" | "local_mock" | string;
+  default_model: string;
+  endpoint_url?: string;
+  has_api_key: boolean;
+  zero_data_retention: boolean;
+  no_training: boolean;
+  retention_policy: string;
+  region: string;
+  evidence_url: string;
+  allowed_max_grade: string;
+  confirmed_at: string;
+  confirmed_by: string;
+  expires_at?: string;
+  is_default: boolean;
+  active: boolean;
+  last_tested_at?: string;
+  last_test_ok?: boolean;
+  last_test_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateModelProviderInput {
+  scope?: "platform" | "workspace";
+  kind?: "llm" | "embedding";
+  display_name?: string;
+  provider: "openai_compat" | "anthropic_compat" | "local_mock" | string;
+  default_model?: string;
+  endpoint_url?: string;
+  api_key?: string;
+  zero_data_retention: boolean;
+  no_training: boolean;
+  retention_policy: string;
+  region: string;
+  evidence_url: string;
+  allowed_max_grade?: string;
+  is_default?: boolean;
+  active?: boolean;
+  test_connection?: boolean;
+}
+
+export interface ModelProviderTestResult {
+  ok: boolean;
+  tls_verified: boolean;
+  status_code: number;
+  latency_ms: number;
+  error_summary?: string;
+  provider?: ModelProvider;
+}
+
 export interface KnowledgeDoc {
   id: string;
   filename: string;
@@ -349,6 +406,8 @@ export interface AuditStatus {
   valid: boolean;
   total_entries: number;
   head_hash?: string;
+  platform_valid?: boolean;
+  platform_entries?: number;
   last_verified_at?: string;
   error?: string;
 }
@@ -398,6 +457,7 @@ export interface BootstrapResponse {
   custom_markets: CustomMarket[];
   guard_events: GuardEvent[];
   connections: Connection[];
+  model_providers?: ModelProvider[];
   knowledge: KnowledgeDoc[];
   memories: MemoryItem[];
   audit_status: AuditStatus;

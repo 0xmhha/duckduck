@@ -42,6 +42,7 @@ import (
 	keysengine "github.com/0xmhha/duckduck/internal/contracts/keysclient/engine"
 	keysguard "github.com/0xmhha/duckduck/internal/contracts/keysclient/guard"
 	keyssandbox "github.com/0xmhha/duckduck/internal/contracts/keysclient/sandboxd"
+	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/roles/core"
 	"github.com/0xmhha/duckduck/internal/roles/egress"
@@ -286,10 +287,15 @@ func runSingleRole(args []string) error {
 
 	switch role {
 	case serviceauth.RoleKeys:
+		var releaseAuditor keys.SecretReleaseAuditFunc
+		if strings.TrimSpace(*coreSock) != "" {
+			releaseAuditor = makeSecretReleaseAuditor(serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 10*time.Second))
+		}
 		srv, err := keys.NewServer(keys.Config{
-			Identity:  id,
-			DataDir:   filepath.Join(*dataDir, "keys"),
-			PGDataDir: *pgDataDir,
+			Identity:        id,
+			DataDir:         filepath.Join(*dataDir, "keys"),
+			PGDataDir:       *pgDataDir,
+			OnSecretRelease: releaseAuditor,
 		})
 		if err != nil {
 			return err
@@ -469,10 +475,12 @@ func runUpUDS(
 	sockEngine := filepath.Join(sockDir, "engine.sock")
 	sockCore := filepath.Join(sockDir, "core.sock")
 
-	// 1. Start isolated keys role first.
+	// 1. Start isolated keys role first (with F-812 synchronous secret_released auditor -> core UDS).
+	keysID := kb.IdentityFor(serviceauth.RoleKeys)
 	keysSrv, err := keys.NewServer(keys.Config{
-		Identity: kb.IdentityFor(serviceauth.RoleKeys),
-		DataDir:  filepath.Join(dataDir, "keys"),
+		Identity:        keysID,
+		DataDir:         filepath.Join(dataDir, "keys"),
+		OnSecretRelease: makeSecretReleaseAuditor(serviceauth.NewUDSClient(keysID, serviceauth.RoleCore, sockCore, 10*time.Second)),
 	})
 	if err != nil {
 		return fmt.Errorf("init keys: %w", err)
@@ -558,7 +566,7 @@ func runUpUDS(
 	launch("sandboxd", func() error { return sandboxSrv.ListenAndServeUDS(subCtx, sockSandboxd) })
 	launch("engine", func() error { return engineSrv.ListenAndServeUDS(subCtx, sockEngine) })
 
-	if err := waitForUDSSockets(subCtx, errCh, []string{sockGuard, sockSandboxd}, 2*time.Second); err != nil {
+	if err := waitForUDSSockets(subCtx, errCh, []string{sockGuard, sockEgress, sockSandboxd}, 2*time.Second); err != nil {
 		cancelAll()
 		wg.Wait()
 		return fmt.Errorf("wait for peer UDS listeners: %w", err)
@@ -612,9 +620,13 @@ func runUpInProc(
 	devAllowRunc bool,
 	dockerBin string,
 ) error {
+	coreRT := &handlerRoundTripper{}
+
+	keysID := kb.IdentityFor(serviceauth.RoleKeys)
 	keysSrv, err := keys.NewServer(keys.Config{
-		Identity: kb.IdentityFor(serviceauth.RoleKeys),
-		DataDir:  filepath.Join(dataDir, "keys"),
+		Identity:        keysID,
+		DataDir:         filepath.Join(dataDir, "keys"),
+		OnSecretRelease: makeSecretReleaseAuditor(serviceauth.NewInProcessClient(keysID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second)),
 	})
 	if err != nil {
 		return fmt.Errorf("init keys: %w", err)
@@ -655,8 +667,6 @@ func runUpInProc(
 		return fmt.Errorf("init sandboxd: %w", err)
 	}
 	sandboxRT := &handlerRoundTripper{handler: sandboxSrv.Handler()}
-
-	coreRT := &handlerRoundTripper{}
 
 	engineID := kb.IdentityFor(serviceauth.RoleEngine)
 	engineSrv, err := engine.NewServer(engine.Config{
@@ -764,6 +774,35 @@ func (w *bufResponseWriter) Write(p []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.buf.Write(p)
+}
+
+func makeSecretReleaseAuditor(coreClient *serviceauth.UDSClient) keys.SecretReleaseAuditFunc {
+	if coreClient == nil {
+		return nil
+	}
+	return func(ctx context.Context, ev keys.SecretReleaseEvent) error {
+		scope := "workspace"
+		if strings.TrimSpace(ev.WorkspaceID) == "" {
+			scope = "platform"
+		}
+		res := "ok"
+		if !ev.Allowed {
+			res = "denied"
+		}
+		var resp rpc.AuditAppendResp
+		return coreClient.PostJSON(ctx, "/internal/v1/audit/append", "audit.append", rpc.AuditAppendReq{
+			WorkspaceID: ev.WorkspaceID,
+			ChainScope:  scope,
+			EventKind:   "secret_released",
+			ActorKind:   "role",
+			TargetRefs: []string{
+				"secret_ref:" + ev.SecretID,
+				"host:" + ev.TargetHost,
+				"purpose:" + ev.Purpose,
+			},
+			Result: res,
+		}, &resp)
+	}
 }
 
 func defaultStaticDir() string {
