@@ -151,6 +151,18 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/keys/rotate")
 		s.handleRotateWorkspaceKeys(w, r, ra, wsID)
 		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/cancel-delete") && r.Method == http.MethodPost:
+		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/cancel-delete")
+		s.handleCancelWorkspaceDeletion(w, r, ra, wsID)
+		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/retention") && r.Method == http.MethodPost:
+		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/retention")
+		s.handleUpdateWorkspaceRetention(w, r, ra, wsID)
+		return
+	case strings.HasPrefix(path, "/workspaces/") && !strings.Contains(strings.TrimPrefix(path, "/workspaces/"), "/") && r.Method == http.MethodDelete:
+		wsID := strings.TrimPrefix(path, "/workspaces/")
+		s.handleDeleteWorkspace(w, r, ra, wsID)
+		return
 
 	// Trigger Intake Logs (F-305, D-44)
 	case path == "/intake-logs" && r.Method == http.MethodGet:
@@ -177,6 +189,9 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		return
 	case strings.HasPrefix(path, "/runs/") && r.Method == http.MethodGet:
 		s.handleGetRun(w, r, ra, strings.TrimPrefix(path, "/runs/"))
+		return
+	case strings.HasPrefix(path, "/runs/") && r.Method == http.MethodDelete:
+		s.handleDeleteRun(w, r, ra, strings.TrimPrefix(path, "/runs/"))
 		return
 	case path == "/approvals" && r.Method == http.MethodGet:
 		s.handleListApprovals(w, r, ra)
@@ -227,12 +242,18 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteModelProvider(w, r, ra, strings.TrimPrefix(path, "/model-providers/"))
 		return
 
-	// Security Center & Audit Verify (CP-10)
+	// Security Center, Audit Verify & Sandbox Control (CP-10, F-502, F-551)
 	case path == "/security/overview" && r.Method == http.MethodGet:
 		s.handleSecurityOverview(w, r, ra)
 		return
 	case path == "/security/audit/verify" && r.Method == http.MethodPost:
 		s.handleVerifyAudit(w, r, ra)
+		return
+	case path == "/security/sandbox/recheck" && r.Method == http.MethodPost:
+		s.handleSandboxRecheck(w, r, ra)
+		return
+	case path == "/security/sandbox/records" && r.Method == http.MethodGet:
+		s.handleSandboxRecords(w, r, ra)
 		return
 
 	// Connections (CP-08)
@@ -324,10 +345,14 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		s.handleDiffBrain(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "rollback" && r.Method == http.MethodPost:
 		s.handleRollbackBrain(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "brain" && r.Method == http.MethodDelete:
+		s.handleEraseBrainVersion(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "chat" && r.Method == http.MethodPost:
 		s.handleChat(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "chat" && r.Method == http.MethodGet:
 		s.handleGetChatHistory(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "chat" && r.Method == http.MethodDelete:
+		s.handleDeleteChatMessage(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "compare" && r.Method == http.MethodPost:
 		s.handleCompare(w, r, ra, agentID)
 	case len(parts) == 4 && parts[1] == "compare" && parts[3] == "pick" && r.Method == http.MethodPost:
@@ -2225,6 +2250,13 @@ func (s *Server) handleGetChatHistory(w http.ResponseWriter, _ *http.Request, ra
 		}
 	}
 	s.mu.RUnlock()
+	for i := range msgs {
+		msgs[i].Content = s.RenderC3Placeholders(ra.wsID, msgs[i].Content)
+		if msgs[i].Run != nil {
+			msgs[i].Run.InputText = s.RenderC3Placeholders(ra.wsID, msgs[i].Run.InputText)
+			msgs[i].Run.OutputText = s.RenderC3Placeholders(ra.wsID, msgs[i].Run.OutputText)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
 
@@ -2464,18 +2496,26 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 			return
 		}
 
-		receipt, err := s.knowledgeSvc.Forget(r.Context(), ra.wsID, agentID, msg)
+		delIDs, err := s.knowledgeSvc.MatchMemoriesForForget(r.Context(), ra.wsID, agentID, msg)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "forget_failed", err.Error())
 			return
 		}
-		for _, delID := range receipt.DeletedIDs {
-			_ = s.retentionSvc.RecordLedgerOnly(r.Context(), retention.DeleteTarget{
+		for _, delID := range delIDs {
+			if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
 				WorkspaceID: ra.wsID,
 				AssetKind:   "memory",
 				Table:       "app.agent_memory",
 				RecordID:    delID,
-			})
+			}); err != nil {
+				writeError(w, http.StatusInternalServerError, "forget_failed", err.Error())
+				return
+			}
+		}
+		receipt := knowledge.ForgetReceipt{
+			DeletedIDs:     delIDs,
+			DeletedCount:   len(delIDs),
+			RetainedNotice: knowledge.RetainedAuditNoticeKo,
 		}
 		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 			EventKind:      "memory_deleted",
@@ -2904,6 +2944,10 @@ func (s *Server) handleListRuns(w http.ResponseWriter, _ *http.Request, ra reqAu
 		}
 	}
 	s.mu.RUnlock()
+	for _, r := range out {
+		r.InputText = s.RenderC3Placeholders(ra.wsID, r.InputText)
+		r.OutputText = s.RenderC3Placeholders(ra.wsID, r.OutputText)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
 	writeJSON(w, http.StatusOK, map[string]any{"runs": out})
 }
@@ -2920,6 +2964,8 @@ func (s *Server) handleGetRun(w http.ResponseWriter, _ *http.Request, ra reqAuth
 		writeError(w, http.StatusNotFound, "not_found", "실행 기록을 찾을 수 없어요.")
 		return
 	}
+	cp.InputText = s.RenderC3Placeholders(ra.wsID, cp.InputText)
+	cp.OutputText = s.RenderC3Placeholders(ra.wsID, cp.OutputText)
 	writeJSON(w, http.StatusOK, cp)
 }
 
@@ -3691,10 +3737,7 @@ func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request, 
 	}
 	s.mu.RLock()
 	conn, ok := s.connections[connID]
-	var secretID string
-	if ok && conn.WorkspaceID == ra.wsID {
-		secretID = conn.SecretID
-	} else {
+	if !ok || conn.WorkspaceID != ra.wsID {
 		ok = false
 	}
 	s.mu.RUnlock()
@@ -3704,30 +3747,31 @@ func (s *Server) handleDeleteConnection(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	if s.keysClient != nil && secretID != "" {
-		_ = s.keysClient.DeleteSecret(r.Context(), rpc.DeleteSecretReq{
-			WorkspaceID: ra.wsID,
-			SecretID:    secretID,
-		})
-	}
-	_ = s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
+	if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
 		WorkspaceID: ra.wsID,
 		AssetKind:   "connection",
 		Table:       "app.external_connection",
 		RecordID:    connID,
-	})
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
 
+	// OD-52: Derived memories from this connection default to delete unless caller passes delete_memories=false!
 	deletedMems := 0
-	if strings.EqualFold(r.URL.Query().Get("delete_memories"), "true") {
+	if !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("delete_memories")), "false") {
 		ids := s.knowledgeSvc.DeleteByConnection(ra.wsID, connID)
 		deletedMems = len(ids)
 		for _, mid := range ids {
-			_ = s.retentionSvc.RecordLedgerOnly(r.Context(), retention.DeleteTarget{
+			if err := s.retentionSvc.RecordLedgerOnly(r.Context(), retention.DeleteTarget{
 				WorkspaceID: ra.wsID,
 				AssetKind:   "memory",
 				Table:       "app.agent_memory",
 				RecordID:    mid,
-			})
+			}); err != nil {
+				writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+				return
+			}
 		}
 	}
 
@@ -3762,27 +3806,41 @@ func (s *Server) handleUploadKnowledge(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	var req struct {
-		Filename string `json:"filename"`
-		Content  string `json:"content"`
+		Filename       string `json:"filename"`
+		Content        string `json:"content"`
+		ContentType    string `json:"content_type,omitempty"`
+		UnpackArchives bool   `json:"unpack_archives,omitempty"`
+		Temporary      bool   `json:"temporary,omitempty"`
+		ConversationID string `json:"conversation_id,omitempty"`
+		ConnectionID   string `json:"connection_id,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if len(req.Content) > 10<<20 {
-		writeError(w, http.StatusBadRequest, "file_too_large", "파일 크기는 10MB 이하여야 해요.")
+	if len(req.Content) > 25<<20 {
+		writeError(w, http.StatusBadRequest, "file_too_large", "파일 크기는 25MB 이하여야 해요.")
 		return
 	}
+	docID := newCoreID("doc")
 	content := req.Content
 	if s.sandboxdClient != nil {
+		srcKind := "knowledge_upload"
+		if req.Temporary {
+			srcKind = "chat_attachment"
+		}
 		resp, err := s.callSandboxFileInspect(r.Context(), rpc.FileInspectReq{
-			WorkspaceID: ra.wsID,
-			Filename:    req.Filename,
-			Content:     []byte(req.Content),
+			WorkspaceID:    ra.wsID,
+			DocID:          docID,
+			SourceKind:     srcKind,
+			Filename:       req.Filename,
+			ContentType:    req.ContentType,
+			UnpackArchives: req.UnpackArchives,
+			Content:        []byte(req.Content),
 		})
 		if err != nil {
 			// Fail closed when sandboxd is attached and file inspection fails!
-			writeError(w, http.StatusServiceUnavailable, "sandbox_unavailable", "격리 파일 검사를 수행할 수 없어 업로드를 막았어요.")
+			writeError(w, http.StatusServiceUnavailable, "sandbox_unavailable", "격리 검사 환경이 없어 이 기능을 쓸 수 없어요.")
 			return
 		}
 		if resp != nil {
@@ -3796,7 +3854,12 @@ func (s *Server) handleUploadKnowledge(w http.ResponseWriter, r *http.Request, r
 		}
 	}
 
-	doc, err := s.knowledgeSvc.UploadDocument(r.Context(), ra.wsID, req.Filename, content)
+	doc, err := s.knowledgeSvc.UploadDocumentWithOptions(r.Context(), ra.wsID, req.Filename, content, knowledge.UploadOptions{
+		DocID:          docID,
+		Temporary:      req.Temporary,
+		ConversationID: req.ConversationID,
+		ConnectionID:   req.ConnectionID,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "upload_failed", err.Error())
 		return
@@ -3916,16 +3979,31 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, ra r
 		return
 	}
 	// Verify memory belongs to ra.wsID before deletion (QA-10: cross-workspace -> 404).
-	if err := s.knowledgeSvc.DeleteMemory(ra.wsID, memID); err != nil {
+	items, err := s.knowledgeSvc.ListMemories(r.Context(), ra.wsID, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "memory_lookup_failed", err.Error())
+		return
+	}
+	found := false
+	for _, it := range items {
+		if it.ID == memID {
+			found = true
+			break
+		}
+	}
+	if !found {
 		writeError(w, http.StatusNotFound, "not_found", "기억을 찾을 수 없어요.")
 		return
 	}
-	_ = s.retentionSvc.RecordLedgerOnly(r.Context(), retention.DeleteTarget{
+	if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
 		WorkspaceID: ra.wsID,
 		AssetKind:   "memory",
 		Table:       "app.agent_memory",
 		RecordID:    memID,
-	})
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "memory_deleted",
 		WorkspaceID:    ra.wsID,
@@ -4286,24 +4364,22 @@ func (s *Server) handleDeleteTrigger(w http.ResponseWriter, r *http.Request, ra 
 		return
 	}
 
-	s.mu.Lock()
+	s.mu.RLock()
 	tr, ok := s.triggers[tid]
-	if !ok || tr == nil || tr.WorkspaceID != ra.wsID || tr.AgentID != agentID {
-		s.mu.Unlock()
+	valid := ok && tr != nil && tr.WorkspaceID == ra.wsID && tr.AgentID == agentID
+	s.mu.RUnlock()
+	if !valid {
 		writeError(w, http.StatusNotFound, "not_found", "트리거를 찾을 수 없어요.")
 		return
 	}
-	secretID := tr.SecretID
-	delete(s.triggers, tid)
-	delete(s.triggerSecrets, tid)
-	_ = s.saveSnapshotLocked()
-	s.mu.Unlock()
-
-	if s.keysClient != nil && secretID != "" {
-		_ = s.keysClient.DeleteSecret(r.Context(), rpc.DeleteSecretReq{
-			WorkspaceID: ra.wsID,
-			SecretID:    secretID,
-		})
+	if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
+		WorkspaceID: ra.wsID,
+		AssetKind:   "trigger",
+		Table:       "app.agent_trigger",
+		RecordID:    tid,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
 	}
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "agent_settings_changed",

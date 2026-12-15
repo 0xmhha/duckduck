@@ -423,17 +423,22 @@ func TestThreeTierDriversAndSelfCheck_OD166_OD65(t *testing.T) {
 		t.Fatalf("expected no_isolation when docker missing, got %+v", st4)
 	}
 
-	// Verify exact hardening flags on GVisorDriver and DockerDevRuncDriver
+	// Verify exact hardening flags & @sha256: digest enforcement on GVisorDriver and DockerDevRuncDriver
+	pinnedImg := "ghcr.io/duckduck/mcp@sha256:" + strings.Repeat("a", 64)
 	gv := runtime.NewGVisorDriver("docker", r1, time.Now())
-	gvArgs, err := gv.BuildRunArgs("c1", "ws1", "run1", "ghcr.io/duckduck/mcp:v1", []string{"/app/mcp"}, true)
+	if _, err := gv.BuildRunArgs("c0", "ws1", "run1", "ghcr.io/duckduck/mcp:v1", []string{"/app/mcp"}, true); !errors.Is(err, runtime.ErrInvalidImage) {
+		t.Fatalf("expected mutable tag rejection, got %v", err)
+	}
+	gvArgs, err := gv.BuildRunArgs("c1", "ws1", "run1", pinnedImg, []string{"/app/mcp"}, true)
 	if err != nil {
 		t.Fatalf("BuildRunArgs gvisor: %v", err)
 	}
 	joinedGV := strings.Join(gvArgs, " ")
 	for _, flag := range []string{
 		"--runtime=runsc", "--network=none", "--read-only", "--cap-drop=ALL",
-		"--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
-		"--cpus=0.5", "--user=65534:65534", "--rm",
+		"--security-opt=no-new-privileges", "--ipc=none", "--pids-limit=128",
+		"--memory=512m", "--memory-swap=512m", "--cpus=1",
+		"--ulimit=nofile=512:512", "--user=65534:65534", "--rm",
 	} {
 		if !strings.Contains(joinedGV, flag) {
 			t.Fatalf("GVisorDriver missing hardening flag %q in %q", flag, joinedGV)
@@ -441,7 +446,7 @@ func TestThreeTierDriversAndSelfCheck_OD166_OD65(t *testing.T) {
 	}
 
 	devDrv := runtime.NewDockerDevRuncDriver("docker", r2, time.Now())
-	devArgs, err := devDrv.BuildRunArgs("c2", "ws1", "run1", "ghcr.io/duckduck/mcp:v1", []string{"/app/mcp"}, true)
+	devArgs, err := devDrv.BuildRunArgs("c2", "ws1", "run1", pinnedImg, []string{"/app/mcp"}, true)
 	if err != nil {
 		t.Fatalf("BuildRunArgs dev runc: %v", err)
 	}
@@ -451,8 +456,9 @@ func TestThreeTierDriversAndSelfCheck_OD166_OD65(t *testing.T) {
 	}
 	for _, flag := range []string{
 		"--network=none", "--read-only", "--cap-drop=ALL",
-		"--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
-		"--cpus=0.5", "--user=65534:65534", "--rm",
+		"--security-opt=no-new-privileges", "--ipc=none", "--pids-limit=128",
+		"--memory=512m", "--memory-swap=512m", "--cpus=1",
+		"--ulimit=nofile=512:512", "--user=65534:65534", "--rm",
 	} {
 		if !strings.Contains(joinedDev, flag) {
 			t.Fatalf("DockerDevRuncDriver missing hardening flag %q in %q", flag, joinedDev)
@@ -565,12 +571,68 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 		t.Fatalf("expected no_isolation mode, got %q", stResp.Mode)
 	}
 
-	// Check /sandbox/v1/web-read: missing GP-4 proof rejected with 403 BEFORE egress is called!
+	// F-502 MUST 3: In no_isolation mode, ALL 3 sandbox features (web-read, file-inspect, mcp-exec) MUST fail closed with 503!
 	now := time.Now().Unix()
+	goodURL := "https://docs.example.com/guide"
+	wrProof := signGP4(guardPriv, "guard-sbx-1", rpc.GP4, "ws-1", "run-1", "step-1", sandboxd.CanonicalWebReadContent(goodURL), rpc.VerdictAllow, now, now+30)
 	var wrResp rpc.WebReadResp
 	if err := engineClient.PostJSON(ctx, "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
 		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-1",
-		URL:       "https://docs.example.com/guide",
+		URL:       goodURL,
+		Allowlist: []string{"docs.example.com"},
+		Proof:     wrProof,
+	}, &wrResp); err == nil || !strings.Contains(err.Error(), "(503)") || !strings.Contains(err.Error(), "ERR_ISOLATION_UNAVAILABLE") {
+		t.Fatalf("expected 503 ERR_ISOLATION_UNAVAILABLE on web-read in no_isolation mode, got %v", err)
+	}
+	var fiResp rpc.FileInspectResp
+	if err := engineClient.PostJSON(ctx, "/sandbox/v1/file-inspect", "sandbox.file_inspect", rpc.FileInspectReq{
+		WorkspaceID: "ws-1", RunID: "run-1",
+		Filename: "safe.txt",
+		Content:  []byte("hello"),
+	}, &fiResp); err == nil || !strings.Contains(err.Error(), "(503)") || !strings.Contains(err.Error(), "ERR_ISOLATION_UNAVAILABLE") {
+		t.Fatalf("expected 503 ERR_ISOLATION_UNAVAILABLE on file-inspect in no_isolation mode, got %v", err)
+	}
+	pinnedMCPImg := "ghcr.io/duckduck/mcp-math@sha256:" + strings.Repeat("b", 64)
+	mcpArgs := map[string]any{"x": float64(7)}
+	mcpProof := signGP4(guardPriv, "guard-sbx-1", rpc.GP4, "ws-1", "run-1", "step-3", sandboxd.CanonicalMCPExecContent("double", mcpArgs), rpc.VerdictAllow, now, now+30)
+	var mcpResp rpc.MCPExecResp
+	err = engineClient.PostJSON(ctx, "/sandbox/v1/mcp-exec", "sandbox.mcp_exec", rpc.MCPExecReq{
+		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-3",
+		Image: pinnedMCPImg, Command: []string{"/mcp"},
+		ToolName: "double", Arguments: mcpArgs, TimeoutSec: 5,
+		Proof: mcpProof,
+	}, &mcpResp)
+	if err == nil || !strings.Contains(err.Error(), "ERR_ISOLATION_UNAVAILABLE") || !strings.Contains(err.Error(), "(503)") {
+		t.Fatalf("expected 503 ERR_ISOLATION_UNAVAILABLE in no_isolation mode, got %v", err)
+	}
+
+	cancel()
+	if err := <-srvErrCh; err != nil {
+		t.Fatalf("sandboxd UDS server exit error: %v", err)
+	}
+
+	// 1b. Test /sandbox/v1/web-read & /sandbox/v1/file-inspect on isolated GVisor worker driver!
+	isoSrv, err := sandboxd.NewServer(sandboxd.Config{
+		Identity:     kb.IdentityFor(serviceauth.RoleSandboxd),
+		KeysClient:   keysClient,
+		EgressClient: egressMock,
+		Driver:       sandboxd.NewTestIsolatedDriver(nil),
+	})
+	if err != nil {
+		t.Fatalf("new isolated sandboxd server: %v", err)
+	}
+	isoClient := serviceauth.NewInProcessClient(
+		kb.IdentityFor(serviceauth.RoleEngine),
+		serviceauth.RoleSandboxd,
+		"http://sandboxd.internal",
+		handlerRoundTripper{handler: isoSrv.Handler()},
+		5*time.Second,
+	)
+
+	// Missing GP-4 proof rejected with 403 BEFORE egress is called!
+	if err := isoClient.PostJSON(context.Background(), "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
+		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-1",
+		URL:       goodURL,
 		Allowlist: []string{"docs.example.com"},
 		Proof:     nil,
 	}, &wrResp); err == nil || !strings.Contains(err.Error(), "(403)") {
@@ -581,9 +643,8 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 	}
 
 	// Valid GP-4 proof on web-read succeeds and strips script/hidden text
-	goodURL := "https://docs.example.com/guide"
-	wrProof := signGP4(guardPriv, "guard-sbx-1", rpc.GP4, "ws-1", "run-1", "step-1", sandboxd.CanonicalWebReadContent(goodURL), rpc.VerdictAllow, now, now+30)
-	if err := engineClient.PostJSON(ctx, "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
+	wrResp = rpc.WebReadResp{}
+	if err := isoClient.PostJSON(context.Background(), "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
 		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-1",
 		URL:       goodURL,
 		Allowlist: []string{"docs.example.com"},
@@ -595,11 +656,11 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 		t.Fatalf("unexpected web-read result: %+v", wrResp)
 	}
 
-	// CAPTCHA/403 page via web-read sets ServiceBlocked=true and stops cleanly
+	// CAPTCHA/403 page via web-read sets ServiceBlocked=true and clears BOTH title & clean_text (F-520 MUST NOT 5)
 	capURL := "https://docs.example.com/captcha"
 	capProof := signGP4(guardPriv, "guard-sbx-1", rpc.GP4, "ws-1", "run-1", "step-2", sandboxd.CanonicalWebReadContent(capURL), rpc.VerdictAllow, now, now+30)
 	wrResp = rpc.WebReadResp{}
-	if err := engineClient.PostJSON(ctx, "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
+	if err := isoClient.PostJSON(context.Background(), "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
 		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-2",
 		URL:       capURL,
 		Allowlist: []string{"docs.example.com"},
@@ -607,13 +668,13 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 	}, &wrResp); err != nil {
 		t.Fatalf("web-read captcha failed rpc: %v", err)
 	}
-	if !wrResp.ServiceBlocked || wrResp.CleanText != "" {
-		t.Fatalf("expected ServiceBlocked=true on captcha page, got %+v", wrResp)
+	if !wrResp.ServiceBlocked || wrResp.Title != "" || wrResp.CleanText != "" {
+		t.Fatalf("expected ServiceBlocked=true with empty title/clean_text on captcha page, got %+v", wrResp)
 	}
 
-	// Check /sandbox/v1/file-inspect rejects ELF binary
-	var fiResp rpc.FileInspectResp
-	if err := engineClient.PostJSON(ctx, "/sandbox/v1/file-inspect", "sandbox.file_inspect", rpc.FileInspectReq{
+	// Check /sandbox/v1/file-inspect rejects ELF binary inside isolated file_inspect sandbox
+	fiResp = rpc.FileInspectResp{}
+	if err := isoClient.PostJSON(context.Background(), "/sandbox/v1/file-inspect", "sandbox.file_inspect", rpc.FileInspectReq{
 		WorkspaceID: "ws-1", RunID: "run-1",
 		Filename: "evil.txt",
 		Content:  []byte{0x7f, 'E', 'L', 'F', 0x02},
@@ -622,25 +683,6 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 	}
 	if fiResp.Safe {
 		t.Fatal("expected ELF upload to return Safe=false")
-	}
-
-	// Check /sandbox/v1/mcp-exec in no_isolation mode: valid GP-4 proof STILL refused fail-closed (OD-65)!
-	mcpArgs := map[string]any{"x": float64(7)}
-	mcpProof := signGP4(guardPriv, "guard-sbx-1", rpc.GP4, "ws-1", "run-1", "step-3", sandboxd.CanonicalMCPExecContent("double", mcpArgs), rpc.VerdictAllow, now, now+30)
-	var mcpResp rpc.MCPExecResp
-	err = engineClient.PostJSON(ctx, "/sandbox/v1/mcp-exec", "sandbox.mcp_exec", rpc.MCPExecReq{
-		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-3",
-		Image: "ghcr.io/duckduck/mcp-math:v1", Command: []string{"/mcp"},
-		ToolName: "double", Arguments: mcpArgs, TimeoutSec: 5,
-		Proof: mcpProof,
-	}, &mcpResp)
-	if err == nil || !strings.Contains(err.Error(), "ERR_ISOLATION_UNAVAILABLE") || !strings.Contains(err.Error(), "(503)") {
-		t.Fatalf("expected 503 ERR_ISOLATION_UNAVAILABLE in no_isolation mode, got %v", err)
-	}
-
-	cancel()
-	if err := <-srvErrCh; err != nil {
-		t.Fatalf("sandboxd UDS server exit error: %v", err)
 	}
 
 	// 2. Test /sandbox/v1/mcp-exec with container_runc_dev driver + real sdk/mcp Server AND GP-4 proof enforcement!
@@ -687,7 +729,7 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 	for i, bp := range badProofs {
 		err := devClient.PostJSON(context.Background(), "/sandbox/v1/mcp-exec", "sandbox.mcp_exec", rpc.MCPExecReq{
 			WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-3",
-			Image: "ghcr.io/duckduck/mcp-math:v1", Command: []string{"/mcp"},
+			Image: pinnedMCPImg, Command: []string{"/mcp"},
 			ToolName: "double", Arguments: mcpArgs, TimeoutSec: 5,
 			Proof: bp,
 		}, &mcpResp)
@@ -700,7 +742,7 @@ func TestSandboxdServerEndpointsAndGP4Proof(t *testing.T) {
 	mcpResp = rpc.MCPExecResp{}
 	if err := devClient.PostJSON(context.Background(), "/sandbox/v1/mcp-exec", "sandbox.mcp_exec", rpc.MCPExecReq{
 		WorkspaceID: "ws-1", RunID: "run-1", StepID: "step-3",
-		Image: "ghcr.io/duckduck/mcp-math:v1", Command: []string{"/mcp"},
+		Image: pinnedMCPImg, Command: []string{"/mcp"},
 		ToolName: "double", Arguments: mcpArgs, TimeoutSec: 5,
 		Proof: mcpProof,
 	}, &mcpResp); err != nil {

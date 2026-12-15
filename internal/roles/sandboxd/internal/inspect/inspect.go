@@ -9,9 +9,11 @@ import (
 	"compress/gzip"
 	"html"
 	"io"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -87,27 +89,52 @@ func InspectHTML(urlStr, rawHTML string) rpc.WebReadResp {
 }
 
 // InspectHTTPResponse inspects HTTP status, headers, and HTML body for service blocks and hidden content (F-520).
-// On CAPTCHA / Cloudflare / WAF / access-denied / login-wall detection, it sets ServiceBlocked=true and NEVER bypasses (OD-47, OD-126, SR-67).
+// On CAPTCHA / Cloudflare / WAF / access-denied / login-wall detection, it sets ServiceBlocked=true,
+// clears BOTH Title and CleanText (ZERO block-screen text leakage per OD-126/F-520 MUST NOT 5!), and NEVER bypasses.
 func InspectHTTPResponse(urlStr string, statusCode int, headers map[string]string, rawHTML string) rpc.WebReadResp {
 	resp := rpc.WebReadResp{
-		URL: urlStr,
+		URL:       urlStr,
+		FinalURL:  urlStr,
+		Checked:   []string{"http_status", "html_sanitize", "hidden_text_scan", "site_block_detect"},
+		Unchecked: []string{"encrypted_tunnel_payload"},
 	}
 
-	// Step 1: Parse & sanitize HTML first so we have clean title and visible text for accurate detection.
-	parsed := sanitizeHTML(rawHTML)
-	resp.Title = parsed.title
+	// Step 0: Reject download attempts immediately (F-520).
+	if IsDownloadResponse(headers) {
+		resp.UnopenedReason = "download_attempt"
+		resp.Verdict = VerdictRejected
+		return resp
+	}
+
+	// Step 1: Parse & sanitize HTML first so we have clean title, links, hidden spans, and visible text.
+	parsed := sanitizeHTML(rawHTML, urlStr)
 	resp.StrippedScripts = parsed.strippedScripts
 	resp.HiddenTextFound = parsed.hiddenTextFound
+	resp.HiddenSpans = parsed.hiddenSpans
 
 	// Step 2: Check for CAPTCHA / Cloudflare / WAF / Access Denied / Login Wall (SR-67, OD-126).
 	if blocked, reason := detectServiceBlock(statusCode, headers, rawHTML, parsed.title, parsed.cleanText); blocked {
 		resp.ServiceBlocked = true
+		resp.BlockMethod = CanonicalBlockMethod(reason)
 		resp.BlockReason = reason
+		resp.UnopenedReason = "site_blocked"
+		resp.DetectedAt = time.Now().UTC()
+		// F-520 MUST NOT 5 (UC-016 E4): NEVER include block-screen title, text, or hidden spans!
+		resp.Title = ""
 		resp.CleanText = ""
+		resp.Links = nil
+		resp.HiddenSpans = nil
+		resp.Verdict = VerdictRejected
 		return resp
 	}
 
-	// Step 3: Also flag prompt-injection directives if found in visible text? Keep CleanText bounded to 64 KiB.
+	// Step 3: Populate sanitized content, links, and explicit truncation marker (F-520).
+	resp.Title = parsed.title
+	resp.Links = parsed.links
+	resp.Verdict = VerdictSafe
+	if len(parsed.cleanText) > MaxCleanTextBytes {
+		resp.Truncated = true
+	}
 	resp.CleanText = truncateUTF8(parsed.cleanText, MaxCleanTextBytes)
 	return resp
 }
@@ -115,6 +142,8 @@ func InspectHTTPResponse(urlStr string, statusCode int, headers map[string]strin
 type htmlSanitizeResult struct {
 	title           string
 	cleanText       string
+	links           []string
+	hiddenSpans     []string
 	strippedScripts int
 	hiddenTextFound bool
 }
@@ -144,11 +173,13 @@ var (
 	}
 )
 
-func sanitizeHTML(raw string) htmlSanitizeResult {
+func sanitizeHTML(raw, baseURL string) htmlSanitizeResult {
 	var res htmlSanitizeResult
 	var out strings.Builder
 	var titleBuf strings.Builder
 	inTitle := false
+	parsedBase, _ := url.Parse(baseURL)
+	seenLinks := make(map[string]struct{})
 
 	n := len(raw)
 	i := 0
@@ -246,13 +277,36 @@ func sanitizeHTML(raw string) htmlSanitizeResult {
 			continue
 		}
 
-		// Strip hidden elements (display:none, visibility:hidden, opacity:0, font-size:0, hidden attr, etc.).
+		// Collect normalized absolute links from <a href="..."> (F-520).
+		if tagName == "a" && !isClosing {
+			if href := strings.TrimSpace(attrs["href"]); href != "" && len(res.links) < 100 {
+				if ref, err := url.Parse(href); err == nil {
+					if parsedBase != nil {
+						ref = parsedBase.ResolveReference(ref)
+					}
+					scheme := strings.ToLower(ref.Scheme)
+					if scheme == "http" || scheme == "https" {
+						abs := ref.String()
+						if _, dup := seenLinks[abs]; !dup {
+							seenLinks[abs] = struct{}{}
+							res.links = append(res.links, abs)
+						}
+					}
+				}
+			}
+		}
+
+		// Strip hidden elements (display:none, visibility:hidden, opacity:0, font-size:0, hidden attr, etc.)
+		// while preserving tagged hidden text spans for GP-6 / F-414 inspection (F-520 MUST 5).
 		if isHiddenElement(attrs) {
 			if !selfClosing && !voidHTMLTags[tagName] {
 				inner, nextIdx := consumeNestedElement(raw, i, tagName)
 				i = nextIdx
-				if strings.TrimSpace(stripTagsRough(inner)) != "" {
+				if plain := strings.TrimSpace(stripTagsRough(inner)); plain != "" {
 					res.hiddenTextFound = true
+					if len(res.hiddenSpans) < 32 {
+						res.hiddenSpans = append(res.hiddenSpans, "[hidden_text] "+truncateUTF8(plain, 512))
+					}
 				}
 			}
 			continue

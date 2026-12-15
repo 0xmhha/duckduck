@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Package sandboxd implements DuckDuck's isolated sandboxd role (CP-25, ADR-004, OD-166):
-// F-502 isolation status reporting, F-520 safe web reading via egress proxy,
-// F-530 file inspection, GP-4 proof-verified container MCP execution (fail-closed on no_isolation),
-// and F-552 run resource cleanup.
+//   - F-501 D-61 immutable 4-profile registry & tighten-only limits
+//   - F-502 3-tier isolation runtime, startup/hourly/manual self-check & fail-closed enforcement
+//   - F-503 hardened container execution, digest pinning & per-workspace concurrency quotas
+//   - F-504 8-step lifecycle teardown, orphan reaper & F-513 surrogate revocation
+//   - F-520/F-521 safe web reading & headless browser isolation via egress proxy
+//   - F-530 8-step file inspection with D-62 signed malware bundles inside isolated --network=none worker
+//   - F-540/F-612 GP-4 proof-verified container plugin / MCP execution & active-sandbox revocation
+//   - F-550 7-stage Single Export Gate (incl. GP-6 Guard inspection)
+//   - F-551/F-552 workspace-isolated D-21 records/scans/artifacts & 5-scope retention cleanup
 package sandboxd
 
 import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -18,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +34,11 @@ import (
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/lib/obs"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/browser"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/d21"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/exportgate"
 	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/inspect"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/profile"
 	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/runtime"
 )
 
@@ -38,11 +50,15 @@ const (
 	MaxProofTTLSeconds = 35
 	// MaxProofClockSkewSeconds allows minor clock drift on IssuedAt.
 	MaxProofClockSkewSeconds = 5
-	// MaxFileInspectEnvelopeBytes allows a >10 MiB file (base64 encoded in JSON) to reach InspectFile for explicit bomb rejection.
-	MaxFileInspectEnvelopeBytes = 20 << 20
+	// MaxFileInspectEnvelopeBytes allows a 25 MiB raw file (base64 encoded in JSON + envelope metadata) to reach F-530 Step 1.
+	MaxFileInspectEnvelopeBytes = 40 << 20
+	// DefaultSelfCheckInterval is the F-502 hourly runtime recheck cadence.
+	DefaultSelfCheckInterval = time.Hour
+	// DefaultOrphanReapInterval is the F-504 orphan container sweep cadence.
+	DefaultOrphanReapInterval = 5 * time.Minute
 )
 
-// Sentinel errors for sandboxd GP-4 proof verification and proxy dependency enforcement.
+// Sentinel errors for sandboxd GP-4 proof verification, isolation enforcement, and policy gates.
 var (
 	ErrProofMissing       = errors.New("ERR_GUARD_PROOF_MISSING")
 	ErrProofInvalid       = errors.New("ERR_GUARD_PROOF_INVALID")
@@ -51,6 +67,8 @@ var (
 	ErrProofHashMismatch  = errors.New("ERR_GUARD_HASH_MISMATCH")
 	ErrGuardPubKeyFailed  = errors.New("ERR_GUARD_PUBKEY_UNAVAILABLE")
 	ErrEgressUnavailable  = errors.New("ERR_SANDBOX_EGRESS_UNAVAILABLE")
+	ErrPluginRevoked      = errors.New("ERR_PLUGIN_REVOKED")
+	ErrUnverifiedSecret   = errors.New("ERR_UNVERIFIED_PLUGIN_SECRET_DENIED")
 )
 
 // KeysClient is the minimal keys RPC subset allowed for the sandboxd role (OD-167).
@@ -62,6 +80,12 @@ type KeysClient interface {
 // sandboxd MUST NEVER initiate direct external network connections.
 type EgressProxyClient interface {
 	ProxyHTTP(ctx context.Context, req rpc.EgressHTTPReq) (*rpc.EgressHTTPResp, error)
+}
+
+// EgressSurrogateClient manages F-513 D-58 opaque surrogates inside egress (optional interface satisfied by UDS client).
+type EgressSurrogateClient interface {
+	IssueSurrogate(ctx context.Context, req rpc.IssueSurrogateReq) (*rpc.IssueSurrogateResp, error)
+	RevokeSurrogate(ctx context.Context, req rpc.RevokeSurrogateReq) (*rpc.RevokeSurrogateResp, error)
 }
 
 type udsEgressClient struct {
@@ -84,31 +108,77 @@ func (c *udsEgressClient) ProxyHTTP(ctx context.Context, req rpc.EgressHTTPReq) 
 	return &resp, nil
 }
 
+func (c *udsEgressClient) IssueSurrogate(ctx context.Context, req rpc.IssueSurrogateReq) (*rpc.IssueSurrogateResp, error) {
+	var resp rpc.IssueSurrogateResp
+	if err := c.uds.PostJSON(ctx, "/egress/v1/surrogate/issue", "surrogate.issue", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *udsEgressClient) RevokeSurrogate(ctx context.Context, req rpc.RevokeSurrogateReq) (*rpc.RevokeSurrogateResp, error) {
+	var resp rpc.RevokeSurrogateResp
+	if err := c.uds.PostJSON(ctx, "/egress/v1/surrogate/revoke", "surrogate.revoke", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // Config configures the isolated sandboxd role server.
 type Config struct {
-	Identity     *serviceauth.Identity
-	KeysClient   KeysClient
-	EgressClient EgressProxyClient
-	EgressUDS    *serviceauth.UDSClient // Convenience alternative to EgressClient
-	Driver       runtime.SandboxRuntime // Optional explicit driver; if nil, auto-detected via DetectStatus
-	DevAllowRunc bool                   // --sandbox-dev-runc opt-in for local dev Docker
-	DockerBin    string                 // Optional custom docker binary path
-	Now          func() time.Time
-	Logger       *obs.Logger
+	Identity           *serviceauth.Identity
+	KeysClient         KeysClient
+	EgressClient       EgressProxyClient
+	EgressUDS          *serviceauth.UDSClient // Convenience alternative to EgressClient
+	GuardUDS           *serviceauth.UDSClient // F-550 Stage 7 GP-6 Guard inspection
+	GP6Checker         exportgate.GP6Checker  // Optional test override for GP-6
+	CoreUDS            *serviceauth.UDSClient // F-502/F-551/F-552 audit + urgent sandbox alerts
+	CoreAuditFn        func(ctx context.Context, req rpc.AuditAppendReq) error
+	CoreAlertFn        func(ctx context.Context, req rpc.SandboxAlertReq) error
+	Driver             runtime.SandboxRuntime // Optional explicit driver; if nil, auto-detected via DetectStatus
+	DevAllowRunc       bool                   // --sandbox-dev-runc opt-in for local dev Docker
+	DockerBin          string                 // Optional custom docker binary path
+	DataDir            string                 // Encrypted D-21 store directory (empty = memory-only)
+	ProxyNetwork       string                 // Isolated egress-proxy container network (when proxy_only)
+	ProxyURL           string                 // Egress proxy URL visible inside sandbox network
+	ProfileImages      map[string]string      // Optional digest-pinned @sha256: image overrides per profile
+	MalwareBundleMgr   *inspect.MalwareBundleManager
+	ImageVerifyPubKey  ed25519.PublicKey // Optional F-540/F-612 Ed25519 signature verifier for plugin images
+	SelfCheckInterval  time.Duration
+	OrphanReapInterval time.Duration
+	Now                func() time.Time
+	Logger             *obs.Logger
 }
 
 // Server serves sandboxd RPCs over an internal UDS (or in-process HTTP handler for tests).
 type Server struct {
-	id     *serviceauth.Identity
-	keys   KeysClient
-	egress EgressProxyClient
-	driver runtime.SandboxRuntime
-	now    func() time.Time
-	logger *obs.Logger
-	mux    *http.ServeMux
+	id                *serviceauth.Identity
+	keys              KeysClient
+	egress            EgressProxyClient
+	surrogates        EgressSurrogateClient
+	gp6               exportgate.GP6Checker
+	coreUDS           *serviceauth.UDSClient
+	coreAuditFn       func(ctx context.Context, req rpc.AuditAppendReq) error
+	coreAlertFn       func(ctx context.Context, req rpc.SandboxAlertReq) error
+	driver            runtime.SandboxRuntime
+	profiles          *profile.Registry
+	d21               *d21.Store
+	malwareMgr        *inspect.MalwareBundleManager
+	proxyNetwork      string
+	proxyURL          string
+	imageVerifyPubKey ed25519.PublicKey
+	selfCheckInt      time.Duration
+	orphanReapInt     time.Duration
+	now               func() time.Time
+	logger            *obs.Logger
+	mux               *http.ServeMux
 
 	pubMu  sync.RWMutex
 	pubKey cachedPubKey
+
+	revMu          sync.RWMutex
+	revokedDigests map[string]string // sha256:... -> reason
+	revokedPlugins map[string]string // plugin_id -> reason
 }
 
 type cachedPubKey struct {
@@ -130,9 +200,50 @@ func NewServer(cfg Config) (*Server, error) {
 	if egressClient == nil && cfg.EgressUDS != nil {
 		egressClient = NewUDSEgressClient(cfg.EgressUDS)
 	}
+	var surrClient EgressSurrogateClient
+	if sc, ok := egressClient.(EgressSurrogateClient); ok {
+		surrClient = sc
+	}
+
+	gp6Fn := cfg.GP6Checker
+	if gp6Fn == nil && cfg.GuardUDS != nil {
+		guardUDS := cfg.GuardUDS
+		gp6Fn = func(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error) {
+			var resp rpc.GuardCheckResp
+			if err := guardUDS.PostJSON(ctx, "/guard/v1/check", "guard.check", req, &resp); err != nil {
+				return nil, err
+			}
+			return &resp, nil
+		}
+	}
+
 	drv := cfg.Driver
 	if drv == nil {
 		drv, _ = runtime.SelectDriver(cfg.DevAllowRunc, cfg.DockerBin)
+	}
+
+	reg, err := profile.NewDefaultRegistry(cfg.ProfileImages)
+	if err != nil {
+		return nil, fmt.Errorf("sandboxd: init D-61 profile registry: %w", err)
+	}
+
+	d21Store, err := d21.NewStore(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("sandboxd: init D-21 store: %w", err)
+	}
+
+	malwareMgr := cfg.MalwareBundleMgr
+	if malwareMgr == nil {
+		malwareMgr = inspect.NewMalwareBundleManager(nil, nowFn, true)
+	}
+
+	selfCheckInt := cfg.SelfCheckInterval
+	if selfCheckInt <= 0 {
+		selfCheckInt = DefaultSelfCheckInterval
+	}
+	orphanReapInt := cfg.OrphanReapInterval
+	if orphanReapInt <= 0 {
+		orphanReapInt = DefaultOrphanReapInterval
 	}
 
 	logger := cfg.Logger
@@ -141,20 +252,39 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		id:     cfg.Identity,
-		keys:   cfg.KeysClient,
-		egress: egressClient,
-		driver: drv,
-		now:    nowFn,
-		logger: logger,
+		id:                cfg.Identity,
+		keys:              cfg.KeysClient,
+		egress:            egressClient,
+		surrogates:        surrClient,
+		gp6:               gp6Fn,
+		coreUDS:           cfg.CoreUDS,
+		coreAuditFn:       cfg.CoreAuditFn,
+		coreAlertFn:       cfg.CoreAlertFn,
+		driver:            drv,
+		profiles:          reg,
+		d21:               d21Store,
+		malwareMgr:        malwareMgr,
+		proxyNetwork:      strings.TrimSpace(cfg.ProxyNetwork),
+		proxyURL:          strings.TrimSpace(cfg.ProxyURL),
+		imageVerifyPubKey: cfg.ImageVerifyPubKey,
+		selfCheckInt:      selfCheckInt,
+		orphanReapInt:     orphanReapInt,
+		now:               nowFn,
+		logger:            logger,
+		revokedDigests:    make(map[string]string),
+		revokedPlugins:    make(map[string]string),
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/sandbox/v1/status", serviceauth.RequireCaller(cfg.Identity, "sandbox.status", http.HandlerFunc(s.handleStatus)))
+	mux.Handle("/sandbox/v1/self-check", serviceauth.RequireCaller(cfg.Identity, "sandbox.self_check", http.HandlerFunc(s.handleSelfCheck)))
 	mux.Handle("/sandbox/v1/web-read", serviceauth.RequireCaller(cfg.Identity, "sandbox.web_read", http.HandlerFunc(s.handleWebRead)))
 	mux.Handle("/sandbox/v1/file-inspect", serviceauth.RequireCaller(cfg.Identity, "sandbox.file_inspect", http.HandlerFunc(s.handleFileInspect)))
 	mux.Handle("/sandbox/v1/mcp-exec", serviceauth.RequireCaller(cfg.Identity, "sandbox.mcp_exec", http.HandlerFunc(s.handleMCPExec)))
 	mux.Handle("/sandbox/v1/cleanup", serviceauth.RequireCaller(cfg.Identity, "sandbox.cleanup", http.HandlerFunc(s.handleCleanup)))
+	mux.Handle("/sandbox/v1/records", serviceauth.RequireCaller(cfg.Identity, "sandbox.records", http.HandlerFunc(s.handleRecords)))
+	mux.Handle("/sandbox/v1/revoke-digest", serviceauth.RequireCaller(cfg.Identity, "sandbox.revoke_digest", http.HandlerFunc(s.handleRevokeDigest)))
+	mux.Handle("/sandbox/v1/profile-limits", serviceauth.RequireCaller(cfg.Identity, "sandbox.profile_limits", http.HandlerFunc(s.handleProfileLimits)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux = mux
 
@@ -166,6 +296,82 @@ func (s *Server) Handler() http.Handler { return s.mux }
 
 // Driver returns the active SandboxRuntime driver.
 func (s *Server) Driver() runtime.SandboxRuntime { return s.driver }
+
+// Profiles returns the D-61 Sandbox Profile registry.
+func (s *Server) Profiles() *profile.Registry { return s.profiles }
+
+// D21Store returns the workspace-isolated D-21 store.
+func (s *Server) D21Store() *d21.Store { return s.d21 }
+
+// StartBackgroundLoops starts the F-502 hourly isolation self-check and F-504 orphan container reaper.
+func (s *Server) StartBackgroundLoops(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(s.selfCheckInt)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.RunSelfCheck(ctx)
+			}
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(s.orphanReapInt)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = s.driver.ReapOrphans(ctx, time.Duration(profile.MaxSandboxLifetimeSec)*time.Second)
+			}
+		}
+	}()
+}
+
+// CurrentStatus returns SandboxStatusResp enriched with immutable D-61 profile digests.
+func (s *Server) CurrentStatus() rpc.SandboxStatusResp {
+	st := s.driver.Status()
+	st.Profiles = s.profiles.Digests()
+	return st
+}
+
+// RunSelfCheck executes an F-502 runtime isolation self-check, emits audit events, and alerts core
+// if the host transitions to fail-closed no_isolation.
+func (s *Server) RunSelfCheck(ctx context.Context) rpc.SandboxStatusResp {
+	prevMode := s.driver.Mode()
+	res := s.driver.SelfCheck(ctx)
+	auditResult := "ok"
+	if !res.Passed {
+		auditResult = "denied"
+	}
+	s.emitAudit(ctx, rpc.AuditAppendReq{
+		ChainScope: "platform",
+		EventKind:  "isolation_check_run",
+		ActorKind:  "system",
+		TargetRefs: []string{"mode:" + string(res.Mode), "reason:" + res.ReasonCode},
+		Result:     auditResult,
+	})
+	if prevMode != res.Mode {
+		s.emitAudit(ctx, rpc.AuditAppendReq{
+			ChainScope: "platform",
+			EventKind:  "isolation_runtime_changed",
+			ActorKind:  "system",
+			TargetRefs: []string{"from:" + string(prevMode), "to:" + string(res.Mode)},
+			Result:     auditResult,
+		})
+		if res.Mode == rpc.IsolationNone {
+			s.emitAlert(ctx, rpc.SandboxAlertReq{
+				EventKind: "sandbox_unavailable_features_disabled",
+				Title:     "격리 런타임 장애로 격리 기능이 중단되었어요",
+				Body:      fmt.Sprintf("격리 런타임 자체 점검에 실패(%s)하여 웹 읽기, 파일 검사, 컨테이너 플러그인 실행을 안전하게 차단했어요.", res.ReasonCode),
+			})
+		}
+	}
+	return s.CurrentStatus()
+}
 
 // Serve accepts connections on ln until ctx is cancelled or Serve returns an error.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
@@ -396,6 +602,45 @@ func isLowerHexSHA256(h string) bool {
 	return true
 }
 
+func (s *Server) isRevoked(pluginID, image string) (bool, string) {
+	dig := profile.ExtractDigest(image)
+	s.revMu.RLock()
+	defer s.revMu.RUnlock()
+	if pluginID != "" {
+		if reason, ok := s.revokedPlugins[pluginID]; ok {
+			return true, reason
+		}
+	}
+	if dig != "" {
+		if reason, ok := s.revokedDigests[strings.ToLower(dig)]; ok {
+			return true, reason
+		}
+	}
+	return false, ""
+}
+
+func (s *Server) emitAudit(ctx context.Context, req rpc.AuditAppendReq) {
+	if s.coreAuditFn != nil {
+		_ = s.coreAuditFn(ctx, req)
+		return
+	}
+	if s.coreUDS != nil {
+		var resp rpc.AuditAppendResp
+		_ = s.coreUDS.PostJSON(ctx, "/internal/v1/audit/append", "audit.append", req, &resp)
+	}
+}
+
+func (s *Server) emitAlert(ctx context.Context, req rpc.SandboxAlertReq) {
+	if s.coreAlertFn != nil {
+		_ = s.coreAlertFn(ctx, req)
+		return
+	}
+	if s.coreUDS != nil {
+		var resp rpc.SandboxAlertResp
+		_ = s.coreUDS.PostJSON(ctx, "/internal/v1/sandbox/alert", "sandbox.alert", req, &resp)
+	}
+}
+
 // --- Handlers ---
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -411,7 +656,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.driver.Status())
+	writeJSON(w, http.StatusOK, s.CurrentStatus())
+}
+
+func (s *Server) handleSelfCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.RunSelfCheck(r.Context()))
 }
 
 func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
@@ -419,6 +672,12 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Gate 0 (F-502 MUST 3 / F-520 MUST 1): Fail closed when no isolation runtime is available!
+	if s.driver.Mode() == rpc.IsolationNone {
+		http.Error(w, runtime.ErrIsolationUnavailable.Error()+": 격리 검사 환경이 없어 이 기능을 쓸 수 없어요", http.StatusServiceUnavailable)
+		return
+	}
+
 	var req rpc.WebReadReq
 	if err := decodeJSON(r.Body, 1<<20, &req); err != nil {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
@@ -435,31 +694,294 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Gate 2: Fetch strictly via isolated egress proxy (NEVER direct outbound network from sandboxd!).
+	// Gate 2: Resolve fixed D-61 web_read profile (caller can NEVER override or loosen profile, F-501).
+	prof, err := s.profiles.ResolveForToolKind("web_read")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var browserSpec browser.LaunchSpec
+	if req.BrowserMode {
+		var bErr error
+		browserSpec, bErr = browser.BuildLaunchSpec(req.URL, req.Allowlist, s.proxyURL, req.Locale, req.Timezone, prof.Limits.OpTimeoutSec)
+		if bErr != nil {
+			http.Error(w, bErr.Error(), http.StatusForbidden)
+			return
+		}
+	}
+
+	// Gate 3: Fetch strictly via isolated egress proxy (NEVER direct outbound network from sandboxd!).
 	if s.egress == nil {
 		http.Error(w, ErrEgressUnavailable.Error()+": egress proxy client not configured", http.StatusServiceUnavailable)
 		return
 	}
+
+	sandboxID := d21.NewID("sbx")
+	now := s.now().UTC()
+	s.d21.RecordSandbox(rpc.SandboxRecordDTO{
+		SandboxID:       sandboxID,
+		WorkspaceID:     req.WorkspaceID,
+		RunID:           req.RunID,
+		StepID:          req.StepID,
+		ProfileName:     prof.Name,
+		ProfileEdition:  prof.Edition,
+		IsolationMode:   s.driver.Mode(),
+		ImageDigest:     profile.ExtractDigest(prof.ImageDigest),
+		EffectiveLimits: prof.Limits,
+		CreatedAt:       now,
+		SourceKind:      d21.SourceRun,
+	})
+	endReason := "completed"
+	defer func() {
+		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
+	}()
+
 	httpResp, err := s.egress.ProxyHTTP(r.Context(), rpc.EgressHTTPReq{
-		WorkspaceID: req.WorkspaceID,
-		RunID:       req.RunID,
-		StepID:      req.StepID,
-		Method:      http.MethodGet,
-		URL:         req.URL,
-		Headers: map[string]string{
-			"Accept":     "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-			"User-Agent": "DuckDuck-SafeWebRead/1.0",
-		},
-		Allowlist: req.Allowlist,
-		Proof:     req.Proof,
+		WorkspaceID:    req.WorkspaceID,
+		RunID:          req.RunID,
+		StepID:         req.StepID,
+		SandboxID:      sandboxID,
+		ProfileName:    prof.Name,
+		Method:         http.MethodGet,
+		URL:            req.URL,
+		Headers:        map[string]string{"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1", "User-Agent": "DuckDuck-SafeWebRead/1.0"},
+		Allowlist:      req.Allowlist,
+		AllowedMethods: prof.AllowedMethods,
+		Proof:          req.Proof,
 	})
 	if err != nil {
+		endReason = "egress_failed"
 		http.Error(w, "egress fetch failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 
-	// Gate 3: Inspect HTML for CAPTCHA/WAF/login blocks, strip scripts/hidden text, extract clean text (F-520).
-	result := inspect.InspectHTTPResponse(req.URL, httpResp.StatusCode, httpResp.Headers, httpResp.Body)
+	s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+		Timestamp: s.now().UTC(),
+		Category:  "connect",
+		Target:    req.URL,
+		Verdict:   "allow",
+		BytesSent: httpResp.BytesSent,
+		BytesRecv: httpResp.BytesReceived,
+	})
+
+	finalURL := httpResp.FinalURL
+	if finalURL == "" {
+		finalURL = req.URL
+	}
+
+	// Gate 3b (F-520): Reject cross-registrable-domain redirects & download responses BEFORE opening body!
+	if inspect.IsCrossRegistrableDomain(req.URL, finalURL) {
+		endReason = "cross_domain_redirect"
+		s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+			Timestamp:  s.now().UTC(),
+			Category:   "block",
+			Target:     finalURL,
+			Verdict:    "block",
+			Suspicious: true,
+			Detail:     "cross_domain_redirect",
+		})
+		scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+			WorkspaceID:   req.WorkspaceID,
+			SandboxID:     sandboxID,
+			RunOrCheckID:  req.RunID,
+			SourceKind:    d21.SourceRun,
+			Target:        req.URL,
+			Verdict:       d21.VerdictSuspicious,
+			PassedToAgent: false,
+			Checked:       []string{"redirect_domain_boundary"},
+			Unchecked:     []string{"html_sanitize"},
+			BlockedCount:  1,
+		}, false)
+		writeJSON(w, http.StatusOK, rpc.WebReadResp{
+			URL:            req.URL,
+			FinalURL:       finalURL,
+			UnopenedReason: "cross_domain_redirect",
+			SandboxID:      sandboxID,
+			ScanID:         scan.ScanID,
+			Verdict:        d21.VerdictSuspicious,
+			Checked:        scan.Checked,
+			Unchecked:      scan.Unchecked,
+			IsolationUsed:  s.driver.Mode(),
+		})
+		return
+	}
+
+	if inspect.IsDownloadResponse(httpResp.Headers) {
+		endReason = "download_attempt"
+		s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+			Timestamp:  s.now().UTC(),
+			Category:   "download",
+			Target:     req.URL,
+			Verdict:    "block",
+			Suspicious: true,
+			Detail:     "download_attempt",
+		})
+		scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+			WorkspaceID:   req.WorkspaceID,
+			SandboxID:     sandboxID,
+			RunOrCheckID:  req.RunID,
+			SourceKind:    d21.SourceRun,
+			Target:        req.URL,
+			Verdict:       d21.VerdictSuspicious,
+			PassedToAgent: false,
+			Checked:       []string{"download_header_check"},
+			Unchecked:     []string{"html_sanitize"},
+			BlockedCount:  1,
+		}, false)
+		writeJSON(w, http.StatusOK, rpc.WebReadResp{
+			URL:            req.URL,
+			FinalURL:       finalURL,
+			UnopenedReason: "download_attempt",
+			SandboxID:      sandboxID,
+			ScanID:         scan.ScanID,
+			Verdict:        d21.VerdictSuspicious,
+			Checked:        scan.Checked,
+			Unchecked:      scan.Unchecked,
+			IsolationUsed:  s.driver.Mode(),
+		})
+		return
+	}
+
+	// Gate 4: Execute HTML / browser extraction inside isolated D-61 web_read sandbox container!
+	var workerStdin []byte
+	workerSubcmd := "web-read"
+	if req.BrowserMode {
+		workerSubcmd = "browser-read"
+		workerStdin, _ = json.Marshal(WorkerBrowserReadPayload{
+			Spec:       browserSpec,
+			FinalURL:   finalURL,
+			StatusCode: httpResp.StatusCode,
+			Headers:    httpResp.Headers,
+			Body:       httpResp.Body,
+		})
+	} else {
+		workerStdin, _ = json.Marshal(WorkerWebReadPayload{
+			URL:        req.URL,
+			FinalURL:   finalURL,
+			StatusCode: httpResp.StatusCode,
+			Headers:    httpResp.Headers,
+			Body:       httpResp.Body,
+		})
+	}
+
+	execProf := prof
+	execProf.NetworkMode = profile.NetNone // Fetch already occurred via egress; extraction worker needs zero sockets!
+	execRes, execErr := s.driver.ExecProfile(r.Context(), runtime.ProfileExecSpec{
+		SandboxID:   sandboxID,
+		WorkspaceID: req.WorkspaceID,
+		RunID:       req.RunID,
+		StepID:      req.StepID,
+		Profile:     execProf,
+		Limits:      prof.Limits,
+		Command:     []string{"duckduck", "sandbox-worker", workerSubcmd},
+		Stdin:       workerStdin,
+	})
+	if execErr != nil {
+		endReason = "worker_failed"
+		if errors.Is(execErr, runtime.ErrIsolationUnavailable) {
+			http.Error(w, execErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(execErr, runtime.ErrQuotaExceeded) {
+			http.Error(w, execErr.Error(), http.StatusTooManyRequests)
+			return
+		}
+		if errors.Is(execErr, runtime.ErrExecTimeout) {
+			http.Error(w, execErr.Error(), http.StatusGatewayTimeout)
+			return
+		}
+		http.Error(w, "sandbox web-read worker failed: "+execErr.Error(), http.StatusBadGateway)
+		return
+	}
+
+	var result rpc.WebReadResp
+	if err := json.Unmarshal(execRes.Stdout, &result); err != nil {
+		endReason = "worker_invalid_output"
+		http.Error(w, "sandbox web-read worker returned invalid envelope", http.StatusBadGateway)
+		return
+	}
+	if result.FinalURL == "" {
+		result.FinalURL = finalURL
+	}
+
+	// Gate 5 (F-550): 7-Stage Single Export Gate (+ GP-6 Guard) on all exported web text!
+	verdict := d21.VerdictSafe
+	passedToAgent := !result.ServiceBlocked && result.UnopenedReason == ""
+	if result.ServiceBlocked {
+		verdict = d21.VerdictSuspicious
+		passedToAgent = false
+		endReason = "site_blocked"
+	} else if result.UnopenedReason != "" {
+		verdict = d21.VerdictSuspicious
+		passedToAgent = false
+		endReason = result.UnopenedReason
+	} else if result.CleanText != "" {
+		gateRes, gateErr := exportgate.Evaluate(r.Context(), exportgate.Envelope{
+			Kind:          exportgate.KindText,
+			Content:       []byte(result.CleanText),
+			AllowTruncate: true,
+			AllowedKinds:  prof.AllowedExports,
+			WorkspaceID:   req.WorkspaceID,
+			ExpectedWS:    req.WorkspaceID,
+			RunID:         req.RunID,
+			ExpectedRun:   req.RunID,
+			AgentID:       req.AgentID,
+			SandboxID:     sandboxID,
+			SourceURL:     req.URL,
+			ChecksRun:     result.Checked,
+			Timestamp:     s.now().UTC(),
+		}, s.gp6)
+		if gateErr != nil {
+			verdict = d21.VerdictDangerous
+			passedToAgent = false
+			endReason = "export_gate_blocked"
+			result.Title = ""
+			result.CleanText = ""
+			result.Links = nil
+			result.UnopenedReason = "export_gate_blocked"
+			result.BlockReason = gateErr.Error()
+			s.emitAlert(r.Context(), rpc.SandboxAlertReq{
+				WorkspaceID: req.WorkspaceID,
+				AgentID:     req.AgentID,
+				RunID:       req.RunID,
+				EventKind:   "sandbox_dangerous_behavior_killed",
+				Title:       "격리 웹 읽기에서 위험 콘텐츠가 차단되었어요",
+				Body:        "격리 반출 게이트 검사에서 허용되지 않는 패턴이 발견되어 결과를 에이전트에 전달하지 않고 폐기했어요.",
+				TargetRef:   sandboxID,
+			})
+		} else {
+			result.CleanText = gateRes.Text
+			result.Truncated = result.Truncated || gateRes.Truncated
+			if gateRes.InjectionTaint || result.HiddenTextFound {
+				verdict = d21.VerdictSuspicious
+			}
+		}
+	}
+
+	// Gate 6 (F-551 / F-552): Persist redacted D-21 scan & artifact metadata.
+	scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+		WorkspaceID:   req.WorkspaceID,
+		SandboxID:     sandboxID,
+		RunOrCheckID:  req.RunID,
+		SourceKind:    d21.SourceRun,
+		Target:        req.URL,
+		Verdict:       verdict,
+		PassedToAgent: passedToAgent,
+		Checked:       result.Checked,
+		Unchecked:     result.Unchecked,
+	}, false)
+	art := s.d21.RecordArtifact(d21.ExportArtifact{
+		WorkspaceID: req.WorkspaceID,
+		SandboxID:   sandboxID,
+		RunID:       req.RunID,
+		SourceKind:  d21.SourceRun,
+		SizeBytes:   len(result.CleanText),
+		CreatedAt:   s.now().UTC(),
+	})
+	result.SandboxID = sandboxID
+	result.ScanID = scan.ScanID
+	result.ArtifactID = art.ArtifactID
+	result.Verdict = verdict
 	result.IsolationUsed = s.driver.Mode()
 	writeJSON(w, http.StatusOK, result)
 }
@@ -469,12 +991,176 @@ func (s *Server) handleFileInspect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Gate 0 (F-502 MUST 3 / F-530 MUST 1): Fail closed when no isolation runtime is available!
+	if s.driver.Mode() == rpc.IsolationNone {
+		http.Error(w, runtime.ErrIsolationUnavailable.Error()+": 격리 검사 환경이 없어 이 기능을 쓸 수 없어요", http.StatusServiceUnavailable)
+		return
+	}
+
 	var req rpc.FileInspectReq
 	if err := decodeJSON(r.Body, MaxFileInspectEnvelopeBytes, &req); err != nil {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	result := inspect.InspectFile(req.Filename, req.Content)
+
+	prof, err := s.profiles.ResolveForToolKind("file_inspect")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	sourceKind := strings.TrimSpace(req.SourceKind)
+	if sourceKind == "" {
+		sourceKind = d21.SourceKnowledgeUpload
+	}
+
+	sandboxID := d21.NewID("sbx")
+	s.d21.RecordSandbox(rpc.SandboxRecordDTO{
+		SandboxID:       sandboxID,
+		WorkspaceID:     req.WorkspaceID,
+		RunID:           req.RunID,
+		ProfileName:     prof.Name,
+		ProfileEdition:  prof.Edition,
+		IsolationMode:   s.driver.Mode(),
+		ImageDigest:     profile.ExtractDigest(prof.ImageDigest),
+		EffectiveLimits: prof.Limits,
+		CreatedAt:       s.now().UTC(),
+		SourceKind:      sourceKind,
+		TargetID:        req.DocID,
+	})
+	endReason := "completed"
+	defer func() {
+		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
+	}()
+
+	// F-530 Step 2: Randomize filename inside sandbox (preserve only safe lowercase extension for magic consistency check).
+	safeExt := sanitizeFileExt(req.Filename)
+	randName := randomHexName(safeExt)
+	payloadBytes, _ := json.Marshal(WorkerFileInspectPayload{
+		Filename:       randName,
+		ContentType:    req.ContentType,
+		UnpackArchives: req.UnpackArchives,
+		Content:        req.Content,
+	})
+
+	// F-530: Run inside isolated --network=none file_inspect container; retry ONCE on crash -> else inconclusive!
+	var result rpc.FileInspectResp
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		execRes, execErr := s.driver.ExecProfile(r.Context(), runtime.ProfileExecSpec{
+			SandboxID:   sandboxID,
+			WorkspaceID: req.WorkspaceID,
+			RunID:       req.RunID,
+			Profile:     prof, // NetworkMode == NetNone (immutable)
+			Limits:      prof.Limits,
+			Command:     []string{"duckduck", "sandbox-worker", "file-inspect"},
+			Stdin:       payloadBytes,
+		})
+		if execErr != nil {
+			if errors.Is(execErr, runtime.ErrIsolationUnavailable) {
+				endReason = "isolation_unavailable"
+				http.Error(w, execErr.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			if errors.Is(execErr, runtime.ErrQuotaExceeded) {
+				endReason = "quota_exceeded"
+				http.Error(w, execErr.Error(), http.StatusTooManyRequests)
+				return
+			}
+			lastErr = execErr
+			continue
+		}
+		if execRes.ExitCode != 0 {
+			lastErr = fmt.Errorf("file-inspect worker exited with code %d", execRes.ExitCode)
+			continue
+		}
+		if decErr := json.Unmarshal(execRes.Stdout, &result); decErr != nil {
+			lastErr = decErr
+			continue
+		}
+		lastErr = nil
+		break
+	}
+
+	if lastErr != nil {
+		endReason = "worker_crashed"
+		result = rpc.FileInspectResp{
+			Safe:          false,
+			Verdict:       inspect.VerdictInconclusive,
+			BlockedReason: "sandbox_worker_failed: " + lastErr.Error(),
+			Checked:       []string{"sandbox_launch"},
+			Unchecked:     []string{"file_parse", "malware_signature_scan"},
+		}
+	}
+
+	// Gate 2 (F-550): 7-Stage Single Export Gate (+ GP-6) on extracted file text!
+	if result.Safe && result.CleanText != "" {
+		gateRes, gateErr := exportgate.Evaluate(r.Context(), exportgate.Envelope{
+			Kind:          exportgate.KindText,
+			Content:       []byte(result.CleanText),
+			AllowTruncate: true,
+			AllowedKinds:  prof.AllowedExports,
+			WorkspaceID:   req.WorkspaceID,
+			ExpectedWS:    req.WorkspaceID,
+			RunID:         req.RunID,
+			ExpectedRun:   req.RunID,
+			SandboxID:     sandboxID,
+			ChecksRun:     result.Checked,
+			Timestamp:     s.now().UTC(),
+		}, s.gp6)
+		if gateErr != nil {
+			result.Safe = false
+			result.Verdict = inspect.VerdictDangerous
+			result.CleanText = ""
+			result.BlockedReason = gateErr.Error()
+		} else {
+			result.CleanText = gateRes.Text
+			result.Truncated = result.Truncated || gateRes.Truncated
+		}
+	}
+
+	// Map inspect 4-way verdict to D-21 scan verdict.
+	d21Verdict := mapFileVerdictToD21(result.Verdict, result.Safe, result.HiddenTextFound)
+	passedToAgent := result.Safe && d21Verdict != d21.VerdictDangerous && d21Verdict != d21.VerdictInconclusive
+	if d21Verdict == d21.VerdictDangerous {
+		endReason = "dangerous_file_blocked"
+		s.emitAlert(r.Context(), rpc.SandboxAlertReq{
+			WorkspaceID: req.WorkspaceID,
+			RunID:       req.RunID,
+			EventKind:   "sandbox_dangerous_behavior_killed",
+			Title:       "파일 격리 검사에서 위험 파일이 차단되었어요",
+			Body:        fmt.Sprintf("파일 격리 검사 결과 위험 요소(%s)가 발견되어 즉시 차단하고 폐기했어요.", result.BlockedReason),
+			TargetRef:   sandboxID,
+		})
+	}
+
+	scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+		WorkspaceID:      req.WorkspaceID,
+		SandboxID:        sandboxID,
+		RunOrCheckID:     req.RunID,
+		SourceKind:       sourceKind,
+		TargetID:         req.DocID,
+		Target:           req.Filename,
+		Verdict:          d21Verdict,
+		PassedToAgent:    passedToAgent,
+		Checked:          result.Checked,
+		Unchecked:        result.Unchecked,
+		SignatureEdition: result.SignatureEdition,
+		SignatureStale:   result.SignatureStale,
+	}, false)
+	art := s.d21.RecordArtifact(d21.ExportArtifact{
+		WorkspaceID: req.WorkspaceID,
+		SandboxID:   sandboxID,
+		RunID:       req.RunID,
+		SourceKind:  sourceKind,
+		TargetID:    req.DocID,
+		SizeBytes:   len(result.CleanText),
+		CreatedAt:   s.now().UTC(),
+	})
+
+	result.SandboxID = sandboxID
+	result.ScanID = scan.ScanID
+	result.ArtifactID = art.ArtifactID
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -483,6 +1169,12 @@ func (s *Server) handleMCPExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Gate 0 (F-502 MUST 3 / OD-65): Fail closed on no_isolation!
+	if s.driver.Mode() == rpc.IsolationNone {
+		http.Error(w, runtime.ErrIsolationUnavailable.Error()+": 격리 검사 환경이 없어 이 기능을 쓸 수 없어요", http.StatusServiceUnavailable)
+		return
+	}
+
 	var req rpc.MCPExecReq
 	if err := decodeJSON(r.Body, 2<<20, &req); err != nil {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
@@ -495,9 +1187,108 @@ func (s *Server) handleMCPExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Gate 2: Run MCP stdio tool inside isolated container runtime; fail closed on no_isolation (OD-65)!
-	resp, err := s.driver.MCPExec(r.Context(), req)
+	// Gate 2 (F-540 MUST 4): Refuse revoked plugin or image digest immediately!
+	if revoked, reason := s.isRevoked(req.PluginID, req.Image); revoked {
+		http.Error(w, fmt.Sprintf("%s: %s", ErrPluginRevoked.Error(), reason), http.StatusForbidden)
+		return
+	}
+
+	// Gate 3 (F-501/F-540/F-612): Resolve fixed plugin_run profile, enforce @sha256: digest & host arch, tighten-only limits!
+	prof, err := s.profiles.ResolveForToolKind("plugin_run")
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := profile.ValidateImageDigest(req.Image, req.TargetArch, s.imageVerifyPubKey, req.ImageSignature); err != nil {
+		http.Error(w, runtime.ErrInvalidImage.Error()+": "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	effLimits, clamped := profile.TightenLimits(prof.Limits, req.ResourceLimits)
+
+	sandboxID := d21.NewID("sbx")
+
+	// Gate 4 (F-513 D-58 / OD-63): Issue opaque surrogates via egress — NEVER place plaintext secrets into sandbox!
+	surrogateEnv := make(map[string]string)
+	issuedSurrogates := false
+	if len(req.SecretRefs) > 0 {
+		if req.UnverifiedDevMode {
+			http.Error(w, ErrUnverifiedSecret.Error()+": unverified dev plugins cannot access secrets (OD-63)", http.StatusForbidden)
+			return
+		}
+		if s.surrogates == nil {
+			http.Error(w, ErrEgressUnavailable.Error()+": egress surrogate manager not configured", http.StatusServiceUnavailable)
+			return
+		}
+		for i, secretID := range req.SecretRefs {
+			sResp, sErr := s.surrogates.IssueSurrogate(r.Context(), rpc.IssueSurrogateReq{
+				WorkspaceID:       req.WorkspaceID,
+				RunID:             req.RunID,
+				SandboxID:         sandboxID,
+				PluginID:          req.PluginID,
+				SecretID:          secretID,
+				SecretScopeHosts:  req.AllowedDomains,
+				AllowlistHosts:    req.AllowedDomains,
+				UnverifiedDevMode: req.UnverifiedDevMode,
+			})
+			if sErr != nil {
+				_, _ = s.surrogates.RevokeSurrogate(r.Context(), rpc.RevokeSurrogateReq{
+					WorkspaceID: req.WorkspaceID,
+					SandboxID:   sandboxID,
+					Reason:      "issue_failed_rollback",
+				})
+				http.Error(w, "surrogate issuance refused: "+sErr.Error(), http.StatusForbidden)
+				return
+			}
+			surrogateEnv[fmt.Sprintf("DD_SECRET_%d", i)] = sResp.SurrogateToken
+			issuedSurrogates = true
+		}
+	}
+
+	// F-504 Step 6: Immediately revoke surrogates on sandbox teardown!
+	defer func() {
+		if issuedSurrogates && s.surrogates != nil {
+			_, _ = s.surrogates.RevokeSurrogate(context.Background(), rpc.RevokeSurrogateReq{
+				WorkspaceID: req.WorkspaceID,
+				SandboxID:   sandboxID,
+				Reason:      "sandbox_teardown",
+			})
+		}
+	}()
+
+	s.d21.RecordSandbox(rpc.SandboxRecordDTO{
+		SandboxID:       sandboxID,
+		WorkspaceID:     req.WorkspaceID,
+		RunID:           req.RunID,
+		StepID:          req.StepID,
+		ProfileName:     prof.Name,
+		ProfileEdition:  prof.Edition,
+		IsolationMode:   s.driver.Mode(),
+		PluginID:        req.PluginID,
+		PluginVersion:   req.PluginVersion,
+		ImageDigest:     profile.ExtractDigest(req.Image),
+		EffectiveLimits: effLimits,
+		LimitsClamped:   clamped,
+		CreatedAt:       s.now().UTC(),
+		SourceKind:      d21.SourceRun,
+		TargetID:        req.PluginID,
+	})
+	endReason := "completed"
+	defer func() {
+		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
+	}()
+
+	// Gate 5: Run MCP stdio tool inside isolated hardened container runtime!
+	resp, err := s.driver.MCPExecWithOptions(r.Context(), req, runtime.MCPExecOptions{
+		SandboxID:    sandboxID,
+		Profile:      &prof,
+		Limits:       &effLimits,
+		Env:          surrogateEnv,
+		ProxyNetwork: s.proxyNetwork,
+		ProxyURL:     s.proxyURL,
+		VerifyPubKey: s.imageVerifyPubKey,
+	})
+	if err != nil {
+		endReason = "exec_error"
 		if errors.Is(err, runtime.ErrIsolationUnavailable) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
@@ -506,13 +1297,98 @@ func (s *Server) handleMCPExec(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, runtime.ErrQuotaExceeded) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
 		if errors.Is(err, runtime.ErrExecTimeout) {
+			endReason = "timeout"
 			http.Error(w, err.Error(), http.StatusGatewayTimeout)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+
+	// Gate 6 (F-550 / F-540 / F-612): 7-Stage Single Export Gate (incl. OutputSchema & GP-6 Guard)!
+	verdict := d21.VerdictSafe
+	if resp.Output != "" {
+		envKind := exportgate.KindText
+		if len(req.OutputSchema) > 0 && json.Valid([]byte(resp.Output)) {
+			envKind = exportgate.KindStructured
+		}
+		gateRes, gateErr := exportgate.Evaluate(r.Context(), exportgate.Envelope{
+			Kind:          envKind,
+			Content:       []byte(resp.Output),
+			AllowTruncate: envKind == exportgate.KindText,
+			AllowedKinds:  prof.AllowedExports,
+			OutputSchema:  req.OutputSchema,
+			WorkspaceID:   req.WorkspaceID,
+			ExpectedWS:    req.WorkspaceID,
+			RunID:         req.RunID,
+			ExpectedRun:   req.RunID,
+			AgentID:       req.AgentID,
+			SandboxID:     sandboxID,
+			ChecksRun:     []string{"image_digest", "gp4_proof", "export_gate_7stage"},
+			Timestamp:     s.now().UTC(),
+		}, s.gp6)
+		if gateErr != nil {
+			endReason = "export_gate_blocked"
+			s.d21.RecordScan(rpc.IsolationScanDTO{
+				WorkspaceID:   req.WorkspaceID,
+				SandboxID:     sandboxID,
+				RunOrCheckID:  req.RunID,
+				SourceKind:    d21.SourceRun,
+				TargetID:      req.PluginID,
+				Target:        req.ToolName,
+				Verdict:       d21.VerdictDangerous,
+				PassedToAgent: false,
+				Checked:       []string{"image_digest", "gp4_proof", "export_gate_7stage"},
+				BlockedCount:  1,
+			}, false)
+			s.emitAlert(r.Context(), rpc.SandboxAlertReq{
+				WorkspaceID: req.WorkspaceID,
+				AgentID:     req.AgentID,
+				RunID:       req.RunID,
+				EventKind:   "sandbox_dangerous_behavior_killed",
+				Title:       "컨테이너 플러그인 출력이 반출 게이트에서 차단되었어요",
+				Body:        fmt.Sprintf("플러그인(%s) 출력이 반출 게이트 검증(%s)을 통과하지 못해 에이전트에 전달하지 않았어요.", req.ToolName, gateErr.Error()),
+				TargetRef:   sandboxID,
+			})
+			http.Error(w, "export gate rejected plugin output: "+gateErr.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		resp.Output = gateRes.Text
+		resp.Truncated = gateRes.Truncated
+		resp.StorageLabels = gateRes.StorageLabels
+		if gateRes.InjectionTaint {
+			verdict = d21.VerdictSuspicious
+		}
+	}
+
+	scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+		WorkspaceID:   req.WorkspaceID,
+		SandboxID:     sandboxID,
+		RunOrCheckID:  req.RunID,
+		SourceKind:    d21.SourceRun,
+		TargetID:      req.PluginID,
+		Target:        req.ToolName,
+		Verdict:       verdict,
+		PassedToAgent: true,
+		Checked:       []string{"image_digest", "gp4_proof", "export_gate_7stage"},
+	}, false)
+	s.d21.RecordArtifact(d21.ExportArtifact{
+		WorkspaceID: req.WorkspaceID,
+		SandboxID:   sandboxID,
+		RunID:       req.RunID,
+		SourceKind:  d21.SourceRun,
+		TargetID:    req.PluginID,
+		SizeBytes:   len(resp.Output),
+		CreatedAt:   s.now().UTC(),
+	})
+
+	resp.SandboxID = sandboxID
+	resp.ScanID = scan.ScanID
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -526,11 +1402,228 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.driver.CleanupRun(r.Context(), req.WorkspaceID, req.RunID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		if req.RunID != "" {
+			scope = "run"
+		} else if req.TargetID != "" {
+			scope = "data_item"
+		} else if req.ExpiredBefore != nil {
+			scope = "expired"
+		} else {
+			scope = "workspace"
+		}
+	}
+
+	var failedScopes []string
+	deleted := 0
+
+	switch scope {
+	case "run":
+		if err := s.driver.CleanupRun(r.Context(), req.WorkspaceID, req.RunID); err != nil {
+			failedScopes = append(failedScopes, "runtime_run:"+err.Error())
+		}
+	case "workspace":
+		killed, err := s.driver.CleanupWorkspace(r.Context(), req.WorkspaceID)
+		deleted += killed
+		if err != nil {
+			failedScopes = append(failedScopes, "runtime_workspace:"+err.Error())
+		}
+		if s.surrogates != nil && req.WorkspaceID != "" {
+			_, _ = s.surrogates.RevokeSurrogate(r.Context(), rpc.RevokeSurrogateReq{
+				WorkspaceID: req.WorkspaceID,
+				Reason:      "workspace_cleanup",
+			})
+		}
+	case "connection":
+		if s.surrogates != nil && req.TargetID != "" {
+			_, _ = s.surrogates.RevokeSurrogate(r.Context(), rpc.RevokeSurrogateReq{
+				WorkspaceID: req.WorkspaceID,
+				SecretID:    req.TargetID,
+				Reason:      "connection_deleted",
+			})
+		}
+	}
+
+	refNow := s.now().UTC()
+	if req.ExpiredBefore != nil && !req.ExpiredBefore.IsZero() {
+		// Allow caller (e.g. daily F-821 scheduler or test) to drive cutoff timestamp explicitly.
+		refNow = req.ExpiredBefore.UTC()
+	}
+	deleted += s.d21.Cleanup(scope, req.WorkspaceID, req.RunID, req.TargetID, refNow)
+
+	if deleted > 0 || scope == "workspace" || scope == "data_item" {
+		chainScope := "workspace"
+		if req.WorkspaceID == "" {
+			chainScope = "platform"
+		}
+		s.emitAudit(r.Context(), rpc.AuditAppendReq{
+			ChainScope:  chainScope,
+			EventKind:   "sandbox_artifacts_deleted",
+			WorkspaceID: req.WorkspaceID,
+			ActorKind:   "system",
+			TargetRefs:  []string{"scope:" + scope, "target:" + req.TargetID, "run:" + req.RunID},
+			Result:      "ok",
+		})
+	}
+
+	status := "cleaned"
+	if len(failedScopes) > 0 {
+		status = "partial"
+	}
+	writeJSON(w, http.StatusOK, rpc.SandboxCleanupResp{
+		Status:       status,
+		DeletedCount: deleted,
+		CleanedAt:    s.now().UTC(),
+		FailedScopes: failedScopes,
+	})
+}
+
+func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "cleaned"})
+	var req rpc.SandboxRecordsReq
+	if err := decodeJSON(r.Body, 64<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	records, scans := s.d21.ListByWorkspace(req.WorkspaceID, req.Limit)
+	if records == nil {
+		records = []rpc.SandboxRecordDTO{}
+	}
+	if scans == nil {
+		scans = []rpc.IsolationScanDTO{}
+	}
+	writeJSON(w, http.StatusOK, rpc.SandboxRecordsResp{
+		Records: records,
+		Scans:   scans,
+	})
+}
+
+func (s *Server) handleRevokeDigest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.SandboxRevokeDigestReq
+	if err := decodeJSON(r.Body, 64<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "plugin_revoked"
+	}
+	s.revMu.Lock()
+	if strings.TrimSpace(req.PluginID) != "" {
+		s.revokedPlugins[strings.TrimSpace(req.PluginID)] = reason
+	}
+	if strings.TrimSpace(req.ImageDigest) != "" {
+		dig := strings.ToLower(strings.TrimSpace(req.ImageDigest))
+		if extracted := profile.ExtractDigest(dig); extracted != "" {
+			dig = strings.ToLower(extracted)
+		}
+		s.revokedDigests[dig] = reason
+	}
+	s.revMu.Unlock()
+
+	killed := s.driver.KillByPluginOrDigest(r.Context(), req.PluginID, req.ImageDigest)
+	if s.surrogates != nil && req.PluginID != "" {
+		_, _ = s.surrogates.RevokeSurrogate(r.Context(), rpc.RevokeSurrogateReq{
+			PluginID: req.PluginID,
+			Reason:   reason,
+		})
+	}
+	writeJSON(w, http.StatusOK, rpc.SandboxRevokeDigestResp{KilledSandboxes: killed})
+}
+
+func (s *Server) handleProfileLimits(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.SandboxLimitUpdateReq
+	if err := decodeJSON(r.Body, 64<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	updated, err := s.profiles.ApplyOperatorLimits(req.ProfileName, req.Limits)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, profile.ErrImmutableProfile) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	s.emitAudit(r.Context(), rpc.AuditAppendReq{
+		ChainScope: "platform",
+		EventKind:  "sandbox_limit_changed",
+		ActorKind:  "user",
+		TargetRefs: []string{"profile:" + updated.Name, fmt.Sprintf("edition:%d", updated.Edition)},
+		Result:     "ok",
+	})
+	s.emitAudit(r.Context(), rpc.AuditAppendReq{
+		ChainScope: "platform",
+		EventKind:  "profile_version_changed",
+		ActorKind:  "system",
+		TargetRefs: []string{"profile:" + updated.Name, fmt.Sprintf("edition:%d", updated.Edition)},
+		Result:     "ok",
+	})
+	writeJSON(w, http.StatusOK, rpc.SandboxLimitUpdateResp{
+		Profile: rpc.SandboxProfileDigest{
+			Name:        updated.Name,
+			Edition:     updated.Edition,
+			ContentHash: updated.ContentHash,
+			Network:     updated.NetworkMode,
+			ImageDigest: updated.ImageDigest,
+		},
+		Limits: updated.Limits,
+	})
+}
+
+func sanitizeFileExt(filename string) string {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filename)))
+	if len(ext) == 0 || len(ext) > 12 || !strings.HasPrefix(ext, ".") {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return ext
+}
+
+func randomHexName(ext string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "rand-" + hex.EncodeToString(b[:]) + ext
+}
+
+func mapFileVerdictToD21(v string, safe, hidden bool) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case inspect.VerdictDangerous:
+		return d21.VerdictDangerous
+	case inspect.VerdictInconclusive:
+		return d21.VerdictInconclusive
+	case inspect.VerdictRejected:
+		return d21.VerdictSuspicious
+	case inspect.VerdictSafe:
+		if hidden {
+			return d21.VerdictSuspicious
+		}
+		return d21.VerdictSafe
+	default:
+		if !safe {
+			return d21.VerdictInconclusive
+		}
+		return d21.VerdictSafe
+	}
 }
 
 func decodeJSON(r io.Reader, limit int64, dst any) error {

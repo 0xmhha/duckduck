@@ -699,11 +699,40 @@ func (s *Server) pollWatchTarget(ctx context.Context, wsID, targetURL string, al
 	if s.sandboxdClient == nil {
 		return WatchCheckResult{Err: errors.New("sandboxd client unavailable for condition watch")}
 	}
+	watchRunID := "watch-" + fmt.Sprintf("%d", s.clock().UTC().UnixNano())
+	watchStepID := "poll-1"
+	var proof *rpc.VerdictProof
+	if s.guardClient != nil {
+		gp4Resp, gErr := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+			GP:             rpc.GP4,
+			WorkspaceID:    wsID,
+			RunID:          watchRunID,
+			StepID:         watchStepID,
+			Provenance:     manifest.ProvenancePlatform,
+			DataClass:      manifest.DataClassC0,
+			Destination:    extractWatchHost(targetURL),
+			ToolName:       "web_read",
+			ActionKind:     manifest.ActionKindNone,
+			AllowedDomains: allowlist,
+			Content:        targetURL,
+		})
+		if gErr != nil {
+			return WatchCheckResult{Err: fmt.Errorf("condition watch GP-4 check failed: %w", gErr)}
+		}
+		if gp4Resp == nil || gp4Resp.Verdict == rpc.VerdictBlock || gp4Resp.Proof == nil {
+			return WatchCheckResult{Err: errors.New("condition watch blocked by GP-4 guard")}
+		}
+		proof = gp4Resp.Proof
+	}
 	var resp rpc.WebReadResp
 	err := s.sandboxdClient.PostJSON(ctx, "/sandbox/v1/web-read", "sandbox.web_read", rpc.WebReadReq{
 		WorkspaceID: wsID,
+		RunID:       watchRunID,
+		StepID:      watchStepID,
 		URL:         targetURL,
 		Allowlist:   allowlist,
+		ProfileName: "web_read",
+		Proof:       proof,
 	}, &resp)
 	if err != nil {
 		return WatchCheckResult{Err: err}

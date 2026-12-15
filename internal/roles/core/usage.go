@@ -179,6 +179,20 @@ func (u *UsageMeter) AnonymousRollup(periodBucket string) AnonymousUsageStat {
 	}
 }
 
+// DeleteWorkspace removes identifiable workspace usage totals & caps (D-22 / E-27) while strictly
+// preserving identifier-free installation rollups (E-28, F-819 / F-821).
+func (u *UsageMeter) DeleteWorkspace(wsID string) {
+	if wsID == "" {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.wsTotals, wsID)
+	delete(u.wsRunCaps, wsID)
+	delete(u.warned80, wsID)
+	delete(u.warned100, wsID)
+}
+
 // UsageSnapshot holds serializable workspace usage counters, caps, threshold flags, and rollups.
 type UsageSnapshot struct {
 	WSTotals    map[string]map[string]int64 `json:"ws_totals,omitempty"`

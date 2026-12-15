@@ -219,18 +219,25 @@ var compiledAllowlist = map[string]struct{}{
 	"core->egress:model.test":        {},
 	"guard->egress:http.proxy":       {},
 	"sandboxd->egress:http.proxy":    {},
+	"sandboxd->egress:surrogate.issue":  {},
+	"sandboxd->egress:surrogate.revoke": {},
+	"core->egress:surrogate.revoke":     {},
 
 	// -> sandboxd
-	"core->sandboxd:sandbox.status":       {},
-	"core->sandboxd:sandbox.web_read":     {},
-	"core->sandboxd:sandbox.file_inspect": {},
-	"core->sandboxd:sandbox.mcp_exec":     {},
-	"core->sandboxd:sandbox.cleanup":      {},
-	"engine->sandboxd:sandbox.status":     {},
-	"engine->sandboxd:sandbox.web_read":   {},
+	"core->sandboxd:sandbox.status":         {},
+	"core->sandboxd:sandbox.web_read":       {},
+	"core->sandboxd:sandbox.file_inspect":   {},
+	"core->sandboxd:sandbox.mcp_exec":       {},
+	"core->sandboxd:sandbox.cleanup":        {},
+	"core->sandboxd:sandbox.self_check":     {},
+	"core->sandboxd:sandbox.records":        {},
+	"core->sandboxd:sandbox.revoke_digest":  {},
+	"core->sandboxd:sandbox.profile_limits": {},
+	"engine->sandboxd:sandbox.status":       {},
+	"engine->sandboxd:sandbox.web_read":     {},
 	"engine->sandboxd:sandbox.file_inspect": {},
-	"engine->sandboxd:sandbox.mcp_exec":   {},
-	"engine->sandboxd:sandbox.cleanup":    {},
+	"engine->sandboxd:sandbox.mcp_exec":     {},
+	"engine->sandboxd:sandbox.cleanup":      {},
 
 	// -> engine
 	"core->engine:run.trigger":        {},
@@ -248,8 +255,9 @@ var compiledAllowlist = map[string]struct{}{
 	"engine->core:audit.append":  {},
 	"guard->core:audit.append":   {},
 	"egress->core:audit.append":  {},
-	"sandboxd->core:audit.append": {},
-	"keys->core:audit.append":    {},
+	"sandboxd->core:audit.append":  {},
+	"sandboxd->core:sandbox.alert": {},
+	"keys->core:audit.append":      {},
 }
 
 // IsCallAllowed checks the compiled-in inter-role call matrix.

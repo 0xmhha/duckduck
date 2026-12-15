@@ -690,6 +690,10 @@ func isRetryableToolError(err error) bool {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
+	// F-502 / OD-65: ERR_ISOLATION_UNAVAILABLE (503) is a deterministic fail-closed policy refusal, NEVER a retryable transient outage.
+	if strings.Contains(lower, "err_isolation_unavailable") {
+		return false
+	}
 	return strings.Contains(lower, "timeout") ||
 		strings.Contains(lower, "deadline") ||
 		strings.Contains(lower, "connection reset") ||

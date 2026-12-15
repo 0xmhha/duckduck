@@ -535,10 +535,12 @@ func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecR
 	var resp rpc.WebReadResp
 	err := h.sandboxd.PostJSON(ctx, PathSandboxWebRead, ActionSandboxWebRead, rpc.WebReadReq{
 		WorkspaceID: req.WorkspaceID,
+		AgentID:     req.AgentID,
 		RunID:       req.RunID,
 		StepID:      req.StepID,
 		URL:         targetURL,
 		Allowlist:   allowlist,
+		ProfileName: "web_read",
 		Proof:       req.GP4Proof,
 	}, &resp)
 	if err != nil {
@@ -554,7 +556,7 @@ func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecR
 	return &ToolExecResult{
 		Output:        output,
 		Provenance:    manifest.ProvenanceExternal,
-		DataClass:     manifest.DataClassC0,
+		DataClass:     manifest.DataClassC2, // F-403/F-550 safe default for external web content
 		Suspicion:     resp.HiddenTextFound,
 		SandboxUsed:   true,
 		IsolationUsed: resp.IsolationUsed,
@@ -625,20 +627,34 @@ func (h *Host) execContainerMCP(ctx context.Context, req ToolExecRequest) (*Tool
 	if h.sandboxd == nil {
 		return nil, fmt.Errorf("%w: sandboxd", ErrMissingPeerClient)
 	}
+	// F-540/F-612: Refuse unpinned container image references fail-closed.
+	if !strings.Contains(req.Block.ContainerImage, "@sha256:") {
+		return nil, fmt.Errorf("pluginhost: container image %q must be digest-pinned (@sha256:...)", req.Block.ContainerImage)
+	}
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = DefaultMCPTimeoutSec
+	}
+	allowlist := IntersectAllowlists(req.AllowedDomains, req.Block.AllowedDomains)
+	var secretRefs []string
+	if strings.TrimSpace(req.Block.SecretID) != "" {
+		secretRefs = []string{strings.TrimSpace(req.Block.SecretID)}
 	}
 
 	var resp rpc.MCPExecResp
 	err := h.sandboxd.PostJSON(ctx, PathSandboxMCPExec, ActionSandboxMCPExec, rpc.MCPExecReq{
 		WorkspaceID:    req.WorkspaceID,
+		AgentID:        req.AgentID,
 		RunID:          req.RunID,
 		StepID:         req.StepID,
+		PluginID:       req.Block.PluginID,
+		ProfileName:    "plugin_run",
 		Image:          req.Block.ContainerImage,
 		Command:        req.Block.ContainerCommand,
 		ToolName:       req.ToolName,
 		Arguments:      req.Arguments,
+		AllowedDomains: allowlist,
+		SecretRefs:     secretRefs,
 		TimeoutSec:     timeoutSec,
 		IdempotencyKey: req.IdempotencyKey,
 		Proof:          req.GP4Proof,
@@ -656,7 +672,7 @@ func (h *Host) execContainerMCP(ctx context.Context, req ToolExecRequest) (*Tool
 	return &ToolExecResult{
 		Output:        resp.Output,
 		Provenance:    manifest.ProvenanceExternal,
-		DataClass:     manifest.DataClassC1,
+		DataClass:     manifest.DataClassC2,
 		SandboxUsed:   true,
 		IsolationUsed: resp.IsolationUsed,
 	}, nil

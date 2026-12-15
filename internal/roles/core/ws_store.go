@@ -45,8 +45,10 @@ type workspacePersistedState struct {
 	Triggers               map[string]*AgentTrigger       `json:"triggers,omitempty"`
 	TriggerSecretIDs       map[string]string              `json:"trigger_secret_ids,omitempty"`
 	TriggerSecrets         map[string]string              `json:"trigger_secrets,omitempty"`
-	ChatHistory            map[string][]ChatMessageRecord `json:"chat_history,omitempty"`
-	Brain                  brain.Snapshot                 `json:"brain,omitempty"`
+	ChatHistory            map[string][]ChatMessageRecord   `json:"chat_history,omitempty"`
+	CompareBatches         map[string]*storedCompareBatch   `json:"compare_batches,omitempty"`
+	RelaxApprovals         map[string]*RelaxApprovalRequest `json:"relax_approvals,omitempty"`
+	Brain                  brain.Snapshot                   `json:"brain,omitempty"`
 	IntakeRecords          []IntakeRecord                 `json:"intake_records,omitempty"`
 	ProcessedWebhookEvents map[string]time.Time           `json:"processed_webhook_events,omitempty"`
 	RequestIDToRun         map[string]string              `json:"request_id_to_run,omitempty"`
@@ -78,6 +80,8 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 		TriggerSecretIDs:       make(map[string]string),
 		TriggerSecrets:         make(map[string]string),
 		ChatHistory:            make(map[string][]ChatMessageRecord),
+		CompareBatches:         make(map[string]*storedCompareBatch),
+		RelaxApprovals:         make(map[string]*RelaxApprovalRequest),
 		ProcessedWebhookEvents: make(map[string]time.Time),
 		RequestIDToRun:         make(map[string]string),
 		C3SideValues:           make(map[string]C3SideValue),
@@ -135,6 +139,16 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 	for k, hist := range s.chatHistory {
 		if strings.HasPrefix(k, chatPrefix) {
 			out.ChatHistory[k] = hist
+		}
+	}
+	for id, cb := range s.compareBatches {
+		if cb != nil && cb.WorkspaceID == wsID {
+			out.CompareBatches[id] = cb
+		}
+	}
+	for id, ra := range s.relaxApprovals {
+		if ra != nil && ra.WorkspaceID == wsID {
+			out.RelaxApprovals[id] = ra
 		}
 	}
 	fullBrain := s.brainStore.ExportSnapshot()
@@ -239,6 +253,16 @@ func (s *Server) mergeWorkspaceStateLocked(wsID string, wsSnap *workspacePersist
 	}
 	for k, hist := range wsSnap.ChatHistory {
 		s.chatHistory[k] = hist
+	}
+	for id, cb := range wsSnap.CompareBatches {
+		if cb != nil {
+			s.compareBatches[id] = cb
+		}
+	}
+	for id, ra := range wsSnap.RelaxApprovals {
+		if ra != nil {
+			s.relaxApprovals[id] = ra
+		}
 	}
 	if len(wsSnap.Brain.ByAgent) > 0 {
 		merged := s.brainStore.ExportSnapshot()

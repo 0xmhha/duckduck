@@ -33,9 +33,10 @@ const (
 )
 
 var (
-	ErrLedgerInsidePGDataDir = errors.New("retention: D-94 deletion ledger directory must be outside PostgreSQL data directory (ADR-033)")
+	ErrLedgerInsidePGDataDir  = errors.New("retention: D-94 deletion ledger directory must be outside PostgreSQL data directory (ADR-033)")
 	ErrLedgerMissingOrCorrupt = errors.New("retention: D-94 deletion ledger missing or corrupted; fail-closed refuse to serve (TC-819-11)")
-	ErrInvalidDeleteTarget   = errors.New("retention: workspace_id, asset_kind, and record_id are required")
+	ErrInvalidDeleteTarget    = errors.New("retention: workspace_id, asset_kind, and record_id are required")
+	ErrHandlerNotRegistered   = errors.New("retention: no delete handler registered for asset kind")
 )
 
 // KeysClient captures the keysclient/core subset used for D-94 installation DEK wrapping.
@@ -183,8 +184,9 @@ func (c *Coordinator) RegisterExpiryHook(h ExpiryHook) {
 	c.expiryHooks = append(c.expiryHooks, h)
 }
 
-// DeleteItem deletes target through its registered domain handler and atomically records
-// an encrypted D-94 ledger entry in both the DB mirror and the 0600 fsynced local file.
+// DeleteItem deletes target through its registered domain handler (with bounded retry up to 5x)
+// and atomically records an encrypted D-94 ledger entry in both the DB mirror and the 0600 fsynced local file.
+// Refuses unregistered asset kinds fail-closed so no domain delete can silently skip physical erasure (F-819).
 func (c *Coordinator) DeleteItem(ctx context.Context, target DeleteTarget) error {
 	if strings.TrimSpace(target.WorkspaceID) == "" || strings.TrimSpace(target.AssetKind) == "" || strings.TrimSpace(target.RecordID) == "" {
 		return ErrInvalidDeleteTarget
@@ -197,10 +199,24 @@ func (c *Coordinator) DeleteItem(ctx context.Context, target DeleteTarget) error
 	h := c.handlers[target.AssetKind]
 	c.mu.RUnlock()
 
-	if h != nil {
-		if err := h(ctx, target); err != nil {
-			return fmt.Errorf("retention: delete handler %s/%s: %w", target.AssetKind, target.RecordID, err)
+	if h == nil {
+		return fmt.Errorf("%w: %q", ErrHandlerNotRegistered, target.AssetKind)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if err := h(ctx, target); err != nil {
+			lastErr = err
+			continue
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		return fmt.Errorf("retention: delete handler %s/%s failed after retries: %w", target.AssetKind, target.RecordID, lastErr)
 	}
 
 	return c.RecordLedgerOnly(ctx, target)
@@ -300,6 +316,11 @@ func (c *Coordinator) ReplayLedgerBeforeServe(ctx context.Context, backupTimesta
 		}
 	}
 
+	// Hydrate in-memory DB mirror with union so post-restart ledger state stays accurate.
+	c.mu.Lock()
+	c.dbLedger = append([]ledgerLine(nil), union...)
+	c.mu.Unlock()
+
 	replayed := 0
 	for _, line := range union {
 		if backupTimestamp != nil && line.DeletedAt.Before(*backupTimestamp) {
@@ -325,8 +346,9 @@ func (c *Coordinator) ReplayLedgerBeforeServe(ctx context.Context, backupTimesta
 	return replayed, nil
 }
 
-// RunDailyRetention executes all registered expiry hooks and prunes D-94 ledger entries
-// older than 35 days (OD-162: pruning D-94 does NOT re-append to D-94).
+// RunDailyRetention executes all registered expiry hooks (with bounded retries & error aggregation
+// so one failing hook never blocks remaining categories) and prunes D-94 ledger entries older than
+// 35 days from BOTH memory and disk (OD-162: pruning D-94 does NOT re-append to D-94).
 func (c *Coordinator) RunDailyRetention(ctx context.Context, now time.Time) (RetentionSummary, error) {
 	if now.IsZero() {
 		now = c.clock().UTC()
@@ -337,10 +359,23 @@ func (c *Coordinator) RunDailyRetention(ctx context.Context, now time.Time) (Ret
 	hooks := append([]ExpiryHook(nil), c.expiryHooks...)
 	c.mu.RUnlock()
 
+	var errs []error
 	for _, h := range hooks {
-		n, err := h(ctx, now)
-		if err != nil {
-			return summary, err
+		var n int
+		var hookErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			if ctx.Err() != nil {
+				hookErr = ctx.Err()
+				break
+			}
+			n, hookErr = h(ctx, now)
+			if hookErr == nil {
+				break
+			}
+		}
+		if hookErr != nil {
+			errs = append(errs, hookErr)
+			continue
 		}
 		summary.ExpiredItemsDeleted += n
 	}
@@ -350,23 +385,27 @@ func (c *Coordinator) RunDailyRetention(ctx context.Context, now time.Time) (Ret
 	defer c.mu.Unlock()
 
 	kept := c.dbLedger[:0]
-	pruned := 0
+	prunedMem := 0
 	for _, l := range c.dbLedger {
 		if l.DeletedAt.Before(cutoff) {
-			pruned++
+			prunedMem++
 			continue
 		}
 		kept = append(kept, l)
 	}
 	c.dbLedger = kept
-	summary.LedgerLinesPruned = pruned
 
-	if c.ledgerPath != "" && pruned > 0 && fileExists(c.ledgerPath) {
-		if err := c.rewritePrunedLedgerLocked(cutoff); err != nil {
-			return summary, err
+	prunedFile := 0
+	if c.ledgerPath != "" && fileExists(c.ledgerPath) {
+		nFile, err := c.rewritePrunedLedgerLocked(cutoff)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			prunedFile = nFile
 		}
 	}
-	return summary, nil
+	summary.LedgerLinesPruned = max(prunedMem, prunedFile)
+	return summary, errors.Join(errs...)
 }
 
 // LedgerCount returns total records currently in the D-94 ledger.
@@ -417,15 +456,24 @@ func (c *Coordinator) appendLineToFileLocked(line ledgerLine) error {
 	return nil
 }
 
-func (c *Coordinator) rewritePrunedLedgerLocked(cutoff time.Time) error {
+func (c *Coordinator) rewritePrunedLedgerLocked(cutoff time.Time) (int, error) {
 	lines, err := readLedgerFile(c.ledgerPath)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	pruned := 0
+	for _, l := range lines {
+		if l.DeletedAt.Before(cutoff) {
+			pruned++
+		}
+	}
+	if pruned == 0 {
+		return 0, nil
 	}
 	tmpPath := c.ledgerPath + ".tmp"
 	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, l := range lines {
 		if l.DeletedAt.Before(cutoff) {
@@ -435,24 +483,27 @@ func (c *Coordinator) rewritePrunedLedgerLocked(cutoff time.Time) error {
 		if err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmpPath)
-			return err
+			return 0, err
 		}
 		if _, err := f.Write(append(raw, '\n')); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmpPath)
-			return err
+			return 0, err
 		}
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, err
 	}
-	return os.Rename(tmpPath, c.ledgerPath)
+	if err := os.Rename(tmpPath, c.ledgerPath); err != nil {
+		return 0, err
+	}
+	return pruned, nil
 }
 
 func (c *Coordinator) mintEntryDEK(ctx context.Context, entryID string) (dek []byte, wrappedB64 string, keyVer int, err error) {
