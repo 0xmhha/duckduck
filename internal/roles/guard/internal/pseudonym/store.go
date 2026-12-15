@@ -101,8 +101,10 @@ type runState struct {
 	uniqueSensitive     map[string]struct{} // hex(HMAC-SHA256(dek, cat\x00value))
 	tailCiphertext      []byte              // AES-256-GCM encrypted recent outbound tail (<= 4 KiB)
 
-	// F-414 Run-level taint mark.
-	injectionTainted bool
+	// F-414 Run-level taint mark & F-442 external read destination tracking.
+	injectionTainted  bool
+	externalRead      bool
+	externalDestHMACs map[string]struct{} // hex(HMAC-SHA256(dek, "EXTDEST"\x00normDest))
 }
 
 // ExfilCheckResult summarizes the D-55 cumulative exfiltration state after recording an outbound check.
@@ -180,6 +182,65 @@ func (s *Store) IsTainted(workspaceID, runID string) bool {
 	return ok && st.injectionTainted
 }
 
+// RecordExternalRead marks the Run as having read external content and indexes
+// normalized external destination candidates (emails, hosts, phones) via keyed HMAC
+// so F-442 can match destinations without storing plaintext addresses.
+func (s *Store) RecordExternalRead(ctx context.Context, workspaceID, runID string, normalizedDests []string) error {
+	if runID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.getOrCreateLocked(ctx, workspaceID, runID)
+	if err != nil {
+		return err
+	}
+	st.externalRead = true
+	if st.externalDestHMACs == nil {
+		st.externalDestHMACs = make(map[string]struct{})
+	}
+	for _, d := range normalizedDests {
+		d = strings.TrimSpace(strings.ToLower(d))
+		if d == "" {
+			continue
+		}
+		if len(st.externalDestHMACs) >= 2000 {
+			break
+		}
+		h := computeHMACKey(st.dek, "EXTDEST", d)
+		st.externalDestHMACs[h] = struct{}{}
+	}
+	return s.persistLocked(ctx, workspaceID, runID, st)
+}
+
+// HasExternalRead reports whether the Run has recorded any external-provenance read (F-442).
+func (s *Store) HasExternalRead(workspaceID, runID string) bool {
+	if runID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.runs[runKey{workspaceID: workspaceID, runID: runID}]
+	return ok && st.externalRead
+}
+
+// HasExternalDestination reports whether normalizedDest appeared in external content read by this Run (F-442).
+func (s *Store) HasExternalDestination(workspaceID, runID, normalizedDest string) bool {
+	if runID == "" || strings.TrimSpace(normalizedDest) == "" {
+		return false
+	}
+	d := strings.TrimSpace(strings.ToLower(normalizedDest))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.runs[runKey{workspaceID: workspaceID, runID: runID}]
+	if !ok || len(st.externalDestHMACs) == 0 {
+		return false
+	}
+	h := computeHMACKey(st.dek, "EXTDEST", d)
+	_, found := st.externalDestHMACs[h]
+	return found
+}
+
 // Pseudonymize returns a deterministic Run-scoped placeholder (e.g. {{PII_RRN_1}})
 // for (category, rawValue) and stores rawValue encrypted under the Run's AES-256-GCM DEK.
 func (s *Store) Pseudonymize(ctx context.Context, workspaceID, runID, category, rawValue string) (string, error) {
@@ -228,6 +289,13 @@ func (s *Store) Pseudonymize(ctx context.Context, workspaceID, runID, category, 
 // their decrypted originals. Unrecognized or cross-Run placeholders are never restored.
 // Returns ErrRunEnded if the Run has already ended (QA-19).
 func (s *Store) Restore(ctx context.Context, workspaceID, runID, text string) (string, error) {
+	return s.RestoreWithOptions(ctx, workspaceID, runID, text, false)
+}
+
+// RestoreWithOptions restores valid D-53 placeholders for (workspaceID, runID).
+// When maskCardLast4 is true (F-420 Col 3 / F-423 owner in-app display), card numbers
+// are restored ONLY as last-4 masked format ("****-****-****-1234").
+func (s *Store) RestoreWithOptions(ctx context.Context, workspaceID, runID, text string, maskCardLast4 bool) (string, error) {
 	if runID == "" {
 		return text, nil
 	}
@@ -294,12 +362,54 @@ func (s *Store) Restore(ctx context.Context, workspaceID, runID, text string) (s
 		}
 		res := string(plain)
 		clear(plain)
+		if maskCardLast4 && enc.category == "CARD" {
+			return formatCardLast4(res)
+		}
 		return res
 	})
 	if restoreErr != nil {
 		return "", restoreErr
 	}
 	return out, nil
+}
+
+// StripPlaceholders replaces all D-53 {{PII_...}} tokens with static non-reversible
+// redaction tags (used for external channels F-423/F-437 and GP-8 records F-438).
+func StripPlaceholders(text string) string {
+	if !strings.Contains(text, "{{PII_") {
+		return text
+	}
+	return rePseudonymToken.ReplaceAllStringFunc(text, func(tok string) string {
+		switch {
+		case strings.HasPrefix(tok, "{{PII_RRN_"):
+			return "[RRN_REDACTED]"
+		case strings.HasPrefix(tok, "{{PII_CARD_"):
+			return "[CARD_REDACTED]"
+		case strings.HasPrefix(tok, "{{PII_BANK_"):
+			return "[BANK_REDACTED]"
+		case strings.HasPrefix(tok, "{{PII_PASSPORT_"):
+			return "[PASSPORT_REDACTED]"
+		case strings.HasPrefix(tok, "{{PII_PHONE_"):
+			return "[PHONE_REDACTED]"
+		case strings.HasPrefix(tok, "{{PII_EMAIL_"):
+			return "[EMAIL_REDACTED]"
+		default:
+			return "[PII_REDACTED]"
+		}
+	})
+}
+
+func formatCardLast4(raw string) string {
+	var digits []byte
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= '0' && raw[i] <= '9' {
+			digits = append(digits, raw[i])
+		}
+	}
+	if len(digits) < 4 {
+		return "[CARD_REDACTED]"
+	}
+	return "****-****-****-" + string(digits[len(digits)-4:])
 }
 
 // GetOutboundTail returns the decrypted recent outbound tail (up to MaxTailWindowBytes)
@@ -442,6 +552,7 @@ func (s *Store) PurgeRun(workspaceID, runID string) {
 	clear(st.hmacToToken)
 	clear(st.nextSeq)
 	clear(st.uniqueSensitive)
+	clear(st.externalDestHMACs)
 	delete(s.runs, k)
 }
 
@@ -502,13 +613,14 @@ func (s *Store) getOrCreateLocked(ctx context.Context, workspaceID, runID string
 	}
 
 	st := &runState{
-		dek:             dek,
-		wrappedDEK:      wrapped,
-		keyVersion:      keyVer,
-		nextSeq:         make(map[string]int),
-		hmacToToken:     make(map[string]string),
-		tokenToEnc:      make(map[string]encryptedEntry),
-		uniqueSensitive: make(map[string]struct{}),
+		dek:               dek,
+		wrappedDEK:        wrapped,
+		keyVersion:        keyVer,
+		nextSeq:           make(map[string]int),
+		hmacToToken:       make(map[string]string),
+		tokenToEnc:        make(map[string]encryptedEntry),
+		uniqueSensitive:   make(map[string]struct{}),
+		externalDestHMACs: make(map[string]struct{}),
 	}
 	s.runs[k] = st
 	return st, nil
@@ -600,6 +712,8 @@ type persistedAccumBody struct {
 	UniqueSensitive     []string `json:"unique_sensitive"`
 	TailCiphertext      []byte   `json:"tail_ciphertext,omitempty"`
 	InjectionTainted    bool     `json:"injection_tainted"`
+	ExternalRead        bool     `json:"external_read,omitempty"`
+	ExternalDestHMACs   []string `json:"external_dest_hmacs,omitempty"`
 }
 
 func (s *Store) persistLocked(ctx context.Context, workspaceID, runID string, st *runState) error {
@@ -632,11 +746,17 @@ func (s *Store) persistLocked(ctx context.Context, workspaceID, runID string, st
 	for k := range st.uniqueSensitive {
 		uniq = append(uniq, k)
 	}
+	extDests := make([]string, 0, len(st.externalDestHMACs))
+	for k := range st.externalDestHMACs {
+		extDests = append(extDests, k)
+	}
 	aPlain, err := json.Marshal(persistedAccumBody{
 		TotalSensitiveBytes: st.totalSensitiveBytes,
 		UniqueSensitive:     uniq,
 		TailCiphertext:      st.tailCiphertext,
 		InjectionTainted:    st.injectionTainted,
+		ExternalRead:        st.externalRead,
+		ExternalDestHMACs:   extDests,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: marshal accum state: %v", ErrKeyOperationFailed, err)
@@ -685,14 +805,15 @@ func (s *Store) loadFromBackingLocked(ctx context.Context, workspaceID, runID st
 	}
 	dek := unwrapResp.PlaintextDEK
 	st := &runState{
-		dek:              dek,
-		wrappedDEK:       append([]byte(nil), blob.WrappedDEK...),
-		keyVersion:       blob.KeyVersion,
-		nextSeq:          make(map[string]int),
-		hmacToToken:      make(map[string]string),
-		tokenToEnc:       make(map[string]encryptedEntry),
-		uniqueSensitive:  make(map[string]struct{}),
-		injectionTainted: blob.Tainted,
+		dek:               dek,
+		wrappedDEK:        append([]byte(nil), blob.WrappedDEK...),
+		keyVersion:        blob.KeyVersion,
+		nextSeq:           make(map[string]int),
+		hmacToToken:       make(map[string]string),
+		tokenToEnc:        make(map[string]encryptedEntry),
+		uniqueSensitive:   make(map[string]struct{}),
+		externalDestHMACs: make(map[string]struct{}),
+		injectionTainted:  blob.Tainted,
 	}
 	if len(blob.PseudonymBody) > 0 {
 		pPlain, decErr := decryptGCM(dek, blob.PseudonymBody, buildAAD(workspaceID, "guard.pseudonym_mapping", runID, "state"))
@@ -733,8 +854,12 @@ func (s *Store) loadFromBackingLocked(ctx context.Context, workspaceID, runID st
 		st.totalSensitiveBytes = ab.TotalSensitiveBytes
 		st.tailCiphertext = ab.TailCiphertext
 		st.injectionTainted = ab.InjectionTainted || blob.Tainted
+		st.externalRead = ab.ExternalRead
 		for _, item := range ab.UniqueSensitive {
 			st.uniqueSensitive[item] = struct{}{}
+		}
+		for _, item := range ab.ExternalDestHMACs {
+			st.externalDestHMACs[item] = struct{}{}
 		}
 	}
 	s.runs[runKey{workspaceID: workspaceID, runID: runID}] = st

@@ -26,7 +26,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -45,6 +44,7 @@ import (
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/lib/dal"
+	"github.com/0xmhha/duckduck/internal/lib/obs"
 	"github.com/0xmhha/duckduck/internal/roles/core"
 	"github.com/0xmhha/duckduck/internal/roles/egress"
 	"github.com/0xmhha/duckduck/internal/roles/engine"
@@ -66,7 +66,11 @@ var allRoles = []serviceauth.Role{
 }
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.LUTC)
+	rootLog := obs.NewLogger(os.Stderr, "cli", "duckduck")
+	fatalLog := func(eventCode string, err error) {
+		rootLog.Error("duckduck command failed", "event", eventCode, "err_code", obs.SafeError(err))
+		os.Exit(1)
+	}
 
 	args := os.Args[1:]
 	if len(args) > 0 {
@@ -76,12 +80,12 @@ func main() {
 			return
 		case "keygen":
 			if err := runKeygen(args[1:]); err != nil {
-				log.Fatalf("duckduck keygen: %v", err)
+				fatalLog("keygen_failed", err)
 			}
 			return
 		case "up":
 			if err := runUp(args[1:]); err != nil {
-				log.Fatalf("duckduck up: %v", err)
+				fatalLog("up_failed", err)
 			}
 			return
 		case "help", "--help", "-h":
@@ -93,13 +97,13 @@ func main() {
 	// Single-role mode when --role is passed, otherwise default to `up` if no flags.
 	if hasRoleFlag(args) {
 		if err := runSingleRole(args); err != nil {
-			log.Fatalf("duckduck: %v", err)
+			fatalLog("role_failed", err)
 		}
 		return
 	}
 
 	if err := runUp(args); err != nil {
-		log.Fatalf("duckduck up: %v", err)
+		fatalLog("up_failed", err)
 	}
 }
 
@@ -291,6 +295,8 @@ func runSingleRole(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	roleLog := obs.NewLogger(os.Stderr, string(role), string(role))
+
 	switch role {
 	case serviceauth.RoleKeys:
 		var releaseAuditor keys.SecretReleaseAuditFunc
@@ -302,6 +308,7 @@ func runSingleRole(args []string) error {
 			DataDir:         filepath.Join(*dataDir, "keys"),
 			PGDataDir:       *pgDataDir,
 			OnSecretRelease: releaseAuditor,
+			Logger:          roleLog,
 		})
 		if err != nil {
 			return err
@@ -310,7 +317,7 @@ func runSingleRole(args []string) error {
 			_ = srv.Close()
 			return err
 		}
-		log.Printf("[keys] listening on UDS %s", *socketPath)
+		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "status", "ready")
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -330,11 +337,12 @@ func runSingleRole(args []string) error {
 			KeysClient: kc,
 			DB:         guardDB,
 			DataDir:    filepath.Join(*dataDir, "guard"),
+			Logger:     roleLog,
 		})
 		if err != nil {
 			return err
 		}
-		log.Printf("[guard] listening on UDS %s", *socketPath)
+		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "status", "ready")
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleEgress:
@@ -342,11 +350,12 @@ func runSingleRole(args []string) error {
 		srv, err := egress.NewServer(egress.Config{
 			Identity:   id,
 			KeysClient: kc,
+			Logger:     roleLog,
 		})
 		if err != nil {
 			return err
 		}
-		log.Printf("[egress] listening on UDS %s", *socketPath)
+		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "status", "ready")
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleSandboxd:
@@ -358,11 +367,12 @@ func runSingleRole(args []string) error {
 			EgressUDS:    egUDS,
 			DevAllowRunc: effectiveDevAllowRunc(*devAllowRunc),
 			DockerBin:    *dockerBin,
+			Logger:       roleLog,
 		})
 		if err != nil {
 			return err
 		}
-		log.Printf("[sandboxd] listening on UDS %s (isolation=%s)", *socketPath, srv.Driver().Mode())
+		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "mode", string(srv.Driver().Mode()), "status", "ready")
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleEngine:
@@ -382,12 +392,13 @@ func runSingleRole(args []string) error {
 			CoreClient:     serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 15*time.Second),
 			DB:             engineDB,
 			DataDir:        filepath.Join(*dataDir, "engine"),
+			Logger:         roleLog,
 		})
 		if err != nil {
 			return err
 		}
 		defer srv.Close()
-		log.Printf("[engine] listening on UDS %s", *socketPath)
+		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "status", "ready")
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleCore:
@@ -411,17 +422,18 @@ func runSingleRole(args []string) error {
 			StaticDir:         *staticDir,
 			AuditRegistryPath: *auditRegistry,
 			SecureCookies:     *secureCookies,
+			Logger:            roleLog,
 		})
 		if err != nil {
 			return err
 		}
 		errCh := make(chan error, 2)
 		go func() {
-			log.Printf("[core] internal F-828 RPC listening on UDS %s", *socketPath)
+			roleLog.Info("core internal UDS listening", "event", "role_started", "transport", "uds", "status", "ready")
 			errCh <- srv.ServeInternalUDS(*socketPath)
 		}()
 		go func() {
-			log.Printf("[core] public API & Web UI listening on http://%s (static=%q)", *listenAddr, *staticDir)
+			roleLog.Info("core public HTTP listening", "event", "role_started", "transport", "http", "status", "ready")
 			errCh <- srv.ListenAndServe(*listenAddr)
 		}()
 		select {
@@ -574,12 +586,15 @@ func runUpUDS(
 	sockEngine := filepath.Join(sockDir, "engine.sock")
 	sockCore := filepath.Join(sockDir, "core.sock")
 
+	upLog := obs.NewLogger(os.Stderr, "supervisor", "duckduck")
+
 	// 1. Start isolated keys role first (with F-812 synchronous secret_released auditor -> core UDS).
 	keysID := kb.IdentityFor(serviceauth.RoleKeys)
 	keysSrv, err := keys.NewServer(keys.Config{
 		Identity:        keysID,
 		DataDir:         filepath.Join(dataDir, "keys"),
 		OnSecretRelease: makeSecretReleaseAuditor(serviceauth.NewUDSClient(keysID, serviceauth.RoleCore, sockCore, 10*time.Second)),
+		Logger:          obs.NewLogger(os.Stderr, "keys", "keys"),
 	})
 	if err != nil {
 		return fmt.Errorf("init keys: %w", err)
@@ -601,6 +616,7 @@ func runUpUDS(
 		KeysClient: keysguard.New(serviceauth.NewUDSClient(guardID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
 		DB:         pg.guardDB,
 		DataDir:    filepath.Join(dataDir, "guard"),
+		Logger:     obs.NewLogger(os.Stderr, "guard", "guard"),
 	})
 	if err != nil {
 		return fmt.Errorf("init guard: %w", err)
@@ -610,6 +626,7 @@ func runUpUDS(
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:   egressID,
 		KeysClient: keysegress.New(serviceauth.NewUDSClient(egressID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		Logger:     obs.NewLogger(os.Stderr, "egress", "egress"),
 	})
 	if err != nil {
 		return fmt.Errorf("init egress: %w", err)
@@ -622,6 +639,7 @@ func runUpUDS(
 		EgressUDS:    serviceauth.NewUDSClient(sandboxID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
 		DevAllowRunc: devAllowRunc,
 		DockerBin:    dockerBin,
+		Logger:       obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
 	})
 	if err != nil {
 		return fmt.Errorf("init sandboxd: %w", err)
@@ -671,6 +689,7 @@ func runUpUDS(
 		DataDir:           filepath.Join(dataDir, "core"),
 		StaticDir:         staticDir,
 		AuditRegistryPath: auditRegistry,
+		Logger:            obs.NewLogger(os.Stderr, "core", "core"),
 	})
 	if err != nil {
 		cancelAll()
@@ -700,6 +719,7 @@ func runUpUDS(
 		CoreClient:     serviceauth.NewUDSClient(engineID, serviceauth.RoleCore, sockCore, 15*time.Second),
 		DB:             pg.engineDB,
 		DataDir:        filepath.Join(dataDir, "engine"),
+		Logger:         obs.NewLogger(os.Stderr, "engine", "engine"),
 	})
 	if err != nil {
 		cancelAll()
@@ -723,16 +743,20 @@ func runUpUDS(
 
 	launch("core-http", func() error { return coreSrv.ListenAndServe(listenAddr) })
 
-	log.Printf("DuckDuck %s ready on http://%s (6 F-828 roles over UDS in %s, sandbox=%s)",
-		versionString, listenAddr, sockDir, sandboxSrv.Driver().Mode())
+	upLog.Info("DuckDuck ready",
+		"event", "supervisor_ready",
+		"transport", "uds",
+		"mode", string(sandboxSrv.Driver().Mode()),
+		"status", "ready",
+	)
 
 	var runErr error
 	select {
 	case <-ctx.Done():
-		log.Printf("shutting down DuckDuck cleanly...")
+		upLog.Info("shutting down DuckDuck cleanly", "event", "supervisor_shutdown", "status", "stopping")
 	case err := <-errCh:
 		runErr = err
-		log.Printf("role server exited with error: %v", err)
+		upLog.Error("role server exited with error", "event", "supervisor_role_error", "err_code", obs.SafeError(err))
 	}
 
 	cancelAll()
@@ -751,6 +775,7 @@ func runUpInProc(
 	dockerBin string,
 	pg upPGHandles,
 ) error {
+	upLog := obs.NewLogger(os.Stderr, "supervisor", "duckduck")
 	coreRT := &handlerRoundTripper{}
 
 	keysID := kb.IdentityFor(serviceauth.RoleKeys)
@@ -758,6 +783,7 @@ func runUpInProc(
 		Identity:        keysID,
 		DataDir:         filepath.Join(dataDir, "keys"),
 		OnSecretRelease: makeSecretReleaseAuditor(serviceauth.NewInProcessClient(keysID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second)),
+		Logger:          obs.NewLogger(os.Stderr, "keys", "keys"),
 	})
 	if err != nil {
 		return fmt.Errorf("init keys: %w", err)
@@ -772,6 +798,7 @@ func runUpInProc(
 		KeysClient: keysguard.New(serviceauth.NewInProcessClient(guardID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
 		DB:         pg.guardDB,
 		DataDir:    filepath.Join(dataDir, "guard"),
+		Logger:     obs.NewLogger(os.Stderr, "guard", "guard"),
 	})
 	if err != nil {
 		return fmt.Errorf("init guard: %w", err)
@@ -782,6 +809,7 @@ func runUpInProc(
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:   egressID,
 		KeysClient: keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		Logger:     obs.NewLogger(os.Stderr, "egress", "egress"),
 	})
 	if err != nil {
 		return fmt.Errorf("init egress: %w", err)
@@ -795,6 +823,7 @@ func runUpInProc(
 		EgressUDS:    serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
 		DevAllowRunc: devAllowRunc,
 		DockerBin:    dockerBin,
+		Logger:       obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
 	})
 	if err != nil {
 		return fmt.Errorf("init sandboxd: %w", err)
@@ -811,6 +840,7 @@ func runUpInProc(
 		CoreClient:     serviceauth.NewInProcessClient(engineID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
 		DB:             pg.engineDB,
 		DataDir:        filepath.Join(dataDir, "engine"),
+		Logger:         obs.NewLogger(os.Stderr, "engine", "engine"),
 	})
 	if err != nil {
 		return fmt.Errorf("init engine: %w", err)
@@ -830,6 +860,7 @@ func runUpInProc(
 		DataDir:           filepath.Join(dataDir, "core"),
 		StaticDir:         staticDir,
 		AuditRegistryPath: auditRegistry,
+		Logger:            obs.NewLogger(os.Stderr, "core", "core"),
 	})
 	if err != nil {
 		return fmt.Errorf("init core: %w", err)
@@ -841,8 +872,12 @@ func runUpInProc(
 		errCh <- coreSrv.ListenAndServe(listenAddr)
 	}()
 
-	log.Printf("DuckDuck %s ready on http://%s (6 F-828 roles in-process transport, sandbox=%s)",
-		versionString, listenAddr, sandboxSrv.Driver().Mode())
+	upLog.Info("DuckDuck ready",
+		"event", "supervisor_ready",
+		"transport", "inproc",
+		"mode", string(sandboxSrv.Driver().Mode()),
+		"status", "ready",
+	)
 
 	select {
 	case <-ctx.Done():

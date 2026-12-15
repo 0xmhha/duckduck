@@ -203,13 +203,25 @@ const (
 	VerdictRequireApproval GuardVerdict = "require_approval"
 )
 
+const (
+	ChannelInApp        = "in_app"
+	ChannelPush         = "push"
+	ChannelEmail        = "email"
+	ChannelMail         = "mail"
+	ChannelMessenger    = "messenger"
+	ChannelExternalChat = "external_chat"
+	ChannelWebhook      = "webhook"
+)
+
 type GuardFinding struct {
-	RuleID     string             `json:"rule_id"`
-	Category   string             `json:"category"` // rrn, card, phone, email, secret, otp, prompt_injection, exfil_accum
-	DataClass  manifest.DataClass `json:"data_class"`
-	Action     GuardVerdict       `json:"action"`
-	Summary    string             `json:"summary"`
-	MaskedSpan string             `json:"masked_span,omitempty"`
+	RuleID        string             `json:"rule_id"`
+	Category      string             `json:"category"` // rrn, card, phone, email, secret, otp, prompt_injection, exfil_accum
+	DataClass     manifest.DataClass `json:"data_class"`
+	Action        GuardVerdict       `json:"action"`
+	Summary       string             `json:"summary"`
+	MaskedSpan    string             `json:"masked_span,omitempty"`
+	Unoverridable bool               `json:"unoverridable,omitempty"`
+	Confidence    string             `json:"confidence,omitempty"` // confirmed | suspected (OD-92)
 }
 
 // VerdictProof is signed with Ed25519 by the isolated guard role (ADR-015, QA-02, QA-20).
@@ -235,31 +247,56 @@ type ExtraGuardRule struct {
 }
 
 type GuardCheckReq struct {
-	GP          GuardPoint          `json:"gp"`
-	WorkspaceID string              `json:"workspace_id"`
-	RunID       string              `json:"run_id,omitempty"`
-	StepID      string              `json:"step_id,omitempty"`
-	Provenance  manifest.Provenance `json:"provenance"`
-	Destination string              `json:"destination,omitempty"`
-	Content     string              `json:"content"`
-	ExtraRules  []ExtraGuardRule    `json:"extra_rules,omitempty"`
+	GP                  GuardPoint          `json:"gp"`
+	WorkspaceID         string              `json:"workspace_id"`
+	AgentID             string              `json:"agent_id,omitempty"`
+	RunID               string              `json:"run_id,omitempty"`
+	StepID              string              `json:"step_id,omitempty"`
+	Provenance          manifest.Provenance `json:"provenance"`
+	DataClass           manifest.DataClass  `json:"data_class,omitempty"`
+	Destination         string              `json:"destination,omitempty"`
+	ChannelKind         string              `json:"channel_kind,omitempty"`           // in_app | push | email | mail | messenger | external_chat | webhook (F-437)
+	ToolName            string              `json:"tool_name,omitempty"`              // F-434 tool context
+	ActionKind          manifest.ActionKind `json:"action_kind,omitempty"`            // F-434 action kind
+	Approved            bool                `json:"approved,omitempty"`               // F-420/F-434 true on post-approval GP-4 re-check
+	AllowedDomains      []string            `json:"allowed_domains,omitempty"`        // F-434/F-437/F-442 allowlist context
+	OwnerSources        []string            `json:"owner_sources,omitempty"`          // F-442 owner prompt / approved recipients
+	ExternalRead        bool                `json:"external_read,omitempty"`          // F-442 Run has read external content
+	DataGradeCap        manifest.DataClass  `json:"data_grade_cap,omitempty"`         // F-434 plugin permission data_grade_cap
+	MaxResultChars      int                 `json:"max_result_chars,omitempty"`       // F-436 GP-6 truncation ceiling
+	ReplyToOriginalFrom string              `json:"reply_to_original_from,omitempty"` // F-442 Reply-To trap check
+	StorageTarget       string              `json:"storage_target,omitempty"`         // F-438 GP-8 target: record | memory | log
+	Content             string              `json:"content"`
+	ExtraRules          []ExtraGuardRule    `json:"extra_rules,omitempty"`
 }
 
 type GuardCheckResp struct {
-	Verdict        GuardVerdict        `json:"verdict"`
-	SanitizedText  string              `json:"sanitized_text"`
-	DataClass      manifest.DataClass  `json:"data_class"`
-	Provenance     manifest.Provenance `json:"provenance"`
-	InjectionTaint bool                `json:"injection_taint"`
-	Findings       []GuardFinding      `json:"findings"`
-	Proof          *VerdictProof       `json:"proof,omitempty"`
-	LatencyMicros  int64               `json:"latency_micros"`
+	Verdict               GuardVerdict        `json:"verdict"`
+	SanitizedText         string              `json:"sanitized_text"`
+	DataClass             manifest.DataClass  `json:"data_class"`
+	Provenance            manifest.Provenance `json:"provenance"`
+	InjectionTaint        bool                `json:"injection_taint"`
+	Unoverridable         bool                `json:"unoverridable,omitempty"`
+	Truncated             bool                `json:"truncated,omitempty"`
+	OriginalLen           int                 `json:"original_len,omitempty"`
+	MemoryHeld            bool                `json:"memory_held,omitempty"`
+	DestinationProvenance manifest.Provenance `json:"destination_provenance,omitempty"`
+	ApprovalFingerprint   string              `json:"approval_fingerprint,omitempty"`
+	ApprovalWarning       string              `json:"approval_warning,omitempty"`
+	RequireOnceOnly       bool                `json:"require_once_only,omitempty"`
+	MaskedPreview         string              `json:"masked_preview,omitempty"`
+	Findings              []GuardFinding      `json:"findings"`
+	Proof                 *VerdictProof       `json:"proof,omitempty"`
+	LatencyMicros         int64               `json:"latency_micros"`
 }
 
 type RestorePseudonymsReq struct {
 	WorkspaceID string `json:"workspace_id"`
 	RunID       string `json:"run_id"`
 	Text        string `json:"text"`
+	ChannelKind string `json:"channel_kind,omitempty"` // F-423/F-437: external channels MUST NOT restore pseudonyms
+	ForOwner    bool   `json:"for_owner,omitempty"`    // F-420/F-423: owner in-app display (card last-4 only)
+	ForExecutor bool   `json:"for_executor,omitempty"` // F-423: GP-4 approved executor full restore
 }
 
 type RestorePseudonymsResp struct {
@@ -272,14 +309,20 @@ type RunEndNotifyReq struct {
 }
 
 type GuardEventSummary struct {
-	ID          string             `json:"id"`
-	WorkspaceID string             `json:"workspace_id"`
-	RunID       string             `json:"run_id"`
-	GP          GuardPoint         `json:"gp"`
-	Verdict     GuardVerdict       `json:"verdict"`
-	DataClass   manifest.DataClass `json:"data_class"`
-	Summary     string             `json:"summary"`
-	OccurredAt  time.Time          `json:"occurred_at"`
+	ID                string              `json:"id"`
+	WorkspaceID       string              `json:"workspace_id"`
+	AgentID           string              `json:"agent_id,omitempty"`
+	RunID             string              `json:"run_id"`
+	GP                GuardPoint          `json:"gp"`
+	Verdict           GuardVerdict        `json:"verdict"`
+	DataClass         manifest.DataClass  `json:"data_class"`
+	Provenance        manifest.Provenance `json:"provenance,omitempty"`
+	RuleID            string              `json:"rule_id,omitempty"`
+	Destination       string              `json:"destination,omitempty"`
+	Unoverridable     bool                `json:"unoverridable,omitempty"`
+	BrainRuleProposal string              `json:"brain_rule_proposal,omitempty"`
+	Summary           string              `json:"summary"`
+	OccurredAt        time.Time           `json:"occurred_at"`
 }
 
 type GuardEventsReq struct {
@@ -350,6 +393,7 @@ type EgressHTTPReq struct {
 	Body           string            `json:"body,omitempty"`
 	Allowlist      []string          `json:"allowlist"`
 	SecretBindings map[string]string `json:"secret_bindings,omitempty"` // placeholder -> secret_id
+	IdempotencyKey string            `json:"idempotency_key,omitempty"` // F-321 platform-generated idempotency key
 	Proof          *VerdictProof     `json:"proof"`
 }
 
@@ -424,15 +468,16 @@ type FileInspectResp struct {
 }
 
 type MCPExecReq struct {
-	WorkspaceID string         `json:"workspace_id"`
-	RunID       string         `json:"run_id"`
-	StepID      string         `json:"step_id"`
-	Image       string         `json:"image"`
-	Command     []string       `json:"command"`
-	ToolName    string         `json:"tool_name"`
-	Arguments   map[string]any `json:"arguments"`
-	TimeoutSec  int            `json:"timeout_sec"`
-	Proof       *VerdictProof  `json:"proof"`
+	WorkspaceID    string         `json:"workspace_id"`
+	RunID          string         `json:"run_id"`
+	StepID         string         `json:"step_id"`
+	Image          string         `json:"image"`
+	Command        []string       `json:"command"`
+	ToolName       string         `json:"tool_name"`
+	Arguments      map[string]any `json:"arguments"`
+	TimeoutSec     int            `json:"timeout_sec"`
+	IdempotencyKey string         `json:"idempotency_key,omitempty"` // F-321 platform-generated idempotency key
+	Proof          *VerdictProof  `json:"proof"`
 }
 
 type MCPExecResp struct {
@@ -455,7 +500,9 @@ type TriggerRunReq struct {
 	RequestID      string              `json:"request_id,omitempty"`      // F-301 idempotency key
 	RevisionID     string              `json:"revision_id,omitempty"`     // empty -> uncached live lookup (QA-03)
 	ConversationID string              `json:"conversation_id,omitempty"`
-	TriggerKind    string              `json:"trigger_kind"` // user_request, schedule, condition_watch, webhook
+	TriggerID      string              `json:"trigger_id,omitempty"`      // F-302/F-304/F-319 per-trigger failure tracking
+	TriggerKind    string              `json:"trigger_kind"`              // user_request, schedule, condition_watch, webhook
+	ChannelKind    string              `json:"channel_kind,omitempty"`    // F-437 response delivery channel (default in_app)
 	InputText      string              `json:"input_text"`
 	Provenance     manifest.Provenance `json:"provenance"`
 	IsTestRun      bool                `json:"is_test_run"`
@@ -465,27 +512,44 @@ type TriggerRunReq struct {
 	AgentSnapshot  *AgentRuntimeSpec   `json:"agent_snapshot"`
 }
 
+// RunBudgetConfig carries the F-318 3-tier budget limits resolved from Brain Policy (D-41)
+// and workspace caps. Zero values fall back to F-318 canonical defaults.
+type RunBudgetConfig struct {
+	MaxSteps              int     `json:"max_steps,omitempty"`                // default 50 (5..500)
+	MaxActiveSeconds      int     `json:"max_active_seconds,omitempty"`       // default 600 / 10m (60..7200)
+	MaxWallClockSeconds   int     `json:"max_wall_clock_seconds,omitempty"`   // default 86400 / 24h (600..604800)
+	MaxTokens             int     `json:"max_tokens,omitempty"`               // default 200000 (10000..2000000)
+	MaxCostKRW            float64 `json:"max_cost_krw,omitempty"`             // default 1000 (100..50000)
+	AgentDailyRunCap      int     `json:"agent_daily_run_cap,omitempty"`      // default 200 (1..2000)
+	AgentDailyCostKRW     float64 `json:"agent_daily_cost_krw,omitempty"`     // default 10000 (1000..500000)
+	AgentActionRatePerMin int     `json:"agent_action_rate_per_min,omitempty"` // fixed ceiling 60/min (SR-63)
+}
+
 // AgentRuntimeSpec carries the immutable Agent Revision snapshot pinned at intake (QA-03).
 type AgentRuntimeSpec struct {
-	AgentID            string                 `json:"agent_id"`
-	AgentName          string                 `json:"agent_name"`
-	RevisionID         string                 `json:"revision_id"`
-	RevisionNumber     int                    `json:"revision_number"`
-	BrainVersionID     string                 `json:"brain_version_id"`
-	BrainVersionNumber int                    `json:"brain_version_number"`
-	BrainContentHash   string                 `json:"brain_content_hash"`
-	AutonomyLevel      manifest.AutonomyLevel `json:"autonomy_level"`
-	WorkspaceCap       manifest.AutonomyLevel `json:"workspace_cap"`
-	Persona            string                 `json:"persona"`
-	Skills             []string               `json:"skills"`
-	PolicyDo           []string               `json:"policy_do"`
-	PolicyDont         []string               `json:"policy_dont"`
-	PolicyAskFirst     []string               `json:"policy_ask_first"`
-	AllowedDomains     []string               `json:"allowed_domains"`
-	Blocks             []RuntimeBlock         `json:"blocks"`
-	KnowledgeSnippets  []ContextSnippet       `json:"knowledge_snippets,omitempty"`
-	MemorySnippets     []ContextSnippet       `json:"memory_snippets,omitempty"`
-	ChatHistory        []ChatMessage          `json:"chat_history,omitempty"`
+	AgentID                 string                 `json:"agent_id"`
+	AgentName               string                 `json:"agent_name"`
+	RevisionID              string                 `json:"revision_id"`
+	RevisionNumber          int                    `json:"revision_number"`
+	BrainVersionID          string                 `json:"brain_version_id"`
+	BrainVersionNumber      int                    `json:"brain_version_number"`
+	BrainContentHash        string                 `json:"brain_content_hash"`
+	AutonomyLevel           manifest.AutonomyLevel `json:"autonomy_level"`
+	WorkspaceCap            manifest.AutonomyLevel `json:"workspace_cap"`
+	Persona                 string                 `json:"persona"`
+	Skills                  []string               `json:"skills"`
+	PolicyDo                []string               `json:"policy_do"`
+	PolicyDont              []string               `json:"policy_dont"`
+	PolicyAskFirst          []string               `json:"policy_ask_first"`
+	AllowedDomains          []string               `json:"allowed_domains"`
+	Budgets                 *RunBudgetConfig       `json:"budgets,omitempty"`
+	ApprovalWaitTimeoutSecs int                    `json:"approval_wait_timeout_secs,omitempty"` // F-104/F-314 (default 3600s, 300..86400)
+	TriggerWaitTimeoutSecs  int                    `json:"trigger_wait_timeout_secs,omitempty"`  // F-314 shorter-only trigger deadline
+	ChannelKind             string                 `json:"channel_kind,omitempty"`               // F-437 default in_app
+	Blocks                  []RuntimeBlock         `json:"blocks"`
+	KnowledgeSnippets       []ContextSnippet       `json:"knowledge_snippets,omitempty"`
+	MemorySnippets          []ContextSnippet       `json:"memory_snippets,omitempty"`
+	ChatHistory             []ChatMessage          `json:"chat_history,omitempty"`
 }
 
 type RuntimeBlock struct {
@@ -501,6 +565,8 @@ type RuntimeBlock struct {
 	RiskTier         manifest.RiskTier      `json:"risk_tier"`
 	MaxAutonomy      manifest.AutonomyLevel `json:"max_autonomy"`
 	ActionKind       manifest.ActionKind    `json:"action_kind"`
+	Idempotent       bool                   `json:"idempotent,omitempty"`     // F-321/F-603 verification-confirmed idempotency support
+	DataGradeCap     manifest.DataClass     `json:"data_grade_cap,omitempty"` // F-434/F-604 plugin data grade cap
 	Endpoint         string                 `json:"endpoint,omitempty"`
 	AllowedDomains   []string               `json:"allowed_domains,omitempty"`
 	GuardPattern     string                 `json:"guard_pattern,omitempty"`
@@ -610,11 +676,17 @@ type ResumeRunReq struct {
 	LivePolicy       *PolicySnapshot `json:"live_policy,omitempty"` // F-307/F-313 uncached live policy for wakeup check (OD-129)
 }
 
-// RunUpdateNotifyReq notifies core when a detached/async engine Run transitions or completes (F-303/F-307).
+// RunUpdateNotifyReq notifies core when a detached/async engine Run transitions,
+// emits safety notifications (F-310/F-314/F-318/F-319/F-321), auto-pauses an agent, or completes.
 type RunUpdateNotifyReq struct {
-	WorkspaceID string          `json:"workspace_id"`
-	AgentID     string          `json:"agent_id"`
-	Run         *TriggerRunResp `json:"run"`
+	WorkspaceID       string          `json:"workspace_id"`
+	AgentID           string          `json:"agent_id"`
+	Run               *TriggerRunResp `json:"run"`
+	EventKind         string          `json:"event_kind,omitempty"`
+	NotificationTitle string          `json:"notification_title,omitempty"`
+	NotificationBody  string          `json:"notification_body,omitempty"`
+	AutoPauseAgent    bool            `json:"auto_pause_agent,omitempty"`
+	AutoPauseReason   string          `json:"auto_pause_reason,omitempty"`
 }
 
 type RunUpdateNotifyResp struct {

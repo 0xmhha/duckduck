@@ -683,12 +683,17 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 
 	var newAppr *Approval
 	var agentName string
+	var matchedTriggerID string
 	s.mu.Lock()
 	ag := s.agents[req.AgentID]
 	if ag != nil && ag.WorkspaceID == req.WorkspaceID {
 		agentName = ag.Name
 		ag.LastRunStatus = req.Run.Status
 		ag.LastRunAt = nowStr
+		if req.AutoPauseAgent {
+			ag.State = "stopped"
+			ag.UpdatedAt = nowStr
+		}
 	}
 	existing := s.runs[req.Run.RunID]
 	if existing == nil {
@@ -706,15 +711,40 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 	existing.OutputText = req.Run.ResponseText
 	existing.Steps = mapRPCSteps(req.Run.Steps)
 	existing.DurationMs = req.Run.LatencyMs
-	if req.Run.Status == "completed" || req.Run.Status == "failed" || req.Run.Status == "stopped" || req.Run.Status == "expired" {
+	isTerminal := req.Run.Status == "completed" || req.Run.Status == "failed" || req.Run.Status == "stopped" || req.Run.Status == "expired"
+	if isTerminal {
 		existing.FinishedAt = nowStr
+		for tid, rid := range s.inFlightTriggers {
+			if rid == req.Run.RunID {
+				matchedTriggerID = tid
+				delete(s.inFlightTriggers, tid)
+			}
+		}
+		// Sync any still-pending approvals on this Run when the Run reaches a terminal status (F-314).
+		for _, ap := range s.approvals {
+			if ap != nil && ap.WorkspaceID == req.WorkspaceID && ap.RunID == req.Run.RunID && ap.Status == "pending" {
+				if req.Run.Status == "expired" {
+					ap.Status = "expired"
+				} else {
+					ap.Status = "cancelled"
+				}
+				ap.DecidedAt = nowStr
+			}
+		}
 	}
 	if req.Run.PendingApproval != nil {
-		if _, dup := s.approvals[req.Run.PendingApproval.ApprovalID]; !dup {
+		if existingAppr, dup := s.approvals[req.Run.PendingApproval.ApprovalID]; !dup {
 			newAppr = approvalFromPendingRPC(req.WorkspaceID, req.Run.RunID, req.AgentID, agentName, req.Run.PendingApproval, now)
 			s.approvals[newAppr.ID] = newAppr
+		} else if existingAppr != nil && req.Run.PendingApproval.Status != "" && req.Run.PendingApproval.Status != "pending" {
+			existingAppr.Status = req.Run.PendingApproval.Status
+			existingAppr.DecidedAt = nowStr
 		}
-		existing.PendingApprovalID = req.Run.PendingApproval.ApprovalID
+		if req.Run.PendingApproval.Status == "" || req.Run.PendingApproval.Status == "pending" {
+			existing.PendingApprovalID = req.Run.PendingApproval.ApprovalID
+		} else {
+			existing.PendingApprovalID = ""
+		}
 	} else {
 		existing.PendingApprovalID = ""
 	}
@@ -765,6 +795,36 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 			RunID:        req.Run.RunID,
 			SSEEventType: "approval_created",
 		})
+	}
+	if req.EventKind != "" {
+		title := strings.TrimSpace(req.NotificationTitle)
+		body := strings.TrimSpace(req.NotificationBody)
+		if title == "" {
+			title = fmt.Sprintf("%s · 실행 알림", agentName)
+		}
+		s.notifyRouter.Route(NotifyInput{
+			WorkspaceID: req.WorkspaceID,
+			AgentID:     req.AgentID,
+			AgentName:   agentName,
+			EventKind:   req.EventKind,
+			Title:       title,
+			Body:        body,
+			TargetRef:   req.Run.RunID,
+			RunID:       req.Run.RunID,
+		})
+	}
+	if req.AutoPauseAgent {
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:   "agent_emergency_stopped",
+			WorkspaceID: req.WorkspaceID,
+			ActorKind:   "system",
+			TargetRefs:  []string{"agent:" + req.AgentID, "reason:" + req.AutoPauseReason},
+			RunID:       req.Run.RunID,
+			Result:      "ok",
+		})
+	}
+	if matchedTriggerID != "" && isTerminal {
+		s.recordScheduleTriggerOutcome(r.Context(), matchedTriggerID, req.WorkspaceID, req.AgentID, agentName, req.Run.Status, req.Run.TerminationReason)
 	}
 	writeJSON(w, http.StatusOK, rpc.RunUpdateNotifyResp{Accepted: true})
 }

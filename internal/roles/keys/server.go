@@ -18,6 +18,7 @@ import (
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/obs"
 	"github.com/0xmhha/duckduck/internal/roles/keys/internal/keystore"
 	"github.com/0xmhha/duckduck/internal/roles/keys/internal/vault"
 )
@@ -48,6 +49,7 @@ type Config struct {
 	MaxWrapsPerVersion uint64
 	Now                func() time.Time
 	OnSecretRelease    vault.ReleaseAuditFunc
+	Logger             *obs.Logger
 }
 
 // Server exposes DuckDuck's keys RPC endpoints over HTTP-on-UDS with F-828 enforcement.
@@ -55,6 +57,7 @@ type Server struct {
 	id      *serviceauth.Identity
 	store   *keystore.Store
 	vault   *vault.Vault
+	logger  *obs.Logger
 	handler http.Handler
 
 	mu       sync.Mutex
@@ -115,10 +118,16 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("open secret vault: %w", err)
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = obs.NewLogger(io.Discard, "keys", "keys")
+	}
+
 	s := &Server{
-		id:    cfg.Identity,
-		store: st,
-		vault: vt,
+		id:     cfg.Identity,
+		store:  st,
+		vault:  vt,
+		logger: logger,
 	}
 	s.handler = s.buildHandler()
 	return s, nil

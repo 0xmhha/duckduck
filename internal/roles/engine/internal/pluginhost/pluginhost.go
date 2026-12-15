@@ -57,6 +57,7 @@ var (
 	ErrSiteBlocked        = errors.New("pluginhost: target site blocked automation or presented CAPTCHA (OD-126)")
 	ErrGuardBlocked       = errors.New("pluginhost: guard blocked request; failover forbidden (QA-15)")
 	ErrMissingPeerClient  = errors.New("pluginhost: required peer role client is not configured")
+	ErrTransientUpstream  = errors.New("pluginhost: transient upstream failure")
 )
 
 // PluginBlockedError carries the exact plugin status that caused immediate blocking.
@@ -163,6 +164,7 @@ type ToolExecRequest struct {
 	Arguments      map[string]any
 	AllowedDomains []string
 	GP4Proof       *rpc.VerdictProof
+	IdempotencyKey string // F-321 platform-generated idempotency key
 	TimeoutSec     int
 }
 
@@ -594,10 +596,23 @@ func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*T
 		Body:           body,
 		Allowlist:      allowlist,
 		SecretBindings: secretBindings,
+		IdempotencyKey: req.IdempotencyKey,
 		Proof:          req.GP4Proof,
 	}, &resp)
 	if err != nil {
 		return nil, err
+	}
+	// F-321: HTTP 409 with "already processed" for same Idempotency-Key counts as success.
+	if resp.StatusCode == 409 && req.IdempotencyKey != "" &&
+		(strings.Contains(strings.ToLower(resp.Body), "already processed") || strings.Contains(strings.ToLower(resp.Body), "idempotent")) {
+		return &ToolExecResult{
+			Output:     resp.Body,
+			Provenance: manifest.ProvenanceExternal,
+			DataClass:  manifest.DataClassC1,
+		}, nil
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 408 {
+		return nil, fmt.Errorf("%w: upstream HTTP %d", ErrTransientUpstream, resp.StatusCode)
 	}
 	return &ToolExecResult{
 		Output:     resp.Body,
@@ -617,15 +632,16 @@ func (h *Host) execContainerMCP(ctx context.Context, req ToolExecRequest) (*Tool
 
 	var resp rpc.MCPExecResp
 	err := h.sandboxd.PostJSON(ctx, PathSandboxMCPExec, ActionSandboxMCPExec, rpc.MCPExecReq{
-		WorkspaceID: req.WorkspaceID,
-		RunID:       req.RunID,
-		StepID:      req.StepID,
-		Image:       req.Block.ContainerImage,
-		Command:     req.Block.ContainerCommand,
-		ToolName:    req.ToolName,
-		Arguments:   req.Arguments,
-		TimeoutSec:  timeoutSec,
-		Proof:       req.GP4Proof,
+		WorkspaceID:    req.WorkspaceID,
+		RunID:          req.RunID,
+		StepID:         req.StepID,
+		Image:          req.Block.ContainerImage,
+		Command:        req.Block.ContainerCommand,
+		ToolName:       req.ToolName,
+		Arguments:      req.Arguments,
+		TimeoutSec:     timeoutSec,
+		IdempotencyKey: req.IdempotencyKey,
+		Proof:          req.GP4Proof,
 	}, &resp)
 	if err != nil {
 		return nil, err

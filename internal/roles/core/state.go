@@ -228,22 +228,44 @@ type Approval struct {
 	DecidedAt             string         `json:"decided_at,omitempty"`
 }
 
-// AgentTrigger represents an F-302 schedule (cron) or F-303 inbound HMAC webhook trigger.
+// AgentTrigger represents an F-302 schedule (cron), F-303 inbound HMAC webhook,
+// or F-304 condition-watch trigger.
 type AgentTrigger struct {
-	ID               string `json:"id"`
-	WorkspaceID      string `json:"workspace_id,omitempty"`
-	AgentID          string `json:"agent_id"`
-	Kind             string `json:"kind"` // "schedule" | "webhook" | "condition_watch"
-	Name             string `json:"name,omitempty"`
-	CronExpr         string `json:"cron_expr,omitempty"`
-	Prompt           string `json:"prompt,omitempty"`
-	PinnedRevisionID string `json:"pinned_revision_id,omitempty"` // F-142/F-305 trigger pin
-	Enabled          bool   `json:"enabled"`
-	SecretID         string `json:"-"` // internal reference to keys vault only
-	WebhookPath      string `json:"webhook_path,omitempty"`
-	WebhookURL       string `json:"webhook_url,omitempty"`
-	LastFiredAt      string `json:"last_fired_at,omitempty"`
-	CreatedAt        string `json:"created_at"`
+	ID               string   `json:"id"`
+	WorkspaceID      string   `json:"workspace_id,omitempty"`
+	AgentID          string   `json:"agent_id"`
+	Kind             string   `json:"kind"` // "schedule" | "webhook" | "condition_watch"
+	Name             string   `json:"name,omitempty"`
+	CronExpr         string   `json:"cron_expr,omitempty"`
+	Timezone         string   `json:"timezone,omitempty"`        // F-302 IANA timezone (e.g. "Asia/Seoul")
+	SourceBlockID    string   `json:"source_block_id,omitempty"` // F-123/F-302 linked assembly block ID
+	NextFireTimes    []string `json:"next_fire_times,omitempty"` // F-727 upcoming fire timestamps
+	Prompt           string   `json:"prompt,omitempty"`
+	PinnedRevisionID string   `json:"pinned_revision_id,omitempty"` // F-142/F-305 trigger pin
+	Enabled          bool     `json:"enabled"`
+	SecretID         string   `json:"-"` // internal reference to keys vault only
+	WebhookPath      string   `json:"webhook_path,omitempty"`
+	WebhookURL       string   `json:"webhook_url,omitempty"`
+	LastFiredAt      string   `json:"last_fired_at,omitempty"`
+	CreatedAt        string   `json:"created_at"`
+
+	// F-304 Condition-Watch fields & 3 mandatory hard caps (OD-26, C-04).
+	WatchTarget         string  `json:"watch_target,omitempty"`
+	ConditionExpr       string  `json:"condition_expr,omitempty"`
+	CheckIntervalSecs   int     `json:"check_interval_secs,omitempty"`
+	MaxDurationSecs     int     `json:"max_duration_secs,omitempty"`
+	MaxCostKRW          float64 `json:"max_cost_krw,omitempty"`
+	UsedDurationSecs    int64   `json:"used_duration_secs,omitempty"`
+	UsedCostKRW         float64 `json:"used_cost_krw,omitempty"`
+	WatchStartedAt      string  `json:"watch_started_at,omitempty"`
+	WatchExpiresAt      string  `json:"watch_expires_at,omitempty"`
+	LastCheckedAt       string  `json:"last_checked_at,omitempty"`
+	NextCheckAt         string  `json:"next_check_at,omitempty"`
+	LastConditionMet    bool    `json:"last_condition_met,omitempty"`
+	LastValueHash       string  `json:"last_value_hash,omitempty"`
+	ConsecutiveFailures int     `json:"consecutive_failures,omitempty"`
+	StopReason          string  `json:"stop_reason,omitempty"`
+	StopOnceMet         bool    `json:"stop_once_met,omitempty"`
 }
 
 // IntakeRecord is a persisted D-44 Trigger Intake Gate audit record (F-305).
@@ -310,6 +332,7 @@ type UserSettings struct {
 	AllowUrgentInQuietHours bool   `json:"allow_urgent_in_quiet_hours"`
 	EdgeGlowEnabled         bool   `json:"edge_glow_enabled"`
 	ReducedMotion           bool   `json:"reduced_motion"`
+	Timezone                string `json:"timezone,omitempty"`
 }
 
 // DefaultUserSettings returns the default DuckDuck user preferences.
@@ -987,6 +1010,7 @@ type persistedSnapshot struct {
 	ChatHistory            map[string][]ChatMessageRecord    `json:"chat_history,omitempty"`
 	IntakeRecords          []IntakeRecord                    `json:"intake_records,omitempty"`
 	ProcessedWebhookEvents map[string]map[string]time.Time   `json:"processed_webhook_events,omitempty"`
+	FiredScheduleKeys      map[string]time.Time              `json:"fired_schedule_keys,omitempty"`
 	RequestIDToRun         map[string]map[string]string      `json:"request_id_to_run,omitempty"`
 	C3SideValues           map[string]C3SideValue            `json:"c3_side_values,omitempty"`
 	Auth                   auth.Snapshot                     `json:"auth"`
@@ -1046,6 +1070,7 @@ func (s *Server) saveSnapshotLocked() error {
 			PerWorkspaceEnvelopes: true,
 			ModelProviders:        platformMPs,
 			ModelProviderSecrets:  platformMPSecrets,
+			FiredScheduleKeys:     s.firedScheduleKeys,
 			Settings:              s.settingsByAcct,
 			Auth:                  s.authSvc.ExportSnapshot(),
 			Audit:                 s.auditSvc.ExportSnapshot(),
@@ -1086,6 +1111,7 @@ func (s *Server) saveSnapshotLocked() error {
 			ChatHistory:            s.chatHistory,
 			IntakeRecords:          s.intakeRecords,
 			ProcessedWebhookEvents: s.processedWebhooks,
+			FiredScheduleKeys:      s.firedScheduleKeys,
 			RequestIDToRun:         s.requestIDToRun,
 			C3SideValues:           s.c3SideValues,
 			Auth:                   s.authSvc.ExportSnapshot(),
@@ -1193,6 +1219,9 @@ func (s *Server) applyInstallSnapshotLocked(snap *persistedSnapshot) {
 	}
 	if snap.ProcessedWebhookEvents != nil {
 		s.processedWebhooks = snap.ProcessedWebhookEvents
+	}
+	if snap.FiredScheduleKeys != nil {
+		s.firedScheduleKeys = snap.FiredScheduleKeys
 	}
 	if snap.RequestIDToRun != nil {
 		s.requestIDToRun = snap.RequestIDToRun
@@ -1451,6 +1480,9 @@ func cloneTrigger(t *AgentTrigger) *AgentTrigger {
 		return nil
 	}
 	cp := *t
+	if len(t.NextFireTimes) > 0 {
+		cp.NextFireTimes = append([]string(nil), t.NextFireTimes...)
+	}
 	return &cp
 }
 

@@ -21,19 +21,52 @@ import (
 // RedactedPlaceholder replaces any non-allowlisted attribute value or secret/PII match.
 const RedactedPlaceholder = "[REDACTED]"
 
-// AllowedFieldKeys is the strict closed allowlist of structured log field keys (ADR-012, ADR-035).
+// AllowedFieldKeys is the strict closed allowlist of structured log field keys (ADR-012, ADR-035, F-439).
 var AllowedFieldKeys = map[string]struct{}{
 	"event":          {},
+	"event_code":     {},
 	"role":           {},
 	"component":      {},
 	"workspace_hmac": {},
+	"agent_id":       {},
+	"trigger_id":     {},
 	"run_id":         {},
 	"step_id":        {},
 	"gp":             {},
 	"verdict":        {},
 	"status":         {},
+	"reason_code":    {},
 	"latency_ms":     {},
 	"err_code":       {},
+	"mode":           {},
+	"transport":      {},
+}
+
+// HashedAttr computes a keyed HMAC-SHA256 correlation attribute using the workspace
+// log key (D-84, ADR-035, F-439). If logKey is empty, returns an empty slog.Attr
+// (drops the field) and NEVER falls back to keyless SHA-256 (TC-439-2).
+func HashedAttr(logKey []byte, fieldName, raw string) slog.Attr {
+	if len(logKey) == 0 || strings.TrimSpace(fieldName) == "" || strings.TrimSpace(raw) == "" {
+		return slog.Attr{}
+	}
+	mac := hmac.New(sha256.New, logKey)
+	mac.Write([]byte(fieldName))
+	mac.Write([]byte{0})
+	mac.Write([]byte(raw))
+	sum := mac.Sum(nil)
+	return slog.String("workspace_hmac", hex.EncodeToString(sum[:16]))
+}
+
+// SafeError returns a scrubbed, length-bounded operational error summary safe for logs (F-439, TC-439-3).
+func SafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	cleaned, _ := ScrubString(err.Error())
+	if len(cleaned) > 256 {
+		cleaned = cleaned[:256] + "..."
+	}
+	return cleaned
 }
 
 // IsAllowedKey reports whether key is in the strict operational log allowlist.
