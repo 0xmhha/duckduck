@@ -4,6 +4,7 @@
 package brain
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"sort"
@@ -14,6 +15,15 @@ import (
 	"github.com/0xmhha/duckduck/internal/lib/canonicaljson"
 	"github.com/0xmhha/duckduck/sdk/manifest"
 )
+
+func newBrainUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 var (
 	ErrVersionNotFound   = errors.New("brain: version not found")
@@ -607,7 +617,7 @@ func (s *Store) Save(in SaveInput) (*Version, RelaxationReport, error) {
 	}
 
 	ver := &Version{
-		ID:             fmt.Sprintf("brain-%s-v%d", in.AgentID, nextNum),
+		ID:             newBrainUUID(),
 		AgentID:        in.AgentID,
 		VersionNumber:  nextNum,
 		VersionLabel:   fmt.Sprintf("v%d", nextNum),

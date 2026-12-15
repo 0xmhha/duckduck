@@ -105,9 +105,21 @@ type Server struct {
 	triggers       map[string]*AgentTrigger
 	triggerSecrets map[string]string // triggerID -> local HMAC secret (standalone tests when egressClient == nil)
 	settingsByAcct map[string]UserSettings
-	chatHistory    map[string][]ChatMessageRecord // wsID:agentID -> messages
-	compareBatches map[string]*storedCompareBatch // batchID -> batch
-	localGuardEvs  map[string][]GuardEventDTO     // wsID -> fallback guard events
+	chatHistory       map[string][]ChatMessageRecord // wsID:agentID -> messages
+	compareBatches    map[string]*storedCompareBatch // batchID -> batch
+	localGuardEvs     map[string][]GuardEventDTO     // wsID -> fallback guard events
+	intakeRecords     []IntakeRecord                 // D-44 trigger intake log (F-305)
+	processedWebhooks map[string]map[string]time.Time // wsID -> triggerID:eventID -> expiresAt (F-303 7-day replay)
+	requestIDToRun    map[string]map[string]string   // wsID -> agentID:requestID -> runID (F-301 idempotency)
+	c3SideValues      map[string]C3SideValue         // id -> F-306 30-day D-C3 side column (E-118)
+	agentRateHits     map[string][]time.Time         // wsID:agentID -> recent run start timestamps (F-305 10/min)
+	agentActiveRuns   map[string]int                 // wsID:agentID -> concurrent active runs (F-305 max 3)
+
+	convMu    sync.Mutex
+	convLocks map[string]*sync.Mutex // wsID:agentID:conversationID -> F-301 serialized conversation lock
+
+	whQueueMu sync.Mutex
+	whQueues  map[string]chan webhookJob // triggerID -> FIFO ordered async webhook queue (F-303)
 
 	rateMu    sync.Mutex
 	rateHits  map[string][]time.Time
@@ -116,6 +128,7 @@ type Server struct {
 	handler  http.Handler
 	httpSrv  *http.Server
 	udsSrv   *http.Server
+	bgCtx    context.Context
 	bgCancel context.CancelFunc
 }
 
@@ -239,11 +252,18 @@ func NewServer(cfg Config) (*Server, error) {
 		triggers:       make(map[string]*AgentTrigger),
 		triggerSecrets: make(map[string]string),
 		settingsByAcct: make(map[string]UserSettings),
-		chatHistory:    make(map[string][]ChatMessageRecord),
-		compareBatches: make(map[string]*storedCompareBatch),
-		localGuardEvs:  make(map[string][]GuardEventDTO),
-		rateHits:       make(map[string][]time.Time),
-		rateLimit:      rateLimit,
+		chatHistory:       make(map[string][]ChatMessageRecord),
+		compareBatches:    make(map[string]*storedCompareBatch),
+		localGuardEvs:     make(map[string][]GuardEventDTO),
+		processedWebhooks: make(map[string]map[string]time.Time),
+		requestIDToRun:    make(map[string]map[string]string),
+		c3SideValues:      make(map[string]C3SideValue),
+		agentRateHits:     make(map[string][]time.Time),
+		agentActiveRuns:   make(map[string]int),
+		convLocks:         make(map[string]*sync.Mutex),
+		whQueues:          make(map[string]chan webhookJob),
+		rateHits:          make(map[string][]time.Time),
+		rateLimit:         rateLimit,
 	}
 
 	var guardHook marketplace.GuardCheckFunc
@@ -293,6 +313,7 @@ func NewServer(cfg Config) (*Server, error) {
 	// Start background hourly audit tip signer (ADR-034), 15s F-302 schedule loop,
 	// 60s F-610 revocation feed refresh loop, and 1h retention / D-39 expiry sweep ticker.
 	bgCtx, cancel := context.WithCancel(context.Background())
+	s.bgCtx = bgCtx
 	s.bgCancel = cancel
 	s.auditSvc.StartHourlyTipSigner(bgCtx, time.Hour)
 	s.startScheduleTriggerLoop(bgCtx, 15*time.Second)
@@ -572,6 +593,9 @@ func (s *Server) EvaluateDueScheduleTriggers(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
+		if err := s.ValidateBackgroundJobContext(ctx, item.trigger.WorkspaceID, "schedule_trigger"); err != nil {
+			continue
+		}
 		prompt := strings.TrimSpace(item.trigger.Prompt)
 		if prompt == "" {
 			prompt = "예약된 작업을 실행해 주세요."
@@ -694,9 +718,11 @@ func (s *Server) registerRetentionHandlers() {
 		}
 		return err
 	})
-	s.retentionSvc.RegisterExpiryHook(func(_ context.Context, now time.Time) (int, error) {
+	s.retentionSvc.RegisterExpiryHook(func(ctx context.Context, now time.Time) (int, error) {
 		deleted := s.knowledgeSvc.PruneExpired(now)
+		c3Deleted, _ := s.DeleteExpiredC3SideValues(ctx, now)
 		expiredApprovals := 0
+		expiredWebhooks := 0
 		s.mu.Lock()
 		for _, appr := range s.approvals {
 			if appr != nil && appr.Status == "pending" && appr.ExpiresAt != "" {
@@ -707,8 +733,28 @@ func (s *Server) registerRetentionHandlers() {
 				}
 			}
 		}
+		for wsID, evs := range s.processedWebhooks {
+			for k, exp := range evs {
+				if !now.Before(exp) {
+					delete(evs, k)
+					expiredWebhooks++
+				}
+			}
+			if len(evs) == 0 {
+				delete(s.processedWebhooks, wsID)
+			}
+		}
+		// Prune D-44 intake records older than 90 days (F-305).
+		cutoff := now.Add(-90 * 24 * time.Hour)
+		kept := s.intakeRecords[:0]
+		for _, rec := range s.intakeRecords {
+			if !rec.OccurredAt.Before(cutoff) {
+				kept = append(kept, rec)
+			}
+		}
+		s.intakeRecords = kept
 		s.mu.Unlock()
-		return len(deleted) + expiredApprovals, nil
+		return len(deleted) + c3Deleted + expiredApprovals + expiredWebhooks, nil
 	})
 }
 
@@ -723,12 +769,15 @@ func (s *Server) buildHandler() http.Handler {
 	// Internal F-828 Role RPC endpoints
 	pluginCheckHandler := http.Handler(http.HandlerFunc(s.handleInternalPluginCheck))
 	auditAppendHandler := http.Handler(http.HandlerFunc(s.handleInternalAuditAppend))
+	runUpdateHandler := http.Handler(http.HandlerFunc(s.handleInternalRunUpdate))
 	if s.id != nil {
 		pluginCheckHandler = serviceauth.RequireCaller(s.id, "plugin.check", pluginCheckHandler)
 		auditAppendHandler = serviceauth.RequireCaller(s.id, "audit.append", auditAppendHandler)
+		runUpdateHandler = serviceauth.RequireCaller(s.id, "run.update", runUpdateHandler)
 	}
 	mux.Handle("/internal/v1/plugin/check", pluginCheckHandler)
 	mux.Handle("/internal/v1/audit/append", auditAppendHandler)
+	mux.Handle("/internal/v1/run/update", runUpdateHandler)
 
 	// Public / Authenticated REST + SSE API under /api/v1/
 	mux.HandleFunc("/api/v1/", s.handleAPIv1)

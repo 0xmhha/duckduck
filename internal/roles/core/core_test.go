@@ -1989,20 +1989,32 @@ func TestPreviewRunAndScheduleWebhookTriggers(t *testing.T) {
 		t.Fatalf("invalid webhook HMAC expected 401, got %d: %s", badRec.Code, badRec.Body.String())
 	}
 
-	// Valid HMAC signature -> 200 {"run": ...} with TriggerKind="webhook" and Provenance="external"!
+	// Valid HMAC signature + fresh ±5m timestamp -> async 202 Accepted (F-303 MUST 4)
+	// and FIFO worker runs engine with TriggerKind="webhook" and Provenance="external"!
 	mac := hmac.New(sha256.New, []byte(whResp.WebhookSecret))
 	mac.Write(payload)
 	validSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	goodReq := httptest.NewRequest(http.MethodPost, whResp.WebhookURL, bytes.NewReader(payload))
 	goodReq.Header.Set("X-Hub-Signature-256", validSig)
+	goodReq.Header.Set("X-DuckDuck-Timestamp", clk().UTC().Format(time.RFC3339))
+	goodReq.Header.Set("X-DuckDuck-Event-ID", "evt-release-1")
 	goodRec := httptest.NewRecorder()
 	srv.ServeHTTP(goodRec, goodReq)
-	if goodRec.Code != http.StatusOK {
-		t.Fatalf("valid webhook HMAC expected 200, got %d: %s", goodRec.Code, goodRec.Body.String())
+	if goodRec.Code != http.StatusAccepted {
+		t.Fatalf("valid webhook HMAC expected 202 Accepted, got %d: %s", goodRec.Code, goodRec.Body.String())
 	}
-	engMu.Lock()
-	lastTrig := triggerReqs[len(triggerReqs)-1]
-	engMu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	var lastTrig rpc.TriggerRunReq
+	for time.Now().Before(deadline) {
+		engMu.Lock()
+		if len(triggerReqs) > 0 && triggerReqs[len(triggerReqs)-1].TriggerKind == "webhook" {
+			lastTrig = triggerReqs[len(triggerReqs)-1]
+			engMu.Unlock()
+			break
+		}
+		engMu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
 	if lastTrig.TriggerKind != "webhook" || lastTrig.Provenance != manifest.ProvenanceExternal {
 		t.Fatalf("webhook run expected kind=webhook provenance=external, got kind=%q prov=%q", lastTrig.TriggerKind, lastTrig.Provenance)
 	}

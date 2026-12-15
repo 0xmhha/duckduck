@@ -949,3 +949,102 @@ func (s *GrantStore) IsRecipientApproved(workspaceID, agentID, recipient string)
 func recipientKey(workspaceID, agentID, recipient string) string {
 	return workspaceID + "\x00" + agentID + "\x00" + strings.ToLower(strings.TrimSpace(recipient))
 }
+
+// ApprovedRecipientRecord represents a persisted D-49 approved recipient entry (F-312).
+type ApprovedRecipientRecord struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+	Recipient   string `json:"recipient"`
+}
+
+// GrantSnapshot captures durable D-49 (approved_recipients) and D-52 (site_grants & always_grants) state (F-312).
+type GrantSnapshot struct {
+	SiteGrants         []SiteGrant               `json:"site_grants,omitempty"`
+	AlwaysGrants       []AlwaysGrant             `json:"always_grants,omitempty"`
+	ApprovedRecipients []ApprovedRecipientRecord `json:"approved_recipients,omitempty"`
+}
+
+// ExportSnapshot returns a serializable copy of all persistent grants and approved recipients (F-312).
+func (s *GrantStore) ExportSnapshot() GrantSnapshot {
+	if s == nil {
+		return GrantSnapshot{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap := GrantSnapshot{
+		SiteGrants:         make([]SiteGrant, 0, len(s.siteGrants)),
+		AlwaysGrants:       make([]AlwaysGrant, 0, len(s.alwaysGrants)),
+		ApprovedRecipients: make([]ApprovedRecipientRecord, 0, len(s.approvedRecipients)),
+	}
+	for _, g := range s.siteGrants {
+		snap.SiteGrants = append(snap.SiteGrants, g)
+	}
+	for _, g := range s.alwaysGrants {
+		snap.AlwaysGrants = append(snap.AlwaysGrants, g)
+	}
+	for k := range s.approvedRecipients {
+		parts := strings.SplitN(k, "\x00", 3)
+		if len(parts) == 3 {
+			snap.ApprovedRecipients = append(snap.ApprovedRecipients, ApprovedRecipientRecord{
+				WorkspaceID: parts[0],
+				AgentID:     parts[1],
+				Recipient:   parts[2],
+			})
+		}
+	}
+	return snap
+}
+
+// ImportSnapshot restores persisted D-49 and D-52 grants on engine startup (F-312).
+func (s *GrantStore) ImportSnapshot(snap GrantSnapshot) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range snap.SiteGrants {
+		if g.GrantID == "" {
+			g.GrantID = fmt.Sprintf("%s|%s|%s|%s|%s|%s", g.WorkspaceID, g.AgentID, g.ToolName, g.ActionKind, g.Host, g.Destination)
+		}
+		s.siteGrants[g.GrantID] = g
+	}
+	for _, g := range snap.AlwaysGrants {
+		if g.GrantID == "" {
+			g.GrantID = fmt.Sprintf("%s|%s|%s|%s|%s|%s", g.WorkspaceID, g.AgentID, g.ToolName, g.ActionKind, g.Host, g.Destination)
+		}
+		s.alwaysGrants[g.GrantID] = g
+	}
+	for _, r := range snap.ApprovedRecipients {
+		if r.Recipient != "" {
+			s.approvedRecipients[recipientKey(r.WorkspaceID, r.AgentID, r.Recipient)] = struct{}{}
+		}
+	}
+}
+
+// ListRunGrants returns a copy of all active this_run grants for runID (for checkpointing, F-307).
+func (s *GrantStore) ListRunGrants(runID string) []ThisRunGrant {
+	if s == nil || runID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.runGrants[runID]
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]ThisRunGrant, len(list))
+	copy(out, list)
+	return out
+}
+
+// RestoreRunGrants restores checkpointed this_run grants for runID on startup recovery (F-307).
+func (s *GrantStore) RestoreRunGrants(runID string, grants []ThisRunGrant) {
+	if s == nil || runID == "" || len(grants) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]ThisRunGrant, len(grants))
+	copy(cp, grants)
+	s.runGrants[runID] = cp
+}

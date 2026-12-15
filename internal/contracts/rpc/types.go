@@ -90,6 +90,37 @@ type ScopeKeyResp struct {
 	Status     string `json:"status"`
 }
 
+// RotateKeyReq rotates a versioned key in Zone 1 without losing prior versions (F-810).
+type RotateKeyReq struct {
+	Scope   KeyScope `json:"scope"`
+	ScopeID string   `json:"scope_id,omitempty"`
+	Purpose string   `json:"purpose,omitempty"` // "", "all", "data", "lookup", "pseudonym", "log", "fingerprint", "dc3_field"
+}
+
+// RotateKeyResp reports the new active key version after rotation (F-810).
+type RotateKeyResp struct {
+	KeyVersion      int    `json:"key_version"`
+	PreviousVersion int    `json:"previous_version"`
+	Status          string `json:"status"`
+}
+
+// RewrapDEKReq re-wraps an existing wrapped DEK under the active key version without exposing plaintext (F-810).
+type RewrapDEKReq struct {
+	Scope      KeyScope `json:"scope"`
+	ScopeID    string   `json:"scope_id"`
+	Table      string   `json:"table"`
+	RecordID   string   `json:"record_id"`
+	WrappedDEK []byte   `json:"wrapped_dek"`
+	KeyVersion int      `json:"key_version"`
+}
+
+// RewrapDEKResp returns the re-wrapped DEK ciphertext and new key version (F-810).
+type RewrapDEKResp struct {
+	WrappedDEK      []byte `json:"wrapped_dek"`
+	KeyVersion      int    `json:"key_version"`
+	PreviousVersion int    `json:"previous_version"`
+}
+
 type GuardSigningKeyResp struct {
 	KeyID      string `json:"key_id"`
 	PrivateKey []byte `json:"private_key"`
@@ -420,12 +451,16 @@ type SandboxCleanupReq struct {
 type TriggerRunReq struct {
 	WorkspaceID    string              `json:"workspace_id"`
 	AgentID        string              `json:"agent_id"`
-	RevisionID     string              `json:"revision_id,omitempty"` // empty -> uncached live lookup (QA-03)
+	RunID          string              `json:"run_id,omitempty"`          // optional caller-assigned UUID
+	RequestID      string              `json:"request_id,omitempty"`      // F-301 idempotency key
+	RevisionID     string              `json:"revision_id,omitempty"`     // empty -> uncached live lookup (QA-03)
 	ConversationID string              `json:"conversation_id,omitempty"`
 	TriggerKind    string              `json:"trigger_kind"` // user_request, schedule, condition_watch, webhook
 	InputText      string              `json:"input_text"`
 	Provenance     manifest.Provenance `json:"provenance"`
 	IsTestRun      bool                `json:"is_test_run"`
+	Async          bool                `json:"async,omitempty"`           // F-303/F-307 return queued immediately and execute detached
+	ChainDepth     int                 `json:"chain_depth,omitempty"`     // F-305 self-trigger chain depth
 	ActorAccountID string              `json:"actor_account_id,omitempty"`
 	AgentSnapshot  *AgentRuntimeSpec   `json:"agent_snapshot"`
 }
@@ -497,55 +532,93 @@ type StepRecord struct {
 }
 
 type PendingApproval struct {
-	ApprovalID      string         `json:"approval_id"`
-	WorkspaceID     string         `json:"workspace_id"`
-	RunID           string         `json:"run_id"`
-	StepID          string         `json:"step_id"`
-	AgentID         string         `json:"agent_id"`
-	AgentName       string         `json:"agent_name"`
-	ToolName        string         `json:"tool_name"`
-	ActionKind      string         `json:"action_kind"`
-	Destination     string         `json:"destination"`
-	ParsedArgs      map[string]any `json:"parsed_args"`
-	ArgsHash        string         `json:"args_hash"`
-	Reason          string         `json:"reason"`
-	AlwaysApprove   bool           `json:"always_approve"`
-	AllowedScopes   []string       `json:"allowed_scopes"`
-	Kind            string         `json:"kind"` // "approval" | "guard_block_choice"
-	Status          string         `json:"status"` // pending, approved, rejected, expired
-	GuardRule       string         `json:"guard_rule,omitempty"`
-	GuardStage      string         `json:"guard_stage,omitempty"`
-	MaskedPreview   string         `json:"masked_preview,omitempty"`
-	OutboundSummary string         `json:"outbound_summary,omitempty"`
-	RiskLevel       string         `json:"risk_level,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
-	ExpiresAt       time.Time      `json:"expires_at"`
+	ApprovalID      string           `json:"approval_id"`
+	WorkspaceID     string           `json:"workspace_id"`
+	RunID           string           `json:"run_id"`
+	StepID          string           `json:"step_id"`
+	AgentID         string           `json:"agent_id"`
+	AgentName       string           `json:"agent_name"`
+	ToolName        string           `json:"tool_name"`
+	ActionKind      string           `json:"action_kind"`
+	Destination     string           `json:"destination"`
+	ParsedArgs      map[string]any   `json:"parsed_args"`
+	ArgsHash        string           `json:"args_hash"`
+	Reason          string           `json:"reason"`
+	AlwaysApprove   bool             `json:"always_approve"`
+	AllowedScopes   []string         `json:"allowed_scopes"`
+	Kind            string           `json:"kind"`   // "approval" | "guard_block_choice" | "policy_changed_approval"
+	Status          string           `json:"status"` // open/pending, approved, approved_edited, rejected, cancelled, expired, closed_used
+	GuardRule       string           `json:"guard_rule,omitempty"`
+	GuardStage      string           `json:"guard_stage,omitempty"`
+	MaskedPreview   string           `json:"masked_preview,omitempty"`
+	OutboundSummary string           `json:"outbound_summary,omitempty"`
+	RiskLevel       string           `json:"risk_level,omitempty"`
+	PolicyDiffs     []PolicyDiffItem `json:"policy_diffs,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
+	ExpiresAt       time.Time        `json:"expires_at"`
+}
+
+// PolicyDiffItem describes an incomparable policy field shown when F-307/F-313 wakeup fails closed (OD-129).
+type PolicyDiffItem struct {
+	Field  string `json:"field"`
+	Pinned string `json:"pinned"`
+	Live   string `json:"live"`
+}
+
+// PolicySnapshot carries current uncached live Brain & workspace policy for F-307/F-313 wakeup comparison (OD-129).
+type PolicySnapshot struct {
+	BrainVersionID   string                 `json:"brain_version_id,omitempty"`
+	BrainContentHash string                 `json:"brain_content_hash,omitempty"`
+	AutonomyLevel    manifest.AutonomyLevel `json:"autonomy_level,omitempty"`
+	WorkspaceCap     manifest.AutonomyLevel `json:"workspace_cap,omitempty"`
+	PolicyDo         []string               `json:"policy_do,omitempty"`
+	PolicyDont       []string               `json:"policy_dont,omitempty"`
+	PolicyAskFirst   []string               `json:"policy_ask_first,omitempty"`
+	AllowedDomains   []string               `json:"allowed_domains,omitempty"`
+	ReadFailed       bool                   `json:"read_failed,omitempty"`
 }
 
 type TriggerRunResp struct {
-	RunID            string           `json:"run_id"`
-	Status           string           `json:"status"`
-	RevisionID       string           `json:"revision_id"`
-	BrainVersionID   string           `json:"brain_version_id"`
-	ResponseText     string           `json:"response_text"`
-	Steps            []StepRecord     `json:"steps"`
-	PendingApproval  *PendingApproval `json:"pending_approval,omitempty"`
-	GuardBlocks      int              `json:"guard_blocks"`
-	LatencyMs        int64            `json:"latency_ms"`
-	PromptTokens     int              `json:"prompt_tokens"`
-	OutputTokens     int              `json:"output_tokens"`
-	ExternalReadMark bool             `json:"external_read_mark"`
-	SensitiveReadMark bool            `json:"sensitive_read_mark"`
-	MemoryCandidates []string         `json:"memory_candidates,omitempty"`
+	RunID               string           `json:"run_id"`
+	Status              string           `json:"status"`
+	OverallStatus       string           `json:"overall_status,omitempty"`
+	TerminationReason   string           `json:"termination_reason,omitempty"`
+	PolicyWakeupVerdict string           `json:"policy_wakeup_verdict,omitempty"`
+	PriorApprovalStatus string           `json:"prior_approval_status,omitempty"`
+	RevisionID          string           `json:"revision_id"`
+	BrainVersionID      string           `json:"brain_version_id"`
+	ResponseText        string           `json:"response_text"`
+	Steps               []StepRecord     `json:"steps"`
+	PendingApproval     *PendingApproval `json:"pending_approval,omitempty"`
+	GuardBlocks         int              `json:"guard_blocks"`
+	LatencyMs           int64            `json:"latency_ms"`
+	PromptTokens        int              `json:"prompt_tokens"`
+	OutputTokens        int              `json:"output_tokens"`
+	ExternalReadMark    bool             `json:"external_read_mark"`
+	SensitiveReadMark   bool             `json:"sensitive_read_mark"`
+	MemoryCandidates    []string         `json:"memory_candidates,omitempty"`
 }
 
 type ResumeRunReq struct {
-	WorkspaceID string `json:"workspace_id"`
-	RunID       string `json:"run_id"`
-	ApprovalID  string `json:"approval_id"`
-	Decision    string `json:"decision"` // approve | reject | mask_and_send | cancel | edit
-	Scope       string `json:"scope"`    // once | this_run | site_until | always
-	EditedText  string `json:"edited_text,omitempty"`
+	WorkspaceID      string          `json:"workspace_id"`
+	RunID            string          `json:"run_id"`
+	ApprovalID       string          `json:"approval_id"`
+	Decision         string          `json:"decision"` // approve | reject | mask_and_send | cancel | edit
+	Scope            string          `json:"scope"`    // once | this_run | site_until | always
+	SiteGrantTTLSecs int64           `json:"site_grant_ttl_secs,omitempty"` // optional custom TTL <= 7d (OD-88)
+	EditedText       string          `json:"edited_text,omitempty"`
+	LivePolicy       *PolicySnapshot `json:"live_policy,omitempty"` // F-307/F-313 uncached live policy for wakeup check (OD-129)
+}
+
+// RunUpdateNotifyReq notifies core when a detached/async engine Run transitions or completes (F-303/F-307).
+type RunUpdateNotifyReq struct {
+	WorkspaceID string          `json:"workspace_id"`
+	AgentID     string          `json:"agent_id"`
+	Run         *TriggerRunResp `json:"run"`
+}
+
+type RunUpdateNotifyResp struct {
+	Accepted bool `json:"accepted"`
 }
 
 type EmergencyStopReq struct {

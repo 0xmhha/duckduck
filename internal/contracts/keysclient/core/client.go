@@ -55,6 +55,21 @@ func (c *Client) CreateAccountKey(ctx context.Context, accountID string) (*rpc.S
 	return &resp, c.uds.PostJSON(ctx, "/keys/v1/account/create", "account_key.create", rpc.ScopeKeyReq{ScopeID: accountID}, &resp)
 }
 
+func (c *Client) DestroyAccountKey(ctx context.Context, accountID string) (*rpc.ScopeKeyResp, error) {
+	var resp rpc.ScopeKeyResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/account/destroy", "account_key.destroy", rpc.ScopeKeyReq{ScopeID: accountID}, &resp)
+}
+
+func (c *Client) RotateKey(ctx context.Context, req rpc.RotateKeyReq) (*rpc.RotateKeyResp, error) {
+	var resp rpc.RotateKeyResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/key/rotate", "key.rotate", req, &resp)
+}
+
+func (c *Client) RewrapDEK(ctx context.Context, req rpc.RewrapDEKReq) (*rpc.RewrapDEKResp, error) {
+	var resp rpc.RewrapDEKResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/dek/rewrap", "dek.rewrap", req, &resp)
+}
+
 func (c *Client) StoreSecret(ctx context.Context, req rpc.StoreSecretReq) (*rpc.StoreSecretResp, error) {
 	var resp rpc.StoreSecretResp
 	return &resp, c.uds.PostJSON(ctx, "/keys/v1/secret/store", "secret.store", req, &resp)
