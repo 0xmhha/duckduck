@@ -25,6 +25,7 @@ import (
 	sandboxkeys "github.com/0xmhha/duckduck/internal/contracts/keysclient/sandboxd"
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/obs"
 	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/inspect"
 	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/runtime"
 )
@@ -93,6 +94,7 @@ type Config struct {
 	DevAllowRunc bool                   // --sandbox-dev-runc opt-in for local dev Docker
 	DockerBin    string                 // Optional custom docker binary path
 	Now          func() time.Time
+	Logger       *obs.Logger
 }
 
 // Server serves sandboxd RPCs over an internal UDS (or in-process HTTP handler for tests).
@@ -102,6 +104,7 @@ type Server struct {
 	egress EgressProxyClient
 	driver runtime.SandboxRuntime
 	now    func() time.Time
+	logger *obs.Logger
 	mux    *http.ServeMux
 
 	pubMu  sync.RWMutex
@@ -132,12 +135,18 @@ func NewServer(cfg Config) (*Server, error) {
 		drv, _ = runtime.SelectDriver(cfg.DevAllowRunc, cfg.DockerBin)
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = obs.NewLogger(io.Discard, "sandboxd", "sandboxd")
+	}
+
 	s := &Server{
 		id:     cfg.Identity,
 		keys:   cfg.KeysClient,
 		egress: egressClient,
 		driver: drv,
 		now:    nowFn,
+		logger: logger,
 	}
 
 	mux := http.NewServeMux()

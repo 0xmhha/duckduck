@@ -48,48 +48,62 @@ type persistedBlockPause struct {
 
 // runCheckpointPayload is the D-45 durable Run state snapshot (strictly excluding D-53, D-55, and D-C4).
 type runCheckpointPayload struct {
-	RunID                 string                   `json:"run_id"`
-	WorkspaceID           string                   `json:"workspace_id"`
-	AgentID               string                   `json:"agent_id"`
-	TriggerKind           string                   `json:"trigger_kind"`
-	ActorAccountID        string                   `json:"actor_account_id,omitempty"`
-	IsTestRun             bool                     `json:"is_test_run"`
-	Provenance            manifest.Provenance      `json:"provenance"`
-	SanitizedUserInput    string                   `json:"sanitized_user_input"`
-	Spec                  *rpc.AgentRuntimeSpec    `json:"spec"`
-	WakeupPolicy          *approval.PolicyRuleSet  `json:"wakeup_policy,omitempty"`
-	PolicyWakeupVerdict   string                   `json:"policy_wakeup_verdict,omitempty"`
-	PendingLivePolicy     *approval.PolicyRuleSet  `json:"pending_live_policy,omitempty"`
-	Status                string                   `json:"status"`
-	TerminationReason     string                   `json:"termination_reason,omitempty"`
-	ResponseText          string                   `json:"response_text,omitempty"`
-	Steps                 []rpc.StepRecord         `json:"steps,omitempty"`
-	Transitions           []RunTransition          `json:"transitions,omitempty"`
-	StepSeq               int                      `json:"step_seq"`
-	PendingApproval       *rpc.PendingApproval     `json:"pending_approval,omitempty"`
-	GuardBlocks           int                      `json:"guard_blocks"`
-	StartedAt             time.Time                `json:"started_at"`
-	FinishedAt            time.Time                `json:"finished_at,omitempty"`
-	PromptTokens          int                      `json:"prompt_tokens"`
-	OutputTokens          int                      `json:"output_tokens"`
-	ExternalReadMark      bool                     `json:"external_read_mark"`
-	SensitiveReadMark     bool                     `json:"sensitive_read_mark"`
-	MemoryCandidates      []string                 `json:"memory_candidates,omitempty"`
-	SandboxUsed           bool                     `json:"sandbox_used"`
-	Messages              []rpc.ChatMessage        `json:"messages,omitempty"`
-	Iteration             int                      `json:"iteration"`
-	PendingCalls          []rpc.PlannedToolCall    `json:"pending_calls,omitempty"`
-	PendingBlock          rpc.RuntimeBlock         `json:"pending_block,omitempty"`
-	PendingActionKind     manifest.ActionKind      `json:"pending_action_kind,omitempty"`
-	PendingHost           string                   `json:"pending_host,omitempty"`
-	PendingDest           string                   `json:"pending_dest,omitempty"`
-	PendingGP4Proof       *rpc.VerdictProof        `json:"pending_gp4_proof,omitempty"`
-	BlockPause            *persistedBlockPause     `json:"block_pause,omitempty"`
-	ThisRunGrants         []approval.ThisRunGrant  `json:"this_run_grants,omitempty"`
-	WaitKind              string                   `json:"wait_kind,omitempty"`
-	WaitUntil             *time.Time               `json:"wait_until,omitempty"`
-	LeaseOwner            string                   `json:"lease_owner,omitempty"`
-	LeaseGeneration       int64                    `json:"lease_generation"`
+	RunID                   string                  `json:"run_id"`
+	WorkspaceID             string                  `json:"workspace_id"`
+	AgentID                 string                  `json:"agent_id"`
+	TriggerID               string                  `json:"trigger_id,omitempty"`
+	TriggerKind             string                  `json:"trigger_kind"`
+	ChannelKind             string                  `json:"channel_kind,omitempty"`
+	ActorAccountID          string                  `json:"actor_account_id,omitempty"`
+	IsTestRun               bool                    `json:"is_test_run"`
+	Provenance              manifest.Provenance     `json:"provenance"`
+	SanitizedUserInput      string                  `json:"sanitized_user_input"`
+	Spec                    *rpc.AgentRuntimeSpec   `json:"spec"`
+	WakeupPolicy            *approval.PolicyRuleSet `json:"wakeup_policy,omitempty"`
+	PolicyWakeupVerdict     string                  `json:"policy_wakeup_verdict,omitempty"`
+	PendingLivePolicy       *approval.PolicyRuleSet `json:"pending_live_policy,omitempty"`
+	Status                  string                  `json:"status"`
+	TerminationReason       string                  `json:"termination_reason,omitempty"`
+	ResponseText            string                  `json:"response_text,omitempty"`
+	Steps                   []rpc.StepRecord        `json:"steps,omitempty"`
+	Transitions             []RunTransition         `json:"transitions,omitempty"`
+	StepSeq                 int                     `json:"step_seq"`
+	PendingApproval         *rpc.PendingApproval    `json:"pending_approval,omitempty"`
+	GuardBlocks             int                     `json:"guard_blocks"`
+	StartedAt               time.Time               `json:"started_at"`
+	FinishedAt              time.Time               `json:"finished_at,omitempty"`
+	WallClockDeadline       time.Time               `json:"wall_clock_deadline,omitempty"`
+	ActiveDurationNs        int64                   `json:"active_duration_ns,omitempty"`
+	EstimatedCostKRW        float64                 `json:"estimated_cost_krw,omitempty"`
+	ExpiringSoonSent        bool                    `json:"expiring_soon_sent,omitempty"`
+	ConsecutiveToolFailures int                     `json:"consecutive_tool_failures,omitempty"`
+	DisallowedToolCalls     int                     `json:"disallowed_tool_calls,omitempty"`
+	ToolCallHashSeq         []string                `json:"tool_call_hash_seq,omitempty"`
+	SucceededWriteHashes    []string                `json:"succeeded_write_hashes,omitempty"`
+	OutputChunkCounts       map[string]int          `json:"output_chunk_counts,omitempty"`
+	IntegrationHintedHosts  []string                `json:"integration_hinted_hosts,omitempty"`
+	OwnerSources            []string                `json:"owner_sources,omitempty"`
+	ActionSeq               int                     `json:"action_seq,omitempty"`
+	PromptTokens            int                     `json:"prompt_tokens"`
+	OutputTokens            int                     `json:"output_tokens"`
+	ExternalReadMark        bool                    `json:"external_read_mark"`
+	SensitiveReadMark       bool                    `json:"sensitive_read_mark"`
+	MemoryCandidates        []string                `json:"memory_candidates,omitempty"`
+	SandboxUsed             bool                    `json:"sandbox_used"`
+	Messages                []rpc.ChatMessage       `json:"messages,omitempty"`
+	Iteration               int                     `json:"iteration"`
+	PendingCalls            []rpc.PlannedToolCall   `json:"pending_calls,omitempty"`
+	PendingBlock            rpc.RuntimeBlock        `json:"pending_block,omitempty"`
+	PendingActionKind       manifest.ActionKind     `json:"pending_action_kind,omitempty"`
+	PendingHost             string                  `json:"pending_host,omitempty"`
+	PendingDest             string                  `json:"pending_dest,omitempty"`
+	PendingGP4Proof         *rpc.VerdictProof       `json:"pending_gp4_proof,omitempty"`
+	BlockPause              *persistedBlockPause    `json:"block_pause,omitempty"`
+	ThisRunGrants           []approval.ThisRunGrant `json:"this_run_grants,omitempty"`
+	WaitKind                string                  `json:"wait_kind,omitempty"`
+	WaitUntil               *time.Time              `json:"wait_until,omitempty"`
+	LeaseOwner              string                  `json:"lease_owner,omitempty"`
+	LeaseGeneration         int64                   `json:"lease_generation"`
 }
 
 // runCheckpointEnvelope wraps the encrypted D-45 payload and its integrity digest on disk.
@@ -162,49 +176,78 @@ func (s *Server) buildCheckpointPayloadLocked(st *runState) runCheckpointPayload
 		c := *st.pendingLivePolicy
 		plpCopy = &c
 	}
+	var succWrites []string
+	for h := range st.succeededWriteHashes {
+		succWrites = append(succWrites, h)
+	}
+	var hintedHosts []string
+	for h := range st.integrationHintedHosts {
+		hintedHosts = append(hintedHosts, h)
+	}
+	var chunkCounts map[string]int
+	if len(st.outputChunkCounts) > 0 {
+		chunkCounts = make(map[string]int, len(st.outputChunkCounts))
+		for k, v := range st.outputChunkCounts {
+			chunkCounts[k] = v
+		}
+	}
 	return runCheckpointPayload{
-		RunID:               st.runID,
-		WorkspaceID:         st.workspaceID,
-		AgentID:             st.agentID,
-		TriggerKind:         st.triggerKind,
-		ActorAccountID:      st.actorAccountID,
-		IsTestRun:           st.isTestRun,
-		Provenance:          st.provenance,
-		SanitizedUserInput:  st.sanitizedUserInput,
-		Spec:                st.spec,
-		WakeupPolicy:        wpCopy,
-		PolicyWakeupVerdict: st.policyWakeupVerdict,
-		PendingLivePolicy:   plpCopy,
-		Status:              st.status,
-		TerminationReason:   st.terminationReason,
-		ResponseText:        st.responseText,
-		Steps:               append([]rpc.StepRecord(nil), st.steps...),
-		Transitions:         append([]RunTransition(nil), st.transitions...),
-		StepSeq:             st.stepSeq,
-		PendingApproval:     clonePendingApproval(st.pendingApproval),
-		GuardBlocks:         st.guardBlocks,
-		StartedAt:           st.startedAt,
-		FinishedAt:          st.finishedAt,
-		PromptTokens:        st.promptTokens,
-		OutputTokens:        st.outputTokens,
-		ExternalReadMark:    st.externalReadMark,
-		SensitiveReadMark:   st.sensitiveReadMark,
-		MemoryCandidates:    append([]string(nil), st.memoryCandidates...),
-		SandboxUsed:         st.sandboxUsed,
-		Messages:            append([]rpc.ChatMessage(nil), st.messages...),
-		Iteration:           st.iteration,
-		PendingCalls:        cloneToolCalls(st.pendingCalls),
-		PendingBlock:        st.pendingBlock,
-		PendingActionKind:   st.pendingActionKind,
-		PendingHost:         st.pendingHost,
-		PendingDest:         st.pendingDest,
-		PendingGP4Proof:     st.pendingGP4Proof,
-		BlockPause:          bp,
-		ThisRunGrants:       s.grants.ListRunGrants(st.runID),
-		WaitKind:            waitKind,
-		WaitUntil:           waitUntil,
-		LeaseOwner:          s.instanceID,
-		LeaseGeneration:     st.leaseGeneration,
+		RunID:                   st.runID,
+		WorkspaceID:             st.workspaceID,
+		AgentID:                 st.agentID,
+		TriggerID:               st.triggerID,
+		TriggerKind:             st.triggerKind,
+		ChannelKind:             st.channelKind,
+		ActorAccountID:          st.actorAccountID,
+		IsTestRun:               st.isTestRun,
+		Provenance:              st.provenance,
+		SanitizedUserInput:      st.sanitizedUserInput,
+		Spec:                    st.spec,
+		WakeupPolicy:            wpCopy,
+		PolicyWakeupVerdict:     st.policyWakeupVerdict,
+		PendingLivePolicy:       plpCopy,
+		Status:                  st.status,
+		TerminationReason:       st.terminationReason,
+		ResponseText:            st.responseText,
+		Steps:                   append([]rpc.StepRecord(nil), st.steps...),
+		Transitions:             append([]RunTransition(nil), st.transitions...),
+		StepSeq:                 st.stepSeq,
+		PendingApproval:         clonePendingApproval(st.pendingApproval),
+		GuardBlocks:             st.guardBlocks,
+		StartedAt:               st.startedAt,
+		FinishedAt:              st.finishedAt,
+		WallClockDeadline:       st.wallClockDeadline,
+		ActiveDurationNs:        int64(st.activeDuration),
+		EstimatedCostKRW:        st.estimatedCostKRW,
+		ExpiringSoonSent:        st.expiringSoonSent,
+		ConsecutiveToolFailures: st.consecutiveToolFailures,
+		DisallowedToolCalls:     st.disallowedToolCalls,
+		ToolCallHashSeq:         append([]string(nil), st.toolCallHashSeq...),
+		SucceededWriteHashes:    succWrites,
+		OutputChunkCounts:       chunkCounts,
+		IntegrationHintedHosts:  hintedHosts,
+		OwnerSources:            append([]string(nil), st.ownerSources...),
+		ActionSeq:               st.actionSeq,
+		PromptTokens:            st.promptTokens,
+		OutputTokens:            st.outputTokens,
+		ExternalReadMark:        st.externalReadMark,
+		SensitiveReadMark:       st.sensitiveReadMark,
+		MemoryCandidates:        append([]string(nil), st.memoryCandidates...),
+		SandboxUsed:             st.sandboxUsed,
+		Messages:                append([]rpc.ChatMessage(nil), st.messages...),
+		Iteration:               st.iteration,
+		PendingCalls:            cloneToolCalls(st.pendingCalls),
+		PendingBlock:            st.pendingBlock,
+		PendingActionKind:       st.pendingActionKind,
+		PendingHost:             st.pendingHost,
+		PendingDest:             st.pendingDest,
+		PendingGP4Proof:         st.pendingGP4Proof,
+		BlockPause:              bp,
+		ThisRunGrants:           s.grants.ListRunGrants(st.runID),
+		WaitKind:                waitKind,
+		WaitUntil:               waitUntil,
+		LeaseOwner:              s.instanceID,
+		LeaseGeneration:         st.leaseGeneration,
 	}
 }
 
@@ -428,8 +471,12 @@ func (s *Server) deleteCheckpoint(ctx context.Context, workspaceID, runID string
 // --- Durable GrantStore & PausedAgents Persistence (F-312, F-324) ---
 
 type persistedEngineMeta struct {
-	Grants       approval.GrantSnapshot `json:"grants"`
-	PausedAgents map[string]string      `json:"paused_agents,omitempty"`
+	Grants                approval.GrantSnapshot `json:"grants"`
+	PausedAgents          map[string]string      `json:"paused_agents,omitempty"`
+	AgentDailyRuns        map[string]int         `json:"agent_daily_runs,omitempty"`
+	AgentDailyCost        map[string]float64     `json:"agent_daily_cost,omitempty"`
+	AgentBlockHits        map[string][]time.Time `json:"agent_block_hits,omitempty"`
+	ConsecutiveFailedRuns map[string]int         `json:"consecutive_failed_runs,omitempty"`
 }
 
 func (s *Server) engineMetaPath() string {
@@ -449,11 +496,31 @@ func (s *Server) persistEngineMeta() error {
 	for k, v := range s.pausedAgents {
 		paused[k] = v
 	}
+	dailyRuns := make(map[string]int, len(s.agentDailyRuns))
+	for k, v := range s.agentDailyRuns {
+		dailyRuns[k] = v
+	}
+	dailyCost := make(map[string]float64, len(s.agentDailyCost))
+	for k, v := range s.agentDailyCost {
+		dailyCost[k] = v
+	}
+	blockHits := make(map[string][]time.Time, len(s.agentBlockHits))
+	for k, v := range s.agentBlockHits {
+		blockHits[k] = append([]time.Time(nil), v...)
+	}
+	failedRuns := make(map[string]int, len(s.consecutiveFailedRuns))
+	for k, v := range s.consecutiveFailedRuns {
+		failedRuns[k] = v
+	}
 	s.mu.RUnlock()
 
 	meta := persistedEngineMeta{
-		Grants:       s.grants.ExportSnapshot(),
-		PausedAgents: paused,
+		Grants:                s.grants.ExportSnapshot(),
+		PausedAgents:          paused,
+		AgentDailyRuns:        dailyRuns,
+		AgentDailyCost:        dailyCost,
+		AgentBlockHits:        blockHits,
+		ConsecutiveFailedRuns: failedRuns,
 	}
 	ct, err := envelope.EncryptBody("engine.meta", "installation", "", "engine-meta-v1", s.localDEK, meta)
 	if err != nil {
@@ -486,13 +553,23 @@ func (s *Server) loadEngineMeta() error {
 		return fmt.Errorf("engine: decrypt engine_meta.enc: %w", err)
 	}
 	s.grants.ImportSnapshot(meta.Grants)
-	if len(meta.PausedAgents) > 0 {
-		s.mu.Lock()
-		for k, v := range meta.PausedAgents {
-			s.pausedAgents[k] = v
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	for k, v := range meta.PausedAgents {
+		s.pausedAgents[k] = v
 	}
+	for k, v := range meta.AgentDailyRuns {
+		s.agentDailyRuns[k] = v
+	}
+	for k, v := range meta.AgentDailyCost {
+		s.agentDailyCost[k] = v
+	}
+	for k, v := range meta.AgentBlockHits {
+		s.agentBlockHits[k] = append([]time.Time(nil), v...)
+	}
+	for k, v := range meta.ConsecutiveFailedRuns {
+		s.consecutiveFailedRuns[k] = v
+	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -694,45 +771,71 @@ func (s *Server) hydrateRunState(p *runCheckpointPayload) *runState {
 			remainingCalls: cloneToolCalls(p.BlockPause.RemainingCalls),
 		}
 	}
+	succWrites := make(map[string]bool, len(p.SucceededWriteHashes))
+	for _, h := range p.SucceededWriteHashes {
+		succWrites[h] = true
+	}
+	hintedHosts := make(map[string]bool, len(p.IntegrationHintedHosts))
+	for _, h := range p.IntegrationHintedHosts {
+		hintedHosts[h] = true
+	}
+	chunkCounts := make(map[string]int, len(p.OutputChunkCounts))
+	for k, v := range p.OutputChunkCounts {
+		chunkCounts[k] = v
+	}
 	return &runState{
-		runID:               p.RunID,
-		workspaceID:         p.WorkspaceID,
-		agentID:             p.AgentID,
-		triggerKind:         p.TriggerKind,
-		actorAccountID:      p.ActorAccountID,
-		isTestRun:           p.IsTestRun,
-		provenance:          p.Provenance,
-		sanitizedUserInput:  p.SanitizedUserInput,
-		spec:                p.Spec,
-		wakeupPolicy:        p.WakeupPolicy,
-		policyWakeupVerdict: p.PolicyWakeupVerdict,
-		pendingLivePolicy:   p.PendingLivePolicy,
-		status:              p.Status,
-		terminationReason:   p.TerminationReason,
-		responseText:        p.ResponseText,
-		steps:               append([]rpc.StepRecord(nil), p.Steps...),
-		transitions:         append([]RunTransition(nil), p.Transitions...),
-		stepSeq:             p.StepSeq,
-		pendingApproval:     clonePendingApproval(p.PendingApproval),
-		guardBlocks:         p.GuardBlocks,
-		startedAt:           p.StartedAt,
-		finishedAt:          p.FinishedAt,
-		promptTokens:        p.PromptTokens,
-		outputTokens:        p.OutputTokens,
-		externalReadMark:    p.ExternalReadMark,
-		sensitiveReadMark:   p.SensitiveReadMark,
-		memoryCandidates:    append([]string(nil), p.MemoryCandidates...),
-		sandboxUsed:         p.SandboxUsed,
-		messages:            append([]rpc.ChatMessage(nil), p.Messages...),
-		iteration:           p.Iteration,
-		pendingCalls:        cloneToolCalls(p.PendingCalls),
-		pendingBlock:        p.PendingBlock,
-		pendingActionKind:   p.PendingActionKind,
-		pendingHost:         p.PendingHost,
-		pendingDest:         p.PendingDest,
-		pendingGP4Proof:     p.PendingGP4Proof,
-		blockPause:          bp,
-		leaseGeneration:     p.LeaseGeneration,
+		runID:                   p.RunID,
+		workspaceID:             p.WorkspaceID,
+		agentID:                 p.AgentID,
+		triggerID:               p.TriggerID,
+		triggerKind:             p.TriggerKind,
+		channelKind:             p.ChannelKind,
+		actorAccountID:          p.ActorAccountID,
+		isTestRun:               p.IsTestRun,
+		provenance:              p.Provenance,
+		sanitizedUserInput:      p.SanitizedUserInput,
+		spec:                    p.Spec,
+		wakeupPolicy:            p.WakeupPolicy,
+		policyWakeupVerdict:     p.PolicyWakeupVerdict,
+		pendingLivePolicy:       p.PendingLivePolicy,
+		status:                  p.Status,
+		terminationReason:       p.TerminationReason,
+		responseText:            p.ResponseText,
+		steps:                   append([]rpc.StepRecord(nil), p.Steps...),
+		transitions:             append([]RunTransition(nil), p.Transitions...),
+		stepSeq:                 p.StepSeq,
+		pendingApproval:         clonePendingApproval(p.PendingApproval),
+		guardBlocks:             p.GuardBlocks,
+		startedAt:               p.StartedAt,
+		finishedAt:              p.FinishedAt,
+		wallClockDeadline:       p.WallClockDeadline,
+		activeDuration:          time.Duration(p.ActiveDurationNs),
+		estimatedCostKRW:        p.EstimatedCostKRW,
+		expiringSoonSent:        p.ExpiringSoonSent,
+		consecutiveToolFailures: p.ConsecutiveToolFailures,
+		disallowedToolCalls:     p.DisallowedToolCalls,
+		toolCallHashSeq:         append([]string(nil), p.ToolCallHashSeq...),
+		succeededWriteHashes:    succWrites,
+		outputChunkCounts:       chunkCounts,
+		integrationHintedHosts:  hintedHosts,
+		ownerSources:            append([]string(nil), p.OwnerSources...),
+		actionSeq:               p.ActionSeq,
+		promptTokens:            p.PromptTokens,
+		outputTokens:            p.OutputTokens,
+		externalReadMark:        p.ExternalReadMark,
+		sensitiveReadMark:       p.SensitiveReadMark,
+		memoryCandidates:        append([]string(nil), p.MemoryCandidates...),
+		sandboxUsed:             p.SandboxUsed,
+		messages:                append([]rpc.ChatMessage(nil), p.Messages...),
+		iteration:               p.Iteration,
+		pendingCalls:            cloneToolCalls(p.PendingCalls),
+		pendingBlock:            p.PendingBlock,
+		pendingActionKind:       p.PendingActionKind,
+		pendingHost:             p.PendingHost,
+		pendingDest:             p.PendingDest,
+		pendingGP4Proof:         p.PendingGP4Proof,
+		blockPause:              bp,
+		leaseGeneration:         p.LeaseGeneration,
 	}
 }
 

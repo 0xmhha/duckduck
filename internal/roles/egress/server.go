@@ -27,6 +27,7 @@ import (
 	egresskeys "github.com/0xmhha/duckduck/internal/contracts/keysclient/egress"
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/obs"
 	"github.com/0xmhha/duckduck/internal/roles/egress/internal/models"
 	"github.com/0xmhha/duckduck/internal/roles/egress/internal/ssrf"
 )
@@ -84,6 +85,7 @@ type Config struct {
 	MaxProxyRespSize int64
 	RateLimitPerMin  int
 	Now              func() time.Time
+	Logger           *obs.Logger
 }
 
 // Server serves egress role RPCs over an internal UDS (or in-process HTTP handler for tests).
@@ -94,6 +96,7 @@ type Server struct {
 	models           *models.Service
 	maxProxyRespSize int64
 	now              func() time.Time
+	logger           *obs.Logger
 	mux              *http.ServeMux
 
 	pubMu  sync.RWMutex
@@ -137,12 +140,18 @@ func NewServer(cfg Config) (*Server, error) {
 		rateLim = DefaultRateLimitPerMin
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = obs.NewLogger(io.Discard, "egress", "egress")
+	}
+
 	s := &Server{
 		id:               cfg.Identity,
 		keys:             cfg.KeysClient,
 		ssrf:             blocker,
 		maxProxyRespSize: maxResp,
 		now:              nowFn,
+		logger:           logger,
 		rateLimit:        rateLim,
 		rates:            make(map[string]*rateWindow),
 	}
@@ -713,6 +722,10 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		outReq.Header.Set(k, v)
+	}
+	// F-321: Forward platform-generated Idempotency-Key header on outbound requests.
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" {
+		outReq.Header.Set("Idempotency-Key", idemKey)
 	}
 
 	// Gate 4: Execute outbound HTTP through 6-class SSRF SafeDialContext + CheckRedirect.

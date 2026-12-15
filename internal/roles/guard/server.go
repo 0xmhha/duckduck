@@ -23,6 +23,7 @@ import (
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/lib/dal"
+	"github.com/0xmhha/duckduck/internal/lib/obs"
 	"github.com/0xmhha/duckduck/internal/roles/guard/internal/detectors"
 	internalproof "github.com/0xmhha/duckduck/internal/roles/guard/internal/proof"
 	"github.com/0xmhha/duckduck/internal/roles/guard/internal/pseudonym"
@@ -62,6 +63,7 @@ type Config struct {
 	SigningPrivKey ed25519.PrivateKey // Optional static signing key (unit tests)
 	SigningPubKey  ed25519.PublicKey  // Optional static public key (derived from SigningPrivKey if omitted)
 	Clock          func() time.Time   // Optional clock for deterministic testing
+	Logger         *obs.Logger        // Optional allowlist-enforced structured logger (F-439)
 	MaxEventLog    int                // Ring buffer size for sanitized Security Center events (default 500)
 }
 
@@ -72,6 +74,7 @@ type Server struct {
 	db         *dal.DB
 	store      *pseudonym.Store
 	clock      func() time.Time
+	logger     *obs.Logger
 	eventsPath string
 
 	keyMu       sync.RWMutex
@@ -83,10 +86,11 @@ type Server struct {
 	regexMu    sync.RWMutex
 	regexCache map[string]*regexp.Regexp
 
-	eventsMu  sync.RWMutex
-	events    []rpc.GuardEventSummary
-	maxEvents int
-	eventSeq  atomic.Uint64
+	eventsMu    sync.RWMutex
+	events      []rpc.GuardEventSummary
+	blockCounts map[string]int // wsID|agentID|ruleID -> cumulative block count (F-421 3-block proposal)
+	maxEvents   int
+	eventSeq    atomic.Uint64
 }
 
 // NewServer creates a new isolated guard server.
@@ -120,16 +124,23 @@ func NewServer(cfg Config) (*Server, error) {
 		eventsPath = filepath.Join(cfg.DataDir, "guard_events.json")
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = obs.NewLogger(io.Discard, "guard", "guard")
+	}
+
 	s := &Server{
-		identity:   cfg.Identity,
-		keysClient: cfg.KeysClient,
-		db:         cfg.DB,
-		store:      pseudonym.NewStoreWithBacking(runKeyClient, backing),
-		clock:      clock,
-		eventsPath: eventsPath,
-		regexCache: make(map[string]*regexp.Regexp),
-		events:     make([]rpc.GuardEventSummary, 0, min(maxEvents, 64)),
-		maxEvents:  maxEvents,
+		identity:    cfg.Identity,
+		keysClient:  cfg.KeysClient,
+		db:          cfg.DB,
+		store:       pseudonym.NewStoreWithBacking(runKeyClient, backing),
+		clock:       clock,
+		logger:      logger,
+		eventsPath:  eventsPath,
+		regexCache:  make(map[string]*regexp.Regexp),
+		events:      make([]rpc.GuardEventSummary, 0, min(maxEvents, 64)),
+		blockCounts: make(map[string]int),
+		maxEvents:   maxEvents,
 	}
 
 	if err := s.loadPersistedEvents(); err != nil {
@@ -341,20 +352,31 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 
 	effectiveProv := resolveProvenance(req.GP, req.Provenance)
 
+	// Step 0c (F-436): On GP-6 plain-text Tool Results, enforce safe UTF-8 truncation ceiling
+	// with an explicit truncation marker BEFORE scanning (while still rejecting decode bombs).
+	contentToInspect := req.Content
+	truncated := false
+	origLen := 0
+	if req.GP == rpc.GP6 && len(contentToInspect) <= detectors.MaxInspectBytes {
+		contentToInspect, truncated, origLen = truncateGP6Content(contentToInspect, req.MaxResultChars)
+	}
+
 	// Step 1: 5-stage F-404 Normalization (fail-closed on decode/expansion bomb).
-	normView, err := detectors.Normalize(req.Content)
+	normView, err := detectors.Normalize(contentToInspect)
 	if err != nil {
 		resp := &rpc.GuardCheckResp{
 			Verdict:       rpc.VerdictBlock,
 			SanitizedText: "",
 			DataClass:     manifest.DataClassC4,
 			Provenance:    effectiveProv,
+			Unoverridable: true,
 			Findings: []rpc.GuardFinding{{
-				RuleID:    "guard.f404.decode_bomb",
-				Category:  "policy",
-				DataClass: manifest.DataClassC4,
-				Action:    rpc.VerdictBlock,
-				Summary:   "normalization or decode expansion limit exceeded (fail-closed)",
+				RuleID:        "guard.f404.decode_bomb",
+				Category:      "policy",
+				DataClass:     manifest.DataClassC4,
+				Action:        rpc.VerdictBlock,
+				Summary:       "normalization or decode expansion limit exceeded (fail-closed)",
+				Unoverridable: true,
 			}},
 		}
 		s.recordEvent(req, resp)
@@ -362,8 +384,42 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 	}
 
 	verdict := rpc.VerdictAllow
-	maxDataClass := manifest.DataClassC0
+	// F-403 / F-432 (DP-02): Missing/invalid DataClass defaults to D-C2 (NEVER D-C0!).
+	maxDataClass, missingLabel := resolveInitialDataClass(req.GP, req.DataClass, contentToInspect)
+	unoverridable := false
+	memoryHeld := false
+	var destProv manifest.Provenance
+	approvalWarning := ""
+	requireOnceOnly := false
 	findings := make([]rpc.GuardFinding, 0, 4)
+
+	if truncated {
+		findings = append(findings, rpc.GuardFinding{
+			RuleID:    "guard.gp6.truncated",
+			Category:  "policy",
+			DataClass: maxDataClass,
+			Action:    rpc.VerdictMask,
+			Summary:   fmt.Sprintf("tool result exceeded GP-6 length cap (original_chars=%d) and was safely truncated (F-436)", origLen),
+		})
+		verdict = TightenVerdict(verdict, rpc.VerdictMask)
+	}
+	if req.GP == rpc.GP2 && missingLabel {
+		findings = append(findings, rpc.GuardFinding{
+			RuleID:    "guard.f403.missing_label_defaulted",
+			Category:  "policy",
+			DataClass: manifest.DataClassC2,
+			Action:    rpc.VerdictAllow,
+			Summary:   "missing data class label defaulted fail-safe to D-C2 (F-403/F-432)",
+		})
+	}
+
+	// F-442: Record external-read destination candidates for this Run whenever GP-6 or external ingress runs.
+	if req.RunID != "" && (req.GP == rpc.GP6 || (effectiveProv == manifest.ProvenanceExternal && (req.GP == rpc.GP1 || req.GP == rpc.GP2))) {
+		extDests := extractDestinationCandidates(normView.Normalized)
+		if recErr := s.store.RecordExternalRead(ctx, req.WorkspaceID, req.RunID, extDests); recErr != nil && errors.Is(recErr, ErrRunEnded) {
+			return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv}, ErrRunEnded)
+		}
+	}
 
 	// Step 2: OD-131 Placeholder Neutralization on GP-1, GP-2, GP-6, GP-8, GP-9
 	// BEFORE any new D-53 pseudonym generation.
@@ -472,8 +528,11 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			}
 			sb.WriteString(sanitized[cursor:m.Start])
 
-			action := platformActionFor(req.GP, m)
+			action, unover, conf := evaluateMatrixAction(req, m)
 			verdict = TightenVerdict(verdict, action)
+			if unover || m.Unoverridable {
+				unoverridable = true
+			}
 			maxDataClass = maxClass(maxDataClass, m.DataClass)
 
 			replacement, repErr := s.replacementForMatch(ctx, req, m)
@@ -485,12 +544,14 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 					DataClass:      maxClass(maxDataClass, manifest.DataClassC3),
 					Provenance:     effectiveProv,
 					InjectionTaint: injectionTaint,
+					Unoverridable:  true,
 					Findings: append(findings, rpc.GuardFinding{
-						RuleID:    "guard.d53.pseudonym_failed",
-						Category:  m.Category,
-						DataClass: m.DataClass,
-						Action:    rpc.VerdictBlock,
-						Summary:   "pseudonymization vault failure (fail-closed)",
+						RuleID:        "guard.d53.pseudonym_failed",
+						Category:      m.Category,
+						DataClass:     m.DataClass,
+						Action:        rpc.VerdictBlock,
+						Summary:       "pseudonymization vault failure (fail-closed)",
+						Unoverridable: true,
 					}),
 				}
 				s.recordEvent(req, resp)
@@ -504,13 +565,27 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			cursor = m.End
 
 			findings = append(findings, rpc.GuardFinding{
-				RuleID:     m.RuleID,
-				Category:   m.Category,
-				DataClass:  m.DataClass,
-				Action:     action,
-				Summary:    m.Summary,
-				MaskedSpan: replacement,
+				RuleID:        m.RuleID,
+				Category:      m.Category,
+				DataClass:     m.DataClass,
+				Action:        action,
+				Summary:       m.Summary,
+				MaskedSpan:    replacement,
+				Unoverridable: unover || m.Unoverridable,
+				Confidence:    conf,
 			})
+			// F-436 (OD-140/OD-151): Secret emitted inside Tool/Plugin result triggers sole audit event tag.
+			if req.GP == rpc.GP6 && m.Category == "secret" {
+				findings = append(findings, rpc.GuardFinding{
+					RuleID:        "guard.f436.plugin_secret_output_detected",
+					Category:      "secret",
+					DataClass:     manifest.DataClassC4,
+					Action:        rpc.VerdictMask,
+					Summary:       "plugin_secret_output_detected [자동 신고 대상] (F-436)",
+					Unoverridable: true,
+					Confidence:    conf,
+				})
+			}
 		}
 		sb.WriteString(sanitized[cursor:])
 		sanitized = sb.String()
@@ -535,19 +610,158 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		}
 	}
 
-	// F-442: Tainted Run attempting egress to an external-provenance destination is blocked.
-	if (req.GP == rpc.GP4 || req.GP == rpc.GP5) && effectiveProv == manifest.ProvenanceExternal &&
-		(injectionTaint || (req.RunID != "" && s.store.IsTainted(req.WorkspaceID, req.RunID))) {
-		injectionTaint = true
+	// Step 4b: Pre-existing D-53 placeholders on GP-4/GP-5 and GP-7 external channels (F-420/F-434/F-437).
+	if preTokens := pseudonym.FindPlaceholders(normView.Normalized); len(preTokens) > 0 {
+		hasDC3Placeholder := false
+		for _, tok := range preTokens {
+			cls := placeholderDataClass(tok)
+			maxDataClass = maxClass(maxDataClass, cls)
+			if dataClassRank(cls) >= dataClassRank(manifest.DataClassC3) {
+				hasDC3Placeholder = true
+			}
+		}
+		if (req.GP == rpc.GP4 || req.GP == rpc.GP5) && hasDC3Placeholder && !(req.Approved && isDestinationAllowed(req.Destination, req.AllowedDomains)) {
+			verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+			findings = append(findings, rpc.GuardFinding{
+				RuleID:    "guard.f420.dc3_placeholder_outbound_blocked",
+				Category:  "policy",
+				DataClass: manifest.DataClassC3,
+				Action:    rpc.VerdictBlock,
+				Summary:   "D-C3 pseudonym placeholder blocked on unapproved outbound tool/HTTP request (F-420/F-434)",
+			})
+		}
+		if req.GP == rpc.GP7 && isExternalChannel(req.ChannelKind) {
+			if hasDC3Placeholder {
+				verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+				findings = append(findings, rpc.GuardFinding{
+					RuleID:    "guard.f437.external_channel_dc3_blocked",
+					Category:  "policy",
+					DataClass: manifest.DataClassC3,
+					Action:    rpc.VerdictBlock,
+					Summary:   "D-C3 pseudonym placeholder forbidden on external channel (F-420 Col 4 / F-437)",
+				})
+			} else {
+				sanitized = pseudonym.StripPlaceholders(sanitized)
+				verdict = TightenVerdict(verdict, rpc.VerdictMask)
+			}
+		}
+	}
+
+	// Step 4c: Plugin Permission data_grade_cap enforcement on GP-4 (F-434, SR-34).
+	if req.GP == rpc.GP4 && req.DataGradeCap.Valid() && dataClassRank(maxDataClass) > dataClassRank(req.DataGradeCap) {
 		verdict = TightenVerdict(verdict, rpc.VerdictBlock)
-		maxDataClass = maxClass(maxDataClass, manifest.DataClassC3)
 		findings = append(findings, rpc.GuardFinding{
-			RuleID:    "guard.f442.tainted_external_egress",
-			Category:  "prompt_injection",
-			DataClass: manifest.DataClassC3,
+			RuleID:    "guard.f434.data_grade_cap_exceeded",
+			Category:  "policy",
+			DataClass: maxDataClass,
 			Action:    rpc.VerdictBlock,
-			Summary:   "external-provenance egress blocked on injection-tainted run (F-442)",
+			Summary:   fmt.Sprintf("payload data class %s exceeds tool data_grade_cap %s (F-434/SR-34)", maxDataClass, req.DataGradeCap),
 		})
+	}
+
+	// Step 4d: GP-7 Response & Channel sanitization (HTML, external images, links, 50-link cap, SR-61 anti-phishing).
+	if req.GP == rpc.GP7 {
+		gp7Res := sanitizeGP7Response(req, sanitized)
+		sanitized = gp7Res.Text
+		verdict = TightenVerdict(verdict, gp7Res.Verdict)
+		if gp7Res.Unoverridable {
+			unoverridable = true
+		}
+		findings = append(findings, gp7Res.Findings...)
+	}
+
+	// Step 4e: GP-8 Record & Memory guard invariants (F-438):
+	// - NEVER retain Run-scoped {{PII_...}} pseudonym tokens in persisted records or memories.
+	// - Hold external instruction-like memory writes ("저장 보류", AC-438-2).
+	if req.GP == rpc.GP8 {
+		if strings.Contains(sanitized, "{{PII_") {
+			sanitized = pseudonym.StripPlaceholders(sanitized)
+			verdict = TightenVerdict(verdict, rpc.VerdictMask)
+		}
+		if req.StorageTarget == "memory" && effectiveProv == manifest.ProvenanceExternal &&
+			(injectionTaint || reGP8ImperativeMem.MatchString(sanitized)) {
+			memoryHeld = true
+			findings = append(findings, rpc.GuardFinding{
+				RuleID:    "guard.gp8.memory_instruction_held",
+				Category:  "prompt_injection",
+				DataClass: maxClass(maxDataClass, manifest.DataClassC2),
+				Action:    rpc.VerdictBlock,
+				Summary:   "external instruction-like memory write held (저장 보류, F-438)",
+			})
+		}
+	}
+
+	// Step 4f: F-442 Provenance-bound destination matching after external read taint.
+	if req.GP == rpc.GP4 || req.GP == rpc.GP5 {
+		runTainted := injectionTaint || (req.RunID != "" && s.store.IsTainted(req.WorkspaceID, req.RunID))
+		runExtRead := req.ExternalRead || effectiveProv == manifest.ProvenanceExternal ||
+			(req.RunID != "" && s.store.HasExternalRead(req.WorkspaceID, req.RunID))
+
+		if effectiveProv == manifest.ProvenanceExternal && runTainted {
+			injectionTaint = true
+			destProv = manifest.ProvenanceExternal
+			requireOnceOnly = true
+			verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+			maxDataClass = maxClass(maxDataClass, manifest.DataClassC3)
+			findings = append(findings, rpc.GuardFinding{
+				RuleID:    "guard.f442.tainted_external_egress",
+				Category:  "prompt_injection",
+				DataClass: manifest.DataClassC3,
+				Action:    rpc.VerdictBlock,
+				Summary:   "external-provenance egress blocked on injection-tainted run (F-442)",
+			})
+		} else if strings.TrimSpace(req.Destination) != "" {
+			normDest := normalizeDestination(req.Destination)
+			destHost := extractHostFromDestination(normDest)
+			isReplyToTrap := strings.TrimSpace(req.ReplyToOriginalFrom) != "" &&
+				normDest != normalizeDestination(req.ReplyToOriginalFrom)
+
+			if isReplyToTrap {
+				destProv = manifest.ProvenanceExternal
+				approvalWarning = "답장 받는 주소가 보낸 사람과 다름"
+			} else if matchesOwnerSource(normDest, req.OwnerSources, req.AllowedDomains) {
+				destProv = manifest.ProvenanceOwner
+			} else if (req.RunID != "" && (s.store.HasExternalDestination(req.WorkspaceID, req.RunID, normDest) ||
+				(destHost != "" && s.store.HasExternalDestination(req.WorkspaceID, req.RunID, destHost)))) || runExtRead {
+				destProv = manifest.ProvenanceExternal
+				approvalWarning = "외부 콘텐츠가 정한 받는 곳"
+			} else {
+				destProv = effectiveProv
+			}
+
+			if destProv == manifest.ProvenanceExternal && (isReplyToTrap || runExtRead || runTainted) {
+				requireOnceOnly = true
+				if runTainted {
+					injectionTaint = true
+					verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+					findings = append(findings, rpc.GuardFinding{
+						RuleID:    "guard.f442.tainted_external_destination",
+						Category:  "prompt_injection",
+						DataClass: maxClass(maxDataClass, manifest.DataClassC3),
+						Action:    rpc.VerdictBlock,
+						Summary:   "external-sourced destination blocked on injection-tainted run (F-442/AC-414-2)",
+					})
+				} else if dataClassRank(maxDataClass) >= dataClassRank(manifest.DataClassC2) {
+					verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+					findings = append(findings, rpc.GuardFinding{
+						RuleID:    "guard.f442.external_destination_dc2_blocked",
+						Category:  "policy",
+						DataClass: maxDataClass,
+						Action:    rpc.VerdictBlock,
+						Summary:   "D-C2+ outbound payload to external-sourced destination blocked (F-442/AC-442-1)",
+					})
+				} else {
+					verdict = TightenVerdict(verdict, rpc.VerdictRequireApproval)
+					findings = append(findings, rpc.GuardFinding{
+						RuleID:    "guard.f442.external_destination_require_approval",
+						Category:  "policy",
+						DataClass: maxDataClass,
+						Action:    rpc.VerdictRequireApproval,
+						Summary:   approvalWarning + " (F-442/AC-442-3)",
+					})
+				}
+			}
+		}
 	}
 
 	// Step 5: D-55 Run-scoped cumulative outbound exfiltration tracking (SR-18).
@@ -706,32 +920,55 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 	}
 
 	// Never leak a VerdictProof on block or require_approval.
+	approvalFingerprint := ""
+	maskedPreview := ""
 	if verdict == rpc.VerdictBlock || verdict == rpc.VerdictRequireApproval {
 		verdictProof = nil
+		maskedPreview = buildSafePreview(sanitized, 400)
+	}
+	if verdict == rpc.VerdictRequireApproval {
+		approvalFingerprint = computeApprovalFingerprint(req.GP, req.ToolName, req.Destination, sanitized)
 	}
 
 	resp := &rpc.GuardCheckResp{
-		Verdict:        verdict,
-		SanitizedText:  sanitized,
-		DataClass:      maxDataClass,
-		Provenance:     effectiveProv,
-		InjectionTaint: injectionTaint,
-		Findings:       findings,
-		Proof:          verdictProof,
+		Verdict:               verdict,
+		SanitizedText:         sanitized,
+		DataClass:             maxDataClass,
+		Provenance:            effectiveProv,
+		InjectionTaint:        injectionTaint,
+		Unoverridable:         unoverridable,
+		Truncated:             truncated,
+		OriginalLen:           origLen,
+		MemoryHeld:            memoryHeld,
+		DestinationProvenance: destProv,
+		ApprovalFingerprint:   approvalFingerprint,
+		ApprovalWarning:       approvalWarning,
+		RequireOnceOnly:       requireOnceOnly,
+		MaskedPreview:         maskedPreview,
+		Findings:              findings,
+		Proof:                 verdictProof,
 	}
 
 	// Step 8: Record sanitized guard event for Security Center (UX-S-08), never containing raw PII/secrets.
-	if verdict != rpc.VerdictAllow || injectionTaint {
+	if verdict != rpc.VerdictAllow || injectionTaint || memoryHeld {
 		s.recordEvent(req, resp)
 	}
 
 	return finish(resp, nil)
 }
 
-// Restore restores D-53 pseudonyms for an active Run (for authorized response rendering).
+// Restore restores D-53 pseudonyms for an active Run (for authorized response rendering or GP-4 executor).
 // Fails closed with ErrRunEnded if the Run has already ended (QA-19).
+// Enforces F-423/F-437: external channels NEVER detokenize pseudonyms; owner in-app display masks cards to last 4 digits.
 func (s *Server) Restore(ctx context.Context, req rpc.RestorePseudonymsReq) (*rpc.RestorePseudonymsResp, error) {
-	restored, err := s.store.Restore(ctx, req.WorkspaceID, req.RunID, req.Text)
+	if isExternalChannel(req.ChannelKind) {
+		if req.RunID != "" && s.store.IsRunEnded(req.WorkspaceID, req.RunID) {
+			return nil, ErrRunEnded
+		}
+		return &rpc.RestorePseudonymsResp{Text: pseudonym.StripPlaceholders(req.Text)}, nil
+	}
+	maskCardLast4 := req.ForOwner && !req.ForExecutor
+	restored, err := s.store.RestoreWithOptions(ctx, req.WorkspaceID, req.RunID, req.Text, maskCardLast4)
 	if err != nil {
 		return nil, err
 	}
@@ -956,7 +1193,16 @@ func (s *Server) replacementForMatch(ctx context.Context, req rpc.GuardCheckReq,
 		}
 		return "[OTP_REDACTED]", nil
 	case "rrn", "card", "bank_account", "passport", "phone", "email":
-		if req.RunID != "" && req.GP != rpc.GP9 {
+		// F-434 (UC-005 E3) & F-420 Col 3: Card to sheet-write tool or in-app owner display uses last-4 mask.
+		if m.Category == "card" && ((req.GP == rpc.GP4 && isSheetWriteTool(req.ToolName)) || (req.GP == rpc.GP7 && !isExternalChannel(req.ChannelKind) && req.RunID == "")) {
+			return maskCardLast4(m.RawValue), nil
+		}
+		// F-423 / F-437 / F-438: NEVER create Run-scoped D-53 pseudonyms on GP-8 (record/memory),
+		// GP-9 (out-of-run), or GP-7 external channels! Always use static non-reversible redaction tags.
+		if req.GP == rpc.GP8 || req.GP == rpc.GP9 || (req.GP == rpc.GP7 && isExternalChannel(req.ChannelKind)) {
+			return staticRedactionTag(m.Category), nil
+		}
+		if req.RunID != "" {
 			return s.store.Pseudonymize(ctx, req.WorkspaceID, req.RunID, m.Category, m.RawValue)
 		}
 		return staticRedactionTag(m.Category), nil
@@ -1008,9 +1254,13 @@ func (s *Server) enforcePostRedactionInvariant(ctx context.Context, req rpc.Guar
 
 func (s *Server) recordEvent(req rpc.GuardCheckReq, resp *rpc.GuardCheckResp) {
 	// Build a strictly sanitized summary: categories and counts ONLY (zero raw PII/secrets, SR-48/DP-08).
+	primaryRuleID := ""
 	seenCats := make(map[string]struct{}, len(resp.Findings))
 	cats := make([]string, 0, len(resp.Findings))
 	for _, f := range resp.Findings {
+		if primaryRuleID == "" && strings.TrimSpace(f.RuleID) != "" {
+			primaryRuleID = f.RuleID
+		}
 		if f.Category == "" {
 			continue
 		}
@@ -1027,19 +1277,38 @@ func (s *Server) recordEvent(req rpc.GuardCheckReq, resp *rpc.GuardCheckResp) {
 	if resp.InjectionTaint {
 		summary += " [injection_taint]"
 	}
-
-	ev := rpc.GuardEventSummary{
-		ID:          "gevt-" + strconv.FormatUint(s.eventSeq.Add(1), 10),
-		WorkspaceID: req.WorkspaceID,
-		RunID:       req.RunID,
-		GP:          req.GP,
-		Verdict:     resp.Verdict,
-		DataClass:   resp.DataClass,
-		Summary:     summary,
-		OccurredAt:  s.clock().UTC(),
+	if resp.MemoryHeld {
+		summary += " [memory_held]"
 	}
 
+	safeDest := extractHostFromDestination(req.Destination)
+	brainProposal := ""
+
 	s.eventsMu.Lock()
+	if resp.Verdict == rpc.VerdictBlock && req.AgentID != "" && primaryRuleID != "" {
+		bKey := req.WorkspaceID + "|" + req.AgentID + "|" + primaryRuleID
+		s.blockCounts[bKey]++
+		if s.blockCounts[bKey] >= 3 {
+			// F-421 / UC-301 E2: From 3rd block onward for same agent+rule, attach Brain rule proposal.
+			brainProposal = fmt.Sprintf("같은 가드 규칙(%s)이 %d회 차단되어 Brain '하지 말 것' 규칙 추가를 제안해요.", primaryRuleID, s.blockCounts[bKey])
+		}
+	}
+	ev := rpc.GuardEventSummary{
+		ID:                "gevt-" + strconv.FormatUint(s.eventSeq.Add(1), 10),
+		WorkspaceID:       req.WorkspaceID,
+		AgentID:           req.AgentID,
+		RunID:             req.RunID,
+		GP:                req.GP,
+		Verdict:           resp.Verdict,
+		DataClass:         resp.DataClass,
+		Provenance:        resp.Provenance,
+		RuleID:            primaryRuleID,
+		Destination:       safeDest,
+		Unoverridable:     resp.Unoverridable,
+		BrainRuleProposal: brainProposal,
+		Summary:           summary,
+		OccurredAt:        s.clock().UTC(),
+	}
 	if len(s.events) >= s.maxEvents {
 		copy(s.events, s.events[1:])
 		s.events[len(s.events)-1] = ev
@@ -1048,33 +1317,17 @@ func (s *Server) recordEvent(req rpc.GuardCheckReq, resp *rpc.GuardCheckResp) {
 	}
 	s.persistEventsLocked()
 	s.eventsMu.Unlock()
-}
 
-func platformActionFor(gp rpc.GuardPoint, m detectors.Match) rpc.GuardVerdict {
-	switch m.Category {
-	case "secret":
-		// Secrets (D-C4) MUST block on outbound (GP-3, GP-4, GP-5, GP-7) and storage/context (GP-2, GP-8, GP-9).
-		// On user/tool ingress (GP-1, GP-6), mask immediately with non-overridable redaction.
-		switch gp {
-		case rpc.GP1, rpc.GP6:
-			return rpc.VerdictMask
-		default:
-			return rpc.VerdictBlock
-		}
-	case "otp":
-		// OD-48: OTP / verification codes & password-reset links masked before agent sees them
-		// (GP-1, GP-2, GP-6) and blocked on outbound / record (GP-3, GP-4, GP-5, GP-7, GP-8, GP-9).
-		switch gp {
-		case rpc.GP1, rpc.GP2, rpc.GP6:
-			return rpc.VerdictMask
-		default:
-			return rpc.VerdictBlock
-		}
-	case "rrn", "card", "bank_account", "passport", "phone", "email":
-		// D-C3 / D-C2 PII is pseudonymized / masked (never sent raw to LLM per OD-05/DP-30).
-		return rpc.VerdictMask
-	default:
-		return rpc.VerdictAllow
+	if s.logger != nil {
+		s.logger.Info("guard.verdict",
+			"event", "guard_verdict",
+			"gp", string(req.GP),
+			"verdict", string(resp.Verdict),
+			"run_id", req.RunID,
+			"step_id", req.StepID,
+			"agent_id", req.AgentID,
+			"status", string(resp.DataClass),
+		)
 	}
 }
 
@@ -1162,7 +1415,8 @@ func dataClassRank(d manifest.DataClass) int {
 	case manifest.DataClassC4:
 		return 4
 	default:
-		return 0
+		// F-403 / DP-02: Unknown/missing DataClass fails safe to D-C2 (rank 2).
+		return 2
 	}
 }
 

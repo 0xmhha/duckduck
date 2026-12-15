@@ -27,7 +27,6 @@ import (
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
 	"github.com/0xmhha/duckduck/internal/lib/dal"
 	"github.com/0xmhha/duckduck/internal/lib/obs"
-	"github.com/0xmhha/duckduck/internal/lib/queue"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/audit"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/auth"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/brain"
@@ -61,7 +60,8 @@ type Config struct {
 	DisablePreview    bool
 	Logger            *obs.Logger
 	Clock             func() time.Time
-	RateLimitPerMin   int // optional override (default 240/min)
+	WatchFetcher      WatchFetcherFunc // optional test hook for F-304 Condition-Watch read-only poll
+	RateLimitPerMin   int              // optional override (default 240/min)
 }
 
 // Server serves DuckDuck's public /api/v1 REST + SSE API, optional SPA static assets,
@@ -76,6 +76,7 @@ type Server struct {
 	db             *dal.DB
 	logger         *obs.Logger
 	clock          func() time.Time
+	watchFetcher   WatchFetcherFunc
 	secureCookies  bool
 	previewMode    bool
 	staticDir      string
@@ -110,7 +111,9 @@ type Server struct {
 	localGuardEvs     map[string][]GuardEventDTO     // wsID -> fallback guard events
 	intakeRecords     []IntakeRecord                 // D-44 trigger intake log (F-305)
 	processedWebhooks map[string]map[string]time.Time // wsID -> triggerID:eventID -> expiresAt (F-303 7-day replay)
-	requestIDToRun    map[string]map[string]string   // wsID -> agentID:requestID -> runID (F-301 idempotency)
+	firedScheduleKeys map[string]time.Time            // triggerID:scheduledAt -> firedAt (F-302 dedupe)
+	inFlightTriggers  map[string]string               // triggerID -> active runID (F-302/F-304 overlap guard)
+	requestIDToRun    map[string]map[string]string    // wsID -> agentID:requestID -> runID (F-301 idempotency)
 	c3SideValues      map[string]C3SideValue         // id -> F-306 30-day D-C3 side column (E-118)
 	agentRateHits     map[string][]time.Time         // wsID:agentID -> recent run start timestamps (F-305 10/min)
 	agentActiveRuns   map[string]int                 // wsID:agentID -> concurrent active runs (F-305 max 3)
@@ -230,6 +233,7 @@ func NewServer(cfg Config) (*Server, error) {
 		db:             cfg.DB,
 		logger:         logger,
 		clock:          clk,
+		watchFetcher:   cfg.WatchFetcher,
 		secureCookies:  cfg.SecureCookies,
 		previewMode:    !cfg.DisablePreview,
 		staticDir:      cfg.StaticDir,
@@ -256,6 +260,8 @@ func NewServer(cfg Config) (*Server, error) {
 		compareBatches:    make(map[string]*storedCompareBatch),
 		localGuardEvs:     make(map[string][]GuardEventDTO),
 		processedWebhooks: make(map[string]map[string]time.Time),
+		firedScheduleKeys: make(map[string]time.Time),
+		inFlightTriggers:  make(map[string]string),
 		requestIDToRun:    make(map[string]map[string]string),
 		c3SideValues:      make(map[string]C3SideValue),
 		agentRateHits:     make(map[string][]time.Time),
@@ -317,6 +323,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.bgCancel = cancel
 	s.auditSvc.StartHourlyTipSigner(bgCtx, time.Hour)
 	s.startScheduleTriggerLoop(bgCtx, 15*time.Second)
+	s.startConditionWatchLoop(bgCtx, 15*time.Second)
 	s.startRevocationRefreshLoop(bgCtx, 60*time.Second)
 	s.startRetentionSweepLoop(bgCtx, time.Hour)
 
@@ -395,7 +402,7 @@ func (s *Server) Close(ctx context.Context) error {
 	saveErr := s.saveSnapshotLocked()
 	s.mu.Unlock()
 	if errors.Is(saveErr, ErrSnapshotKeyChanged) && s.logger != nil {
-		s.logger.Warn("core.snapshot.skipped_on_close", map[string]any{"reason": "state_key_removed_or_rotated"})
+		s.logger.Warn("core.snapshot.skipped_on_close", "event", "snapshot_skipped_on_close", "reason_code", "state_key_removed_or_rotated")
 	}
 
 	var firstErr error
@@ -535,76 +542,6 @@ func (s *Server) startScheduleTriggerLoop(ctx context.Context, interval time.Dur
 			}
 		}
 	}()
-}
-
-// EvaluateDueScheduleTriggers evaluates all enabled F-302 schedule triggers via queue.ParseCron
-// and executes any due runs on active agents. Exported for deterministic unit testing.
-func (s *Server) EvaluateDueScheduleTriggers(ctx context.Context) int {
-	now := s.clock().UTC()
-	type dueItem struct {
-		trigger *AgentTrigger
-		agent   *Agent
-	}
-	var due []dueItem
-	updatedSkipped := false
-
-	s.mu.Lock()
-	for _, tr := range s.triggers {
-		if tr == nil || tr.Kind != "schedule" || !tr.Enabled || strings.TrimSpace(tr.CronExpr) == "" {
-			continue
-		}
-		ag := s.agents[tr.AgentID]
-		if ag == nil || ag.WorkspaceID != tr.WorkspaceID || ag.State != "active" {
-			continue
-		}
-		sched, err := queue.ParseCron(tr.CronExpr)
-		if err != nil {
-			continue
-		}
-		lastChecked := now.Add(-time.Minute)
-		if tr.LastFiredAt != "" {
-			if parsed, err := time.Parse(time.RFC3339, tr.LastFiredAt); err == nil {
-				lastChecked = parsed.UTC()
-			}
-		} else if tr.CreatedAt != "" {
-			if parsed, err := time.Parse(time.RFC3339, tr.CreatedAt); err == nil {
-				lastChecked = parsed.UTC()
-			}
-		}
-		fireAt, shouldFire, skipped := sched.ResolveDueFire(lastChecked, now, queue.DefaultOverdueSkipWindow)
-		if shouldFire {
-			tr.LastFiredAt = fireAt.UTC().Format(time.RFC3339)
-			due = append(due, dueItem{
-				trigger: cloneTrigger(tr),
-				agent:   cloneAgent(ag),
-			})
-		} else if skipped > 0 {
-			tr.LastFiredAt = now.Format(time.RFC3339)
-			updatedSkipped = true
-		}
-	}
-	if len(due) > 0 || updatedSkipped {
-		_ = s.saveSnapshotLocked()
-	}
-	s.mu.Unlock()
-
-	fired := 0
-	for _, item := range due {
-		if ctx.Err() != nil {
-			break
-		}
-		if err := s.ValidateBackgroundJobContext(ctx, item.trigger.WorkspaceID, "schedule_trigger"); err != nil {
-			continue
-		}
-		prompt := strings.TrimSpace(item.trigger.Prompt)
-		if prompt == "" {
-			prompt = "예약된 작업을 실행해 주세요."
-		}
-		if _, err := s.executeTriggeredRun(ctx, item.trigger, item.agent, "schedule", manifest.ProvenancePlatform, prompt); err == nil {
-			fired++
-		}
-	}
-	return fired
 }
 
 func (s *Server) startRevocationRefreshLoop(ctx context.Context, interval time.Duration) {

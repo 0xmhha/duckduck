@@ -81,6 +81,7 @@ func DataClassRank(dc manifest.DataClass) int {
 }
 
 // MaxDataClass returns the more sensitive of two DataClass labels.
+// Per F-403 / F-432 (DP-02), if both labels are missing/invalid it defaults to D-C2 (NEVER D-C0!).
 func MaxDataClass(a, b manifest.DataClass) manifest.DataClass {
 	if DataClassRank(b) > DataClassRank(a) {
 		return b
@@ -88,7 +89,7 @@ func MaxDataClass(a, b manifest.DataClass) manifest.DataClass {
 	if DataClassRank(a) >= 0 {
 		return a
 	}
-	return manifest.DataClassC0
+	return manifest.DataClassC2
 }
 
 type rankedSnippet struct {
@@ -124,6 +125,10 @@ func Pack(ctx context.Context, guard GuardChecker, req PackRequest) (*PackResult
 		sn.Source = "knowledge"
 		// OD-37: knowledge snippets are strictly forced to external provenance.
 		sn.Provenance = manifest.ProvenanceExternal
+		// F-403 / F-432 (DP-02): unlabeled snippet defaults to D-C2.
+		if !sn.DataClass.Valid() {
+			sn.DataClass = manifest.DataClassC2
+		}
 		candidates = append(candidates, rankedSnippet{
 			snippet:  sn,
 			priority: resolveSnippetPriority(sn, blockPriorities, 1000),
@@ -141,6 +146,10 @@ func Pack(ctx context.Context, guard GuardChecker, req PackRequest) (*PackResult
 		if !sn.Provenance.Valid() {
 			// DP-01: missing provenance fails closed to external.
 			sn.Provenance = manifest.ProvenanceExternal
+		}
+		// F-403 / F-432 (DP-02): unlabeled snippet defaults to D-C2.
+		if !sn.DataClass.Valid() {
+			sn.DataClass = manifest.DataClassC2
 		}
 		candidates = append(candidates, rankedSnippet{
 			snippet:  sn,
@@ -175,6 +184,7 @@ func Pack(ctx context.Context, guard GuardChecker, req PackRequest) (*PackResult
 			RunID:       req.RunID,
 			StepID:      req.StepID,
 			Provenance:  manifest.ProvenancePlatform,
+			DataClass:   manifest.DataClassC0,
 			Content:     "",
 			ExtraRules:  req.ExtraRules,
 		}); err != nil {
@@ -192,6 +202,7 @@ func Pack(ctx context.Context, guard GuardChecker, req PackRequest) (*PackResult
 			RunID:       req.RunID,
 			StepID:      req.StepID,
 			Provenance:  sn.Provenance,
+			DataClass:   sn.DataClass,
 			Content:     sn.Text,
 			ExtraRules:  req.ExtraRules,
 		})

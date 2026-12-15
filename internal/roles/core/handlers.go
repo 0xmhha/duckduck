@@ -342,6 +342,10 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		s.handleCreateTrigger(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "triggers" && r.Method == http.MethodDelete:
 		s.handleDeleteTrigger(w, r, ra, agentID, parts[2])
+	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "pause" && r.Method == http.MethodPost:
+		s.handlePauseTrigger(w, r, ra, agentID, parts[2])
+	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "resume" && r.Method == http.MethodPost:
+		s.handleResumeTrigger(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "intake-logs" && r.Method == http.MethodGet:
 		s.handleListIntakeLogs(w, r, ra, agentID)
 	default:
@@ -1665,6 +1669,7 @@ func (s *Server) handleUpdateAssembly(w http.ResponseWriter, r *http.Request, ra
 		ag.Blocks = normBlocks
 		ag.LiveRevisionID = revID
 		ag.LiveRevisionNumber = nextRevNum
+		s.syncAssemblyScheduleTriggersLocked(ra.wsID, agentID, normBlocks, s.clock().UTC())
 	}
 	ag.UpdatedAt = nowStr
 	cp := cloneAgent(ag)
@@ -2989,6 +2994,19 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, http.StatusConflict, "already_decided", "이미 처리된 승인 요청이에요.")
 		return
 	}
+	if apprCopy.ExpiresAt != "" {
+		if exp, err := time.Parse(time.RFC3339, apprCopy.ExpiresAt); err == nil && !s.clock().UTC().Before(exp) {
+			s.mu.Lock()
+			if cur := s.approvals[apprID]; cur != nil && cur.Status == "pending" {
+				cur.Status = "expired"
+				cur.DecidedAt = s.clock().UTC().Format(time.RFC3339)
+				_ = s.saveSnapshotLocked()
+			}
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "approval_expired", "승인 대기 시간이 지나 자동으로 만료되었어요 (F-314).")
+			return
+		}
+	}
 
 	// D-93: Always-approve actions only permit scope == "once"!
 	if apprCopy.AlwaysApproveRequired && req.Decision == "approve" && req.Scope != "once" {
@@ -3950,10 +3968,17 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra
 		AllowUrgentInQuietHours *bool   `json:"allow_urgent_in_quiet_hours"`
 		EdgeGlowEnabled         *bool   `json:"edge_glow_enabled"`
 		ReducedMotion           *bool   `json:"reduced_motion"`
+		Timezone                *string `json:"timezone"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
+	}
+	if req.Timezone != nil && strings.TrimSpace(*req.Timezone) != "" {
+		if _, err := ResolveTriggerLocation(*req.Timezone); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_timezone", err.Error())
+			return
+		}
 	}
 	s.mu.Lock()
 	cur, ok := s.settingsByAcct[ra.principal.AccountID]
@@ -3987,6 +4012,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra
 	}
 	if req.ReducedMotion != nil {
 		cur.ReducedMotion = *req.ReducedMotion
+	}
+	if req.Timezone != nil {
+		cur.Timezone = strings.TrimSpace(*req.Timezone)
 	}
 	s.settingsByAcct[ra.principal.AccountID] = cur
 	_ = s.saveSnapshotLocked()
@@ -4023,12 +4051,20 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 		return
 	}
 	var req struct {
-		Kind             string `json:"kind"`
-		Name             string `json:"name"`
-		CronExpr         string `json:"cron_expr"`
-		Prompt           string `json:"prompt"`
-		Enabled          *bool  `json:"enabled"`
-		PinnedRevisionID string `json:"pinned_revision_id"`
+		Kind                    string  `json:"kind"`
+		Name                    string  `json:"name"`
+		CronExpr                string  `json:"cron_expr"`
+		Timezone                string  `json:"timezone"`
+		Prompt                  string  `json:"prompt"`
+		Enabled                 *bool   `json:"enabled"`
+		PinnedRevisionID        string  `json:"pinned_revision_id"`
+		WatchTarget             string  `json:"watch_target"`
+		ConditionExpr           string  `json:"condition_expr"`
+		CheckIntervalSecs       int     `json:"check_interval_secs"`
+		MaxDurationSecs         int     `json:"max_duration_secs"`
+		MaxCostKRW              float64 `json:"max_cost_krw"`
+		StopOnceMet             bool    `json:"stop_once_met"`
+		RequireLoggedInBrowser  bool    `json:"require_logged_in_browser"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -4046,14 +4082,31 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	nowStr := s.clock().UTC().Format(time.RFC3339)
+	nowUTC := s.clock().UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
 	tid := newCoreID("trg")
 
 	switch kind {
 	case "schedule":
 		cronExpr := strings.TrimSpace(req.CronExpr)
-		if _, err := queue.ParseCron(cronExpr); err != nil {
+		sched, err := queue.ParseCron(cronExpr)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_cron", "올바른 5필드 크론 표현식이 아니에요: "+err.Error())
+			return
+		}
+		tz := strings.TrimSpace(req.Timezone)
+		if tz == "" {
+			if st := s.getUserSettings(ra.principal.AccountID); st != nil && strings.TrimSpace(st.Timezone) != "" {
+				tz = strings.TrimSpace(st.Timezone)
+			}
+		}
+		loc, tzErr := ResolveTriggerLocation(tz)
+		if tzErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_timezone", tzErr.Error())
+			return
+		}
+		if err := ValidateScheduleInterval(sched, loc); err != nil {
+			writeError(w, http.StatusBadRequest, "interval_too_short", err.Error())
 			return
 		}
 		name := strings.TrimSpace(req.Name)
@@ -4067,6 +4120,8 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 			Kind:             "schedule",
 			Name:             name,
 			CronExpr:         cronExpr,
+			Timezone:         tz,
+			NextFireTimes:    ComputeNextFireTimes(cronExpr, tz, nowUTC, 3),
 			Prompt:           strings.TrimSpace(req.Prompt),
 			PinnedRevisionID: pinnedRevID,
 			Enabled:          enabled,
@@ -4083,6 +4138,63 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 			ActorKind:      "person",
 			ActorAccountID: ra.principal.AccountID,
 			TargetRefs:     []string{"agent:" + agentID, "trigger:" + tid},
+			Result:         "ok",
+		})
+		s.persistState()
+		writeJSON(w, http.StatusCreated, map[string]any{"trigger": cloneTrigger(tr)})
+
+	case "condition_watch":
+		if err := ValidateConditionWatchCaps(req.CheckIntervalSecs, req.MaxDurationSecs, req.MaxCostKRW, req.RequireLoggedInBrowser); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_watch_caps", err.Error())
+			return
+		}
+		watchTarget := strings.TrimSpace(req.WatchTarget)
+		conditionExpr := strings.TrimSpace(req.ConditionExpr)
+		if watchTarget == "" || conditionExpr == "" {
+			writeError(w, http.StatusBadRequest, "invalid_watch_target", "감시 대상 주소(watch_target)와 조건식(condition_expr)이 필요해요.")
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = "조건 감시 (" + extractWatchHost(watchTarget) + ")"
+		}
+		var startedAt, expiresAt, nextCheckAt string
+		if enabled {
+			startedAt = nowStr
+			expiresAt = nowUTC.Add(time.Duration(req.MaxDurationSecs) * time.Second).Format(time.RFC3339)
+			nextCheckAt = nowStr
+		}
+		tr := &AgentTrigger{
+			ID:                tid,
+			WorkspaceID:       ra.wsID,
+			AgentID:           agentID,
+			Kind:              "condition_watch",
+			Name:              name,
+			Prompt:            strings.TrimSpace(req.Prompt),
+			PinnedRevisionID:  pinnedRevID,
+			Enabled:           enabled,
+			CreatedAt:         nowStr,
+			WatchTarget:       watchTarget,
+			ConditionExpr:     conditionExpr,
+			CheckIntervalSecs: req.CheckIntervalSecs,
+			MaxDurationSecs:   req.MaxDurationSecs,
+			MaxCostKRW:        req.MaxCostKRW,
+			WatchStartedAt:    startedAt,
+			WatchExpiresAt:    expiresAt,
+			NextCheckAt:       nextCheckAt,
+			StopOnceMet:       req.StopOnceMet,
+		}
+		s.mu.Lock()
+		s.triggers[tid] = tr
+		_ = s.saveSnapshotLocked()
+		s.mu.Unlock()
+
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "agent_settings_changed",
+			WorkspaceID:    ra.wsID,
+			ActorKind:      "person",
+			ActorAccountID: ra.principal.AccountID,
+			TargetRefs:     []string{"agent:" + agentID, "trigger:" + tid, "kind:condition_watch"},
 			Result:         "ok",
 		})
 		s.persistState()
@@ -4161,7 +4273,7 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 		})
 
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_trigger_kind", "트리거 종류는 schedule 또는 webhook이어야 해요.")
+		writeError(w, http.StatusBadRequest, "invalid_trigger_kind", "트리거 종류는 schedule, webhook 또는 condition_watch이어야 해요.")
 	}
 }
 
@@ -4455,6 +4567,7 @@ func (s *Server) executeTriggeredRunWithSpec(
 			WorkspaceID:   tr.WorkspaceID,
 			AgentID:       ag.ID,
 			RevisionID:    spec.RevisionID,
+			TriggerID:     tr.ID,
 			TriggerKind:   triggerKind,
 			InputText:     inputText,
 			Provenance:    provenance,
@@ -4469,12 +4582,42 @@ func (s *Server) executeTriggeredRunWithSpec(
 	}
 
 	endTime := s.clock().UTC()
-	runObj := mapTriggerRespToRun(tr.WorkspaceID, ag, inputText, false, startTime, endTime, trigResp)
+	// F-438: Sanitize persisted trigger input through GP-8 static redaction (zero raw secret/PII or {{PII_...}} tokens).
+	safeStoredInput := inputText
+	if s.guardClient != nil && strings.TrimSpace(inputText) != "" {
+		if san, allowed, gErr := s.sanitizeTriggerInputGP8(ctx, tr.WorkspaceID, ag.ID, inputText, provenance); gErr != nil {
+			safeStoredInput = "[안전 검사를 통과하지 못한 트리거 입력]"
+		} else if !allowed {
+			if san != "" {
+				safeStoredInput = san
+			} else {
+				safeStoredInput = "[민감정보가 가려진 트리거 입력]"
+			}
+		} else if san != "" {
+			safeStoredInput = san
+		}
+	}
+	runObj := mapTriggerRespToRun(tr.WorkspaceID, ag, safeStoredInput, false, startTime, endTime, trigResp)
+	if s.guardClient != nil && strings.TrimSpace(runObj.OutputText) != "" {
+		if sanOut, allowedOut, gErr := s.sanitizeTriggerInputGP8(ctx, tr.WorkspaceID, ag.ID, runObj.OutputText, manifest.ProvenanceModel); gErr == nil {
+			if !allowedOut {
+				if sanOut != "" {
+					runObj.OutputText = sanOut
+				} else {
+					runObj.OutputText = "[민감정보가 가려진 실행 결과]"
+				}
+			} else if sanOut != "" {
+				runObj.OutputText = sanOut
+			}
+		}
+	}
 	switch triggerKind {
 	case "webhook":
 		runObj.TriggerLabel = "웹훅"
 	case "schedule":
 		runObj.TriggerLabel = "예약 실행"
+	case "condition_watch":
+		runObj.TriggerLabel = "조건 감시"
 	}
 
 	var storedAppr *Approval
@@ -4631,10 +4774,41 @@ func (s *Server) sanitizeForMemoryGP8(ctx context.Context, wsID, content string)
 		return content, true, nil
 	}
 	resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
-		GP:          rpc.GP8,
-		WorkspaceID: wsID,
-		Provenance:  manifest.ProvenanceOwner,
-		Content:     content,
+		GP:            rpc.GP8,
+		WorkspaceID:   wsID,
+		Provenance:    manifest.ProvenanceOwner,
+		StorageTarget: "memory",
+		Content:       content,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if resp == nil {
+		return "", false, errors.New("empty guard response")
+	}
+	if resp.Verdict == rpc.VerdictBlock || resp.DataClass == manifest.DataClassC4 || resp.MemoryHeld {
+		return resp.SanitizedText, false, nil
+	}
+	if resp.SanitizedText != "" || resp.Verdict == rpc.VerdictMask {
+		return resp.SanitizedText, true, nil
+	}
+	return content, true, nil
+}
+
+func (s *Server) sanitizeTriggerInputGP8(ctx context.Context, wsID, agentID, content string, prov manifest.Provenance) (sanitized string, allowed bool, err error) {
+	if s.guardClient == nil {
+		return content, true, nil
+	}
+	if !prov.Valid() {
+		prov = manifest.ProvenanceExternal
+	}
+	resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+		GP:            rpc.GP8,
+		WorkspaceID:   wsID,
+		AgentID:       agentID,
+		Provenance:    prov,
+		StorageTarget: "run_record",
+		Content:       content,
 	})
 	if err != nil {
 		return "", false, err
@@ -4654,18 +4828,33 @@ func (s *Server) sanitizeForMemoryGP8(ctx context.Context, wsID, content string)
 func (s *Server) fetchGuardEvents(ctx context.Context, wsID string, limit int) []GuardEventDTO {
 	if s.guardClient != nil {
 		if resp, err := s.callGuardEvents(ctx, wsID, limit); err == nil && resp != nil {
+			s.mu.RLock()
 			out := make([]GuardEventDTO, 0, len(resp.Events))
 			for _, ev := range resp.Events {
+				agName := ""
+				if ev.AgentID != "" {
+					if ag := s.agents[ev.AgentID]; ag != nil && ag.WorkspaceID == wsID {
+						agName = ag.Name
+					}
+				}
+				rule := ev.RuleID
+				if rule == "" {
+					rule = string(ev.DataClass)
+				}
 				out = append(out, GuardEventDTO{
-					ID:        ev.ID,
-					RunID:     ev.RunID,
-					Stage:     string(ev.GP),
-					Verdict:   string(ev.Verdict),
-					Rule:      string(ev.DataClass),
-					Summary:   ev.Summary,
-					CreatedAt: ev.OccurredAt.UTC().Format(time.RFC3339),
+					ID:          ev.ID,
+					AgentID:     ev.AgentID,
+					AgentName:   agName,
+					RunID:       ev.RunID,
+					Stage:       string(ev.GP),
+					Verdict:     string(ev.Verdict),
+					Rule:        rule,
+					Destination: ev.Destination,
+					Summary:     ev.Summary,
+					CreatedAt:   ev.OccurredAt.UTC().Format(time.RFC3339),
 				})
 			}
+			s.mu.RUnlock()
 			return out
 		}
 	}
