@@ -833,11 +833,59 @@ func TestLocalMockAndRealProviderAdapters(t *testing.T) {
 	})
 
 	modelHTTP := &http.Client{Transport: handlerRoundTripper{handler: providerRouter}}
-	_, keysClient, guardPriv, _, engineClient := newTestEnv(t, nil, nil, modelHTTP, false)
+	srv, keysClient, guardPriv, kb, engineClient := newTestEnv(t, nil, nil, modelHTTP, false)
 	keysClient.putSecret("ws-1", "sec-openai", "sk-openai-test", "api.openai.com")
 	keysClient.putSecret("ws-1", "sec-anthropic", "sk-ant-test", "api.anthropic.com")
 
+	// F-814 MUST 1: Unverified external providers MUST be blocked before D-85 terms are registered!
 	now := time.Now().Unix()
+	unverifiedMsgs := []rpc.ChatMessage{{Role: "user", Content: "unverified check"}}
+	unverifiedProof := signProof(guardPriv, "guard-k1", rpc.GP3, "ws-1", "run-unver", "step-1", egress.CanonicalModelContent(unverifiedMsgs), rpc.VerdictAllow, now, now+30)
+	var unvResp rpc.ModelCallResp
+	if err := engineClient.PostJSON(context.Background(), "/egress/v1/model/call", "model.call", rpc.ModelCallReq{
+		WorkspaceID: "ws-1", RunID: "run-unver", StepID: "step-1",
+		Provider: models.ProviderOpenAICompat, Model: "gpt-4o-mini",
+		EndpointURL: "https://api.openai.com", SecretID: "sec-openai",
+		Messages: unverifiedMsgs, Proof: unverifiedProof,
+	}, &unvResp); err == nil || !strings.Contains(err.Error(), "ERR_PROVIDER_TERMS_VIOLATION") {
+		t.Fatalf("F-814 violation: unverified openai_compat must fail with ERR_PROVIDER_TERMS_VIOLATION, got %v", err)
+	}
+
+	// Register verified D-85 terms via core -> egress /egress/v1/model/terms RPC!
+	coreClient := serviceauth.NewInProcessClient(kb.IdentityFor(serviceauth.RoleCore), serviceauth.RoleEgress, "http://egress.internal", handlerRoundTripper{handler: srv.Handler()}, 5*time.Second)
+	for _, prov := range []struct{ kind, url string }{
+		{models.ProviderOpenAICompat, "https://openai.com/policies/api-data-usage-policies"},
+		{models.ProviderAnthropicCompat, "https://www.anthropic.com/legal/commercial-terms"},
+	} {
+		var syncResp rpc.ModelProviderTermsSyncResp
+		if err := coreClient.PostJSON(context.Background(), "/egress/v1/model/terms", "model.terms_sync", rpc.ModelProviderTermsSyncReq{
+			Provider:          prov.kind,
+			ZeroDataRetention: true,
+			NoTraining:        true,
+			RetentionPolicy:   "0 days API zero retention",
+			Region:            "us",
+			EvidenceURL:       prov.url,
+			ConfirmedAt:       time.Now().UTC(),
+			ConfirmedBy:       "acct-admin-1",
+			AllowedMaxGrade:   "D-C3",
+			ExpiresAt:         time.Now().UTC().Add(180 * 24 * time.Hour),
+			Active:            true,
+		}, &syncResp); err != nil || !syncResp.Active {
+			t.Fatalf("model.terms_sync failed for %s: resp=%+v err=%v", prov.kind, syncResp, err)
+		}
+	}
+
+	// Test /egress/v1/model/test TLS connectivity probe via core -> egress!
+	var testResp rpc.ModelProviderTestResp
+	if err := coreClient.PostJSON(context.Background(), "/egress/v1/model/test", "model.test", rpc.ModelProviderTestReq{
+		WorkspaceID: "ws-1",
+		Provider:    models.ProviderOpenAICompat,
+		Model:       "gpt-4o-mini",
+		EndpointURL: "https://api.openai.com",
+		SecretID:    "sec-openai",
+	}, &testResp); err != nil || !testResp.OK {
+		t.Fatalf("model.test failed: resp=%+v err=%v", testResp, err)
+	}
 
 	// 1. local_mock tool calling + Korean synthesis
 	msgsTool := []rpc.ChatMessage{

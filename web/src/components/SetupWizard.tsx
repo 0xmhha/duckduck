@@ -3,7 +3,7 @@ import { useState, type FormEvent } from "react";
 import { DuckIcon, ShieldIcon } from "./Icons";
 import { StatusBadge } from "./StatusBadge";
 import { formatSandboxMode } from "../lib/format";
-import type { SandboxStatus } from "../lib/types";
+import type { CreateModelProviderInput, SandboxStatus } from "../lib/types";
 
 export interface SetupWizardProps {
   sandboxStatus: SandboxStatus;
@@ -13,8 +13,29 @@ export interface SetupWizardProps {
     display_name: string;
     workspace_name: string;
     preview_ack: true;
+    model_provider?: CreateModelProviderInput;
   }) => Promise<void>;
 }
+
+const PROVIDER_DEFAULTS: Record<
+  string,
+  { model: string; endpoint: string; evidence: string; region: string; retention: string }
+> = {
+  openai_compat: {
+    model: "gpt-4o-mini",
+    endpoint: "https://api.openai.com/v1/chat/completions",
+    evidence: "https://openai.com/enterprise-privacy",
+    region: "us",
+    retention: "0일 (API 학습 미사용 · Zero Data Retention)",
+  },
+  anthropic_compat: {
+    model: "claude-sonnet-4-20250514",
+    endpoint: "https://api.anthropic.com/v1/messages",
+    evidence: "https://www.anthropic.com/legal/commercial-terms",
+    region: "us",
+    retention: "0일 (API 학습 미사용 · Zero Data Retention)",
+  },
+};
 
 export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
   const [email, setEmail] = useState("owner@example.com");
@@ -22,10 +43,34 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
   const [displayName, setDisplayName] = useState("덕덕 소유자");
   const [workspaceName, setWorkspaceName] = useState("내 개인 작업 공간");
   const [previewAck, setPreviewAck] = useState(false);
+
+  // F-824 #4: Optional initial real LLM provider setup
+  const [providerKind, setProviderKind] = useState<"local_mock" | "openai_compat" | "anthropic_compat">("local_mock");
+  const [modelName, setModelName] = useState("gpt-4o-mini");
+  const [endpointUrl, setEndpointUrl] = useState("https://api.openai.com/v1/chat/completions");
+  const [apiKey, setApiKey] = useState("");
+  const [zeroRetention, setZeroRetention] = useState(false);
+  const [noTraining, setNoTraining] = useState(false);
+  const [retentionPolicy, setRetentionPolicy] = useState("0일 (API 학습 미사용 · Zero Data Retention)");
+  const [region, setRegion] = useState("us");
+  const [evidenceUrl, setEvidenceUrl] = useState("https://openai.com/enterprise-privacy");
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const sandbox = formatSandboxMode(sandboxStatus.mode);
+
+  function handleProviderChange(next: "local_mock" | "openai_compat" | "anthropic_compat") {
+    setProviderKind(next);
+    const defs = PROVIDER_DEFAULTS[next];
+    if (defs) {
+      setModelName(defs.model);
+      setEndpointUrl(defs.endpoint);
+      setEvidenceUrl(defs.evidence);
+      setRegion(defs.region);
+      setRetentionPolicy(defs.retention);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -41,6 +86,39 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
       setError("개발자 미리보기 안내 확인에 체크해 주세요.");
       return;
     }
+
+    let modelProvider: CreateModelProviderInput | undefined;
+    if (providerKind !== "local_mock") {
+      if (!apiKey.trim()) {
+        setError("선택한 모델 제공자의 API 키를 입력해 주세요. (나중에 연결하려면 로컬 모의 모드를 고르세요.)");
+        return;
+      }
+      if (!zeroRetention || !noTraining) {
+        setError("외부 AI 모델 연결에는 학습 미사용 및 무보존(D-85) 조건 확인이 필요해요.");
+        return;
+      }
+      if (!evidenceUrl.trim() || !region.trim() || !retentionPolicy.trim()) {
+        setError("보존 정책, 처리 지역, 약관 근거 문서 주소(D-85)를 모두 입력해 주세요.");
+        return;
+      }
+      modelProvider = {
+        scope: "platform",
+        kind: "llm",
+        display_name: providerKind === "openai_compat" ? `OpenAI (${modelName.trim() || "gpt-4o-mini"})` : `Anthropic (${modelName.trim() || "claude-sonnet-4-20250514"})`,
+        provider: providerKind,
+        default_model: modelName.trim(),
+        endpoint_url: endpointUrl.trim(),
+        api_key: apiKey.trim(),
+        zero_data_retention: true,
+        no_training: true,
+        retention_policy: retentionPolicy.trim(),
+        region: region.trim(),
+        evidence_url: evidenceUrl.trim(),
+        is_default: true,
+        active: true,
+      };
+    }
+
     setSubmitting(true);
     setError(null);
     try {
@@ -50,6 +128,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
         display_name: displayName.trim(),
         workspace_name: workspaceName.trim(),
         preview_ack: true,
+        model_provider: modelProvider,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "초기 설정에 실패했어요. 다시 시도해 주세요.");
@@ -60,7 +139,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
 
   return (
     <main className="dd-auth-shell">
-      <section className="dd-auth-card" aria-labelledby="setup-heading">
+      <section className="dd-auth-card" aria-labelledby="setup-heading" style={{ maxWidth: 560 }}>
         <div className="dd-stack">
           <div className="dd-row">
             <span className="dd-brand__mark" style={{ width: 44, height: 44 }}>
@@ -71,7 +150,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
                 DuckDuck 처음 시작하기
               </h1>
               <p className="dd-help" style={{ margin: "2px 0 0" }}>
-                내 에이전트와 기본 보안 가드를 1분 만에 준비해요.
+                내 에이전트와 기본 보안 가드, AI 모델 연결을 한 번에 준비해요.
               </p>
             </div>
           </div>
@@ -119,33 +198,174 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
               />
             </div>
 
-            <div className="dd-field">
-              <label htmlFor="setup-display-name" className="dd-label">
-                표시 이름
-              </label>
-              <input
-                id="setup-display-name"
-                type="text"
-                className="dd-input"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                required
-              />
+            <div className="dd-grid dd-grid--2">
+              <div className="dd-field">
+                <label htmlFor="setup-display-name" className="dd-label">
+                  표시 이름
+                </label>
+                <input
+                  id="setup-display-name"
+                  type="text"
+                  className="dd-input"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="dd-field">
+                <label htmlFor="setup-workspace" className="dd-label">
+                  작업 공간 이름
+                </label>
+                <input
+                  id="setup-workspace"
+                  type="text"
+                  className="dd-input"
+                  value={workspaceName}
+                  onChange={(e) => setWorkspaceName(e.target.value)}
+                  required
+                />
+              </div>
             </div>
 
-            <div className="dd-field">
-              <label htmlFor="setup-workspace" className="dd-label">
-                작업 공간 이름
-              </label>
-              <input
-                id="setup-workspace"
-                type="text"
-                className="dd-input"
-                value={workspaceName}
-                onChange={(e) => setWorkspaceName(e.target.value)}
-                required
-              />
-            </div>
+            {/* F-824 #4: Model Provider Connection */}
+            <fieldset
+              className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+              style={{ padding: "var(--space-4)", border: "1px solid var(--border-default)", margin: 0 }}
+            >
+              <legend style={{ fontWeight: 700, fontSize: 15, padding: "0 4px" }}>
+                AI 모델 연결 (F-814 · 나중에 설정에서 변경 가능)
+              </legend>
+
+              <div className="dd-field">
+                <label htmlFor="setup-provider" className="dd-label">
+                  기본 모델 제공자
+                </label>
+                <select
+                  id="setup-provider"
+                  className="dd-select"
+                  value={providerKind}
+                  onChange={(e) =>
+                    handleProviderChange(e.target.value as "local_mock" | "openai_compat" | "anthropic_compat")
+                  }
+                >
+                  <option value="local_mock">로컬 모의 모드로 먼저 시작 (API 키 없이 둘러보기)</option>
+                  <option value="openai_compat">OpenAI 또는 OpenAI 호환 API 연결</option>
+                  <option value="anthropic_compat">Anthropic Claude API 연결</option>
+                </select>
+              </div>
+
+              {providerKind !== "local_mock" && (
+                <>
+                  <div className="dd-grid dd-grid--2">
+                    <div className="dd-field">
+                      <label htmlFor="setup-model" className="dd-label">
+                        기본 모델 이름
+                      </label>
+                      <input
+                        id="setup-model"
+                        type="text"
+                        className="dd-input"
+                        value={modelName}
+                        onChange={(e) => setModelName(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="dd-field">
+                      <label htmlFor="setup-api-key" className="dd-label">
+                        API 키 (암호화 금고에 쓰기 전용 보관)
+                      </label>
+                      <input
+                        id="setup-api-key"
+                        type="password"
+                        className="dd-input"
+                        placeholder="sk-..."
+                        value={apiKey}
+                        onChange={(e) => setApiKey(e.target.value)}
+                        autoComplete="off"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="dd-field">
+                    <label htmlFor="setup-endpoint" className="dd-label">
+                      HTTPS 엔드포인트 URL
+                    </label>
+                    <input
+                      id="setup-endpoint"
+                      type="url"
+                      className="dd-input"
+                      value={endpointUrl}
+                      onChange={(e) => setEndpointUrl(e.target.value)}
+                      required
+                    />
+                  </div>
+
+                  <div className="dd-grid dd-grid--2">
+                    <div className="dd-field">
+                      <label htmlFor="setup-region" className="dd-label">
+                        처리 지역 (D-85)
+                      </label>
+                      <input
+                        id="setup-region"
+                        type="text"
+                        className="dd-input"
+                        value={region}
+                        onChange={(e) => setRegion(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="dd-field">
+                      <label htmlFor="setup-retention" className="dd-label">
+                        보존 기간 정책 (D-85)
+                      </label>
+                      <input
+                        id="setup-retention"
+                        type="text"
+                        className="dd-input"
+                        value={retentionPolicy}
+                        onChange={(e) => setRetentionPolicy(e.target.value)}
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="dd-field">
+                    <label htmlFor="setup-evidence" className="dd-label">
+                      학습 미사용 약관 근거 문서 URL (D-85)
+                    </label>
+                    <input
+                      id="setup-evidence"
+                      type="url"
+                      className="dd-input"
+                      value={evidenceUrl}
+                      onChange={(e) => setEvidenceUrl(e.target.value)}
+                      required
+                    />
+                  </div>
+
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={noTraining}
+                      onChange={(e) => setNoTraining(e.target.checked)}
+                      style={{ width: 18, height: 18, accentColor: "var(--color-primary-600)" }}
+                    />
+                    <span>API 입력 데이터가 모델 학습에 사용되지 않음을 확인했어요 (SR-25).</span>
+                  </label>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={zeroRetention}
+                      onChange={(e) => setZeroRetention(e.target.checked)}
+                      style={{ width: 18, height: 18, accentColor: "var(--color-primary-600)" }}
+                    />
+                    <span>무보존(Zero Data Retention) 또는 명시된 보존 기간 조건을 확인했어요 (D-85).</span>
+                  </label>
+                </>
+              )}
+            </fieldset>
 
             <label
               style={{

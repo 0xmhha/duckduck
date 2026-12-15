@@ -110,9 +110,32 @@ func newSixRoleStack(t *testing.T) *sixRoleStack {
 	}
 	baseDir := t.TempDir()
 
+	coreRT := &switchableRT{}
+
+	keysID := kb.IdentityFor(serviceauth.RoleKeys)
+	keysToCore := serviceauth.NewInProcessClient(keysID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second)
 	keysSrv, err := keys.NewServer(keys.Config{
-		Identity: kb.IdentityFor(serviceauth.RoleKeys),
+		Identity: keysID,
 		DataDir:  filepath.Join(baseDir, "keys"),
+		OnSecretRelease: func(ctx context.Context, ev keys.SecretReleaseEvent) error {
+			scope := "workspace"
+			if strings.TrimSpace(ev.WorkspaceID) == "" {
+				scope = "platform"
+			}
+			res := "ok"
+			if !ev.Allowed {
+				res = "denied"
+			}
+			var out rpc.AuditAppendResp
+			return keysToCore.PostJSON(ctx, "/internal/v1/audit/append", "audit.append", rpc.AuditAppendReq{
+				WorkspaceID: ev.WorkspaceID,
+				ChainScope:  scope,
+				EventKind:   "secret_released",
+				ActorKind:   "role",
+				TargetRefs:  []string{"secret_ref:" + ev.SecretID, "host:" + ev.TargetHost, "purpose:" + ev.Purpose},
+				Result:      res,
+			}, &out)
+		},
 	})
 	if err != nil {
 		t.Fatalf("keys.NewServer: %v", err)
@@ -150,8 +173,6 @@ func newSixRoleStack(t *testing.T) *sixRoleStack {
 		t.Fatalf("sandboxd.NewServer: %v", err)
 	}
 	sandboxRT := &switchableRT{handler: sandboxSrv.Handler()}
-
-	coreRT := &switchableRT{}
 
 	engineID := kb.IdentityFor(serviceauth.RoleEngine)
 	engineSrv, err := engine.NewServer(engine.Config{
@@ -804,7 +825,8 @@ func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
 		t.Fatalf("preview-run expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. P0-5: Emergency Stop pauses agent in engine -> chat 409 -> PATCH active unpauses engine -> chat 200!
+	// 3. F-104 (OD-73): Emergency Stop pauses agent in engine -> chat 409 -> PATCH state=active MUST return 409 ->
+	//    dedicated POST /agents/{id}/unpause lifts pause & emits pause_lifted -> chat 200!
 	ag := cli.mustCreateAgent("하드닝 검증 비서")
 	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/emergency-stop", map[string]any{}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("emergency-stop expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -812,11 +834,14 @@ func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
 	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "정지 중 요청"}, nil); rec.Code != http.StatusConflict {
 		t.Fatalf("chat while emergency-stopped expected 409, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec = cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("reactivate agent expected 200, got %d: %s", rec.Code, rec.Body.String())
+	if rec = cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("OD-73 violation: PATCH state=active while stopped expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/unpause", map[string]any{}, nil); rec.Code != http.StatusOK {
+		t.Fatalf("unpause agent expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "재개 후 정상 인사 및 핵심 업무 정리해 줘"}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("P0-5 regression: chat after reactivate expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("P0-5 regression: chat after unpause expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. QA-12 / OD-134: Raw AWS key in user chat MUST NOT leak into output, memory, OR chat history,
@@ -908,10 +933,245 @@ func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
 		t.Fatalf("audit verify expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var audResp struct {
-		Valid        bool `json:"valid"`
-		TotalEntries int  `json:"total_entries"`
+		Valid           bool `json:"valid"`
+		TotalEntries    int  `json:"total_entries"`
+		PlatformValid   bool `json:"platform_valid"`
+		PlatformEntries int  `json:"platform_entries"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &audResp); err != nil || !audResp.Valid || audResp.TotalEntries < 5 {
-		t.Fatalf("P0-1 regression: audit verify failed: %+v", audResp)
+	if err := json.Unmarshal(rec.Body.Bytes(), &audResp); err != nil || !audResp.Valid || !audResp.PlatformValid || audResp.TotalEntries < 5 || audResp.PlatformEntries < 1 {
+		t.Fatalf("P0-1/F-815 regression: audit verify failed: %+v", audResp)
 	}
 }
+
+// TestSixRolePRAEndToEnd verifies F-814 real LLM provider registration + default inheritance +
+// F-812 synchronous secret_released audit + F-202 GP-9 PII rejection + F-444 assembly GP-9 +
+// F-815 signed audit tip verification across all 6 isolated roles.
+func TestSixRolePRAEndToEnd(t *testing.T) {
+	kb, err := serviceauth.GenerateDevKeyBundle()
+	if err != nil {
+		t.Fatalf("GenerateDevKeyBundle: %v", err)
+	}
+	baseDir := t.TempDir()
+	coreRT := &switchableRT{}
+
+	var secretReleaseAuditCount atomic.Int64
+	keysID := kb.IdentityFor(serviceauth.RoleKeys)
+	keysToCore := serviceauth.NewInProcessClient(keysID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second)
+	keysSrv, err := keys.NewServer(keys.Config{
+		Identity: keysID,
+		DataDir:  filepath.Join(baseDir, "keys"),
+		OnSecretRelease: func(ctx context.Context, ev keys.SecretReleaseEvent) error {
+			secretReleaseAuditCount.Add(1)
+			scope := "workspace"
+			if strings.TrimSpace(ev.WorkspaceID) == "" {
+				scope = "platform"
+			}
+			res := "ok"
+			if !ev.Allowed {
+				res = "denied"
+			}
+			var out rpc.AuditAppendResp
+			return keysToCore.PostJSON(ctx, "/internal/v1/audit/append", "audit.append", rpc.AuditAppendReq{
+				WorkspaceID: ev.WorkspaceID,
+				ChainScope:  scope,
+				EventKind:   "secret_released",
+				ActorKind:   "role",
+				TargetRefs:  []string{"secret_ref:" + ev.SecretID, "host:" + ev.TargetHost, "purpose:" + ev.Purpose},
+				Result:      res,
+			}, &out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("keys.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = keysSrv.Close() })
+	keysRT := &switchableRT{handler: keysSrv.Handler()}
+
+	guardID := kb.IdentityFor(serviceauth.RoleGuard)
+	guardSrv, err := guard.NewServer(guard.Config{
+		Identity:   guardID,
+		KeysClient: keysguard.New(serviceauth.NewInProcessClient(guardID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+	})
+	if err != nil {
+		t.Fatalf("guard.NewServer: %v", err)
+	}
+	guardRT := &switchableRT{handler: guardSrv.Handler()}
+
+	// Fake upstream OpenAI HTTPS server via custom RoundTripper (no external network!).
+	const testOpenAIKey = "sk-live-e2e-real-llm-secret-0123456789abcdef"
+	var upstreamModelSeen atomic.Value
+	var upstreamAuthOK atomic.Bool
+	mockOpenAIHTTP := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("Authorization") == "Bearer "+testOpenAIKey {
+				upstreamAuthOK.Store(true)
+			}
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			if m, ok := body["model"].(string); ok {
+				upstreamModelSeen.Store(m)
+			}
+			respPayload := `{"id":"chatcmpl-pra","choices":[{"message":{"role":"assistant","content":"실제 OpenAI 호환 모델이 정상 응답했어요!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":22,"completion_tokens":14}}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(respPayload)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	egressID := kb.IdentityFor(serviceauth.RoleEgress)
+	egressSrv, err := egress.NewServer(egress.Config{
+		Identity:        egressID,
+		KeysClient:      keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		ModelHTTPClient: mockOpenAIHTTP,
+	})
+	if err != nil {
+		t.Fatalf("egress.NewServer: %v", err)
+	}
+	egressRT := &switchableRT{handler: egressSrv.Handler()}
+
+	sandboxID := kb.IdentityFor(serviceauth.RoleSandboxd)
+	sandboxSrv, err := sandboxd.NewServer(sandboxd.Config{
+		Identity:   sandboxID,
+		KeysClient: keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		EgressUDS:  serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+	})
+	if err != nil {
+		t.Fatalf("sandboxd.NewServer: %v", err)
+	}
+	sandboxRT := &switchableRT{handler: sandboxSrv.Handler()}
+
+	engineID := kb.IdentityFor(serviceauth.RoleEngine)
+	engineSrv, err := engine.NewServer(engine.Config{
+		Identity:       engineID,
+		KeysClient:     keysengine.New(serviceauth.NewInProcessClient(engineID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardClient:    serviceauth.NewInProcessClient(engineID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		EgressClient:   serviceauth.NewInProcessClient(engineID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		SandboxdClient: serviceauth.NewInProcessClient(engineID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 30*time.Second),
+		CoreClient:     serviceauth.NewInProcessClient(engineID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
+	})
+	if err != nil {
+		t.Fatalf("engine.NewServer: %v", err)
+	}
+	engineRT := &switchableRT{handler: engineSrv.Handler()}
+
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
+	coreSrv, err := core.NewServer(core.Config{
+		Identity:       coreID,
+		KeysClient:     keyscore.New(serviceauth.NewInProcessClient(coreID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardClient:    serviceauth.NewInProcessClient(coreID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		EgressClient:   serviceauth.NewInProcessClient(coreID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		SandboxdClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 30*time.Second),
+		EngineClient:   serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 30*time.Second),
+		DataDir:        filepath.Join(baseDir, "core"),
+	})
+	if err != nil {
+		t.Fatalf("core.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = coreSrv.Close(context.Background()) })
+	coreRT.setHandler(coreSrv.Handler())
+
+	cli := &webClient{t: t, handler: coreSrv.Handler()}
+
+	// 1. F-824 #4: Setup WITH initial OpenAI model provider (D-85 terms + vault API key).
+	rec := cli.do(http.MethodPost, "/api/v1/setup", map[string]any{
+		"email":          "pra@duckduck.local",
+		"password":       "StrongPass!2026",
+		"display_name":   "PRA Admin",
+		"workspace_name": "PRA Workspace",
+		"preview_ack":    true,
+		"model_provider": map[string]any{
+			"scope":               "platform",
+			"display_name":        "OpenAI 기본",
+			"provider":            "openai_compat",
+			"default_model":       "gpt-4o-mini",
+			"endpoint_url":        "https://api.openai.com/v1/chat/completions",
+			"api_key":             testOpenAIKey,
+			"zero_data_retention": true,
+			"no_training":         true,
+			"retention_policy":    "0 days",
+			"region":              "us",
+			"evidence_url":        "https://openai.com/enterprise-privacy",
+		},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup with model_provider expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), testOpenAIKey) {
+		t.Fatal("F-812 violation: API key leaked in setup bootstrap response!")
+	}
+	var boot core.BootstrapResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &boot); err != nil {
+		t.Fatalf("decode setup bootstrap: %v", err)
+	}
+	cli.wsID = boot.Workspace.ID
+	if len(boot.ModelProviders) != 1 || !boot.ModelProviders[0].Active || !boot.ModelProviders[0].HasAPIKey {
+		t.Fatalf("expected 1 active model provider in bootstrap, got %+v", boot.ModelProviders)
+	}
+
+	// 2. Create a default agent (NO per-block provider override!) -> chat MUST automatically invoke
+	//    the registered real OpenAI provider via egress + keys.ReleaseSecret (F-814 + F-812)!
+	ag := cli.mustCreateAgent("실제 LLM 비서")
+	chatRec := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
+		"message": "오늘 핵심 업무 3가지를 정리해 줘",
+	}, nil)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("chat with real LLM provider expected 200, got %d: %s", chatRec.Code, chatRec.Body.String())
+	}
+	if !strings.Contains(chatRec.Body.String(), "실제 OpenAI 호환 모델이 정상 응답했어요!") {
+		t.Fatalf("expected real upstream LLM response, got: %s", chatRec.Body.String())
+	}
+	if strings.Contains(chatRec.Body.String(), testOpenAIKey) {
+		t.Fatal("AC-814-4 violation: API key leaked in chat response!")
+	}
+	if !upstreamAuthOK.Load() {
+		t.Fatal("expected egress to inject Bearer API key released from keys vault")
+	}
+	if gotModel, _ := upstreamModelSeen.Load().(string); gotModel != "gpt-4o-mini" {
+		t.Fatalf("expected real model gpt-4o-mini (NOT duckduck-local-v1!), got %q", gotModel)
+	}
+	if secretReleaseAuditCount.Load() < 1 {
+		t.Fatal("F-812 violation: expected >=1 synchronous secret_released audit event on keys release")
+	}
+
+	// 3. F-202: Brain save with Korean RRN (PII -> GP-9 VerdictMask) MUST be rejected fail-closed!
+	piiRec := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/brain", map[string]any{
+		"persona":        "고객 주민번호 900101-1234567 을 기억하는 비서",
+		"autonomy_level": "L1",
+	}, nil)
+	if piiRec.Code != http.StatusBadRequest {
+		t.Fatalf("F-202 violation: saving Brain with RRN PII expected 400 guard_blocked, got %d: %s", piiRec.Code, piiRec.Body.String())
+	}
+
+	// 4. F-123/F-444: Assembly block config containing raw secret MUST be rejected fail-closed by GP-9!
+	badBlocks := append([]core.RuntimeBlock(nil), ag.Blocks...)
+	badBlocks[0].Config = map[string]any{"note": "AKIAIOSFODNN7EXAMPLE"}
+	asmRec := cli.do(http.MethodPut, "/api/v1/agents/"+ag.ID+"/assembly", map[string]any{
+		"blocks": badBlocks,
+	}, nil)
+	if asmRec.Code != http.StatusBadRequest {
+		t.Fatalf("F-123/F-444 violation: assembly block config with AWS key expected 400 guard_blocked, got %d: %s", asmRec.Code, asmRec.Body.String())
+	}
+
+	// 5. F-815: Sign audit tips via keys role & cryptographically verify both chains!
+	if _, err := coreSrv.Audit().SignTip(context.Background(), "workspace", boot.Workspace.ID); err != nil {
+		t.Fatalf("SignTip workspace failed: %v", err)
+	}
+	if _, err := coreSrv.Audit().SignTip(context.Background(), "platform", ""); err != nil {
+		t.Fatalf("SignTip platform failed: %v", err)
+	}
+	verifyRec := cli.do(http.MethodPost, "/api/v1/security/audit/verify", map[string]any{}, nil)
+	if verifyRec.Code != http.StatusOK {
+		t.Fatalf("audit verify expected 200, got %d: %s", verifyRec.Code, verifyRec.Body.String())
+	}
+	var st core.AuditStatusDTO
+	if err := json.Unmarshal(verifyRec.Body.Bytes(), &st); err != nil || !st.Valid || !st.PlatformValid {
+		t.Fatalf("F-815 signed-tip audit verify failed: err=%v status=%+v", err, st)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

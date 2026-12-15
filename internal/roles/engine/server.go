@@ -1705,7 +1705,7 @@ func (s *Server) finishToolCallAfterGP4(
 	}
 	argsHash := approval.ArgsHash(tc.Arguments)
 
-	allowedDests := mergeStrings(spec.AllowedDomains, block.AllowedDomains)
+	allowedDests := pluginhost.IntersectAllowlists(spec.AllowedDomains, block.AllowedDomains)
 	actionKind := block.ActionKind
 	if actionKind == "" {
 		actionKind = manifest.ActionKindNone

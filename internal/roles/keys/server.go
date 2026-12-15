@@ -24,6 +24,12 @@ import (
 
 const maxRequestBodyBytes = 8 << 20 // 8 MiB (matches serviceauth UDSClient limit)
 
+// SecretReleaseEvent carries non-secret metadata for synchronous F-812 release auditing.
+type SecretReleaseEvent = vault.ReleaseAuditEvent
+
+// SecretReleaseAuditFunc is invoked synchronously before returning plaintext on ReleaseSecret.
+type SecretReleaseAuditFunc = vault.ReleaseAuditFunc
+
 // Config configures the isolated keys role server.
 type Config struct {
 	// Identity is the F-828 service identity for RoleKeys. Required.
@@ -271,6 +277,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("/keys/v1/guard/signkey", serviceauth.RequireCaller(s.id, "guard_signkey.get", postOnly(s.handleGetGuardSigningKey)))
 	mux.Handle("/keys/v1/guard/pubkey", serviceauth.RequireCaller(s.id, "guard_pubkey.get", postOnly(s.handleGetGuardPublicKey)))
 	mux.Handle("/keys/v1/audit/sign-tip", serviceauth.RequireCaller(s.id, "audit.sign_tip", postOnly(s.handleSignAuditTip)))
+	mux.Handle("/keys/v1/audit/pubkey", serviceauth.RequireCaller(s.id, "audit_pubkey.get", postOnly(s.handleGetAuditPublicKey)))
 
 	// CP-07 Built-in Encrypted Secret Vault (ADR-030, DP-09)
 	mux.Handle("/keys/v1/secret/store", serviceauth.RequireCaller(s.id, "secret.store", postOnly(s.handleStoreSecret)))
@@ -557,6 +564,24 @@ func (s *Server) handleSignAuditTip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.store.SignAuditTip(caller, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleGetAuditPublicKey(w http.ResponseWriter, r *http.Request) {
+	caller, ok := serviceauth.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if caller != serviceauth.RoleCore {
+		http.Error(w, keystore.ErrAccessDenied.Error(), http.StatusForbidden)
+		return
+	}
+	resp, err := s.store.GetAuditPublicKey(caller)
 	if err != nil {
 		writeDomainError(w, err)
 		return

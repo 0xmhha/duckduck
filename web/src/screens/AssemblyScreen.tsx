@@ -25,6 +25,7 @@ import type {
   CompareBatch,
   Connection,
   MarketPlugin,
+  ModelProvider,
   RuntimeBlock,
   RuntimeBlockConfig,
   SlotName,
@@ -34,9 +35,11 @@ export interface AssemblyScreenProps {
   agent: Agent;
   marketplace: MarketPlugin[];
   connections?: Connection[];
+  modelProviders?: ModelProvider[];
   triggers?: AgentTrigger[];
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
   onGoMarket: () => void;
+  onGoSettings?: () => void;
   onSaveAssembly: (blocks: RuntimeBlock[], saveAsCandidate: boolean) => Promise<void>;
   onPromoteRevision: (targetRevisionId?: string) => Promise<void>;
   onRollbackRevision: (targetRevisionId: string) => Promise<void>;
@@ -94,12 +97,21 @@ function isBlockCompatibleWithSlot(block: RuntimeBlock, slot: SlotName): boolean
   }
 }
 
-function summarizeBlockConfig(blk: RuntimeBlock, connections: Connection[]): string | null {
+function summarizeBlockConfig(
+  blk: RuntimeBlock,
+  connections: Connection[],
+  modelProviders: ModelProvider[]
+): string | null {
   const cfg = blk.config;
   if (!cfg) return null;
   const parts: string[] = [];
   if (blk.kind === "model") {
-    if (cfg.provider) parts.push(cfg.provider);
+    if (cfg.model_provider_id) {
+      const mp = modelProviders.find((m) => m.id === cfg.model_provider_id);
+      parts.push(mp ? `제공자: ${mp.display_name}` : `제공자: ${cfg.model_provider_id}`);
+    } else if (cfg.provider) {
+      parts.push(cfg.provider);
+    }
     if (cfg.model) parts.push(cfg.model);
     if (cfg.connection_id) {
       const conn = connections.find((c) => c.id === cfg.connection_id);
@@ -133,9 +145,11 @@ export function AssemblyScreen({
   agent,
   marketplace,
   connections = [],
+  modelProviders = [],
   triggers = [],
   onSwitchSubTab,
   onGoMarket,
+  onGoSettings,
   onSaveAssembly,
   onPromoteRevision,
   onRollbackRevision,
@@ -980,7 +994,7 @@ export function AssemblyScreen({
                           ownIdx < ownSlotBlocks.length - 1 &&
                           !ownSlotBlocks[ownIdx + 1]?.is_default_guard;
                         const configOpen = Boolean(expandedConfigIds[blk.id]);
-                        const configSummary = summarizeBlockConfig(blk, connections);
+                        const configSummary = summarizeBlockConfig(blk, connections, modelProviders);
 
                         return (
                           <div
@@ -1084,18 +1098,86 @@ export function AssemblyScreen({
                               >
                                 {blk.kind === "model" && (
                                   <>
+                                    <div className="dd-field">
+                                      <label htmlFor={`cfg-mp-${blk.id}`} className="dd-label">
+                                        등록된 AI 모델 제공자 (F-814 · 권장)
+                                      </label>
+                                      <div className="dd-row">
+                                        <select
+                                          id={`cfg-mp-${blk.id}`}
+                                          className="dd-select"
+                                          style={{ flex: 1 }}
+                                          value={blk.config?.model_provider_id ?? ""}
+                                          onChange={(e) => {
+                                            const mpId = e.target.value || undefined;
+                                            const picked = modelProviders.find((m) => m.id === mpId);
+                                            updateBlockConfig(blk.id, {
+                                              model_provider_id: mpId,
+                                              provider: picked ? picked.provider : undefined,
+                                              model: picked ? picked.default_model : blk.config?.model,
+                                              endpoint: picked ? picked.endpoint_url : undefined,
+                                            });
+                                          }}
+                                        >
+                                          <option value="">
+                                            워크스페이스 기본 제공자 자동 사용
+                                            {(() => {
+                                              const def = modelProviders.find(
+                                                (m) => m.active && m.provider !== "local_mock" && m.kind !== "embedding"
+                                              );
+                                              return def ? ` (${def.display_name} · ${def.default_model})` : " (현재 local_mock)";
+                                            })()}
+                                          </option>
+                                          {modelProviders
+                                            .filter((m) => m.kind !== "embedding")
+                                            .map((mp) => (
+                                              <option key={mp.id} value={mp.id}>
+                                                {mp.display_name} ({mp.provider} · {mp.default_model}
+                                                {mp.active ? "" : " · 꺼짐"})
+                                              </option>
+                                            ))}
+                                        </select>
+                                        {onGoSettings && (
+                                          <button
+                                            type="button"
+                                            className="dd-btn dd-btn--secondary dd-btn--sm"
+                                            onClick={onGoSettings}
+                                          >
+                                            제공자 관리
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
                                     <div className="dd-grid dd-grid--2">
                                       <div className="dd-field">
                                         <label htmlFor={`cfg-prov-${blk.id}`} className="dd-label">
-                                          모델 제공자 (Provider)
+                                          모델 제공자 직접 지정 (선택)
                                         </label>
                                         <select
                                           id={`cfg-prov-${blk.id}`}
                                           className="dd-select"
                                           value={blk.config?.provider ?? "local_mock"}
-                                          onChange={(e) =>
-                                            updateBlockConfig(blk.id, { provider: e.target.value })
-                                          }
+                                          onChange={(e) => {
+                                            const nextProv = e.target.value;
+                                            const curModel = blk.config?.model ?? "";
+                                            const isPlaceholder =
+                                              !curModel ||
+                                              curModel === "duckduck-local-v1" ||
+                                              curModel === "gpt-4o-mini" ||
+                                              curModel === "claude-sonnet-4-20250514";
+                                            const nextModel = isPlaceholder
+                                              ? nextProv === "openai_compat"
+                                                ? "gpt-4o-mini"
+                                                : nextProv === "anthropic_compat"
+                                                  ? "claude-sonnet-4-20250514"
+                                                  : "duckduck-local-v1"
+                                              : curModel;
+                                            updateBlockConfig(blk.id, {
+                                              provider: nextProv,
+                                              model: nextModel,
+                                            });
+                                          }}
                                         >
                                           <option value="local_mock">기본 로컬 모델 (local_mock)</option>
                                           <option value="openai_compat">OpenAI 호환 (openai_compat)</option>

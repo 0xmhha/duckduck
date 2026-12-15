@@ -602,7 +602,50 @@ type AuditAppendReq struct {
 }
 
 type AuditAppendResp struct {
-	EventID  string `json:"event_id"`
-	ChainSeq int64  `json:"chain_seq"`
+	EventID   string `json:"event_id"`
+	ChainSeq  int64  `json:"chain_seq"`
 	ChainHash string `json:"chain_hash"`
+}
+
+// AuditPublicKeyResp returns the Ed25519 public key used by keys.SignAuditTip (F-815).
+type AuditPublicKeyResp struct {
+	KeyID     string `json:"key_id"`
+	PublicKey []byte `json:"public_key"`
+}
+
+// ModelProviderTermsSyncReq synchronizes a verified D-85 model provider terms record from core to egress (F-814, DP-27).
+type ModelProviderTermsSyncReq struct {
+	Provider          string    `json:"provider"`
+	ZeroDataRetention bool      `json:"zero_data_retention"`
+	NoTraining        bool      `json:"no_training"`
+	RetentionPolicy   string    `json:"retention_policy"`
+	Region            string    `json:"region"`
+	EvidenceURL       string    `json:"evidence_url"`
+	ConfirmedAt       time.Time `json:"confirmed_at"`
+	ConfirmedBy       string    `json:"confirmed_by"`
+	AllowedMaxGrade   string    `json:"allowed_max_grade"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	Active            bool      `json:"active"`
+}
+
+type ModelProviderTermsSyncResp struct {
+	Provider string `json:"provider"`
+	Active   bool   `json:"active"`
+}
+
+// ModelProviderTestReq runs an HTTPS TLS-verified connectivity test for a registered model provider via egress (F-814, SR-27).
+type ModelProviderTestReq struct {
+	WorkspaceID string `json:"workspace_id"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	EndpointURL string `json:"endpoint_url,omitempty"`
+	SecretID    string `json:"secret_id,omitempty"`
+}
+
+type ModelProviderTestResp struct {
+	OK           bool   `json:"ok"`
+	TLSVerified  bool   `json:"tls_verified"`
+	StatusCode   int    `json:"status_code"`
+	LatencyMs    int64  `json:"latency_ms"`
+	ErrorSummary string `json:"error_summary,omitempty"`
 }

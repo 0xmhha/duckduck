@@ -272,11 +272,13 @@ type GuardEventDTO struct {
 
 // AuditStatusDTO matches web/src/lib/types.ts AuditStatus interface.
 type AuditStatusDTO struct {
-	Valid          bool   `json:"valid"`
-	TotalEntries   int    `json:"total_entries"`
-	HeadHash       string `json:"head_hash,omitempty"`
-	LastVerifiedAt string `json:"last_verified_at,omitempty"`
-	Error          string `json:"error,omitempty"`
+	Valid           bool   `json:"valid"`
+	TotalEntries    int    `json:"total_entries"`
+	HeadHash        string `json:"head_hash,omitempty"`
+	PlatformValid   bool   `json:"platform_valid,omitempty"`
+	PlatformEntries int    `json:"platform_entries,omitempty"`
+	LastVerifiedAt  string `json:"last_verified_at,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // UserSettings matches web/src/lib/types.ts UserSettings interface (all 8 fields always serialized).
@@ -462,6 +464,7 @@ type BootstrapResponse struct {
 	CustomMarkets    []CustomMarketDTO  `json:"custom_markets"`
 	GuardEvents      []GuardEventDTO    `json:"guard_events"`
 	Connections      []*Connection      `json:"connections"`
+	ModelProviders   []*ModelProvider   `json:"model_providers"`
 	Knowledge        []KnowledgeDocDTO  `json:"knowledge"`
 	Memories         []MemoryItemDTO    `json:"memories"`
 	AuditStatus      AuditStatusDTO     `json:"audit_status"`
@@ -565,7 +568,11 @@ func blocksToGuardSummaries(blocks []RuntimeBlock) []brain.BlockGuardSummary {
 	return out
 }
 
-func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, conns map[string]*Connection) []rpc.RuntimeBlock {
+func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, conns map[string]*Connection, providers map[string]*ModelProvider, now time.Time) []rpc.RuntimeBlock {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	defaultMP := resolveDefaultModelProvider(wsID, providers, now)
 	out := make([]rpc.RuntimeBlock, 0, len(blocks))
 	for _, b := range blocks {
 		slot := manifest.Slot(b.Slot)
@@ -654,8 +661,10 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 
 		// Propagate ALL RuntimeBlock.Config keys cleanly.
 		explicitProvider := false
+		explicitModel := false
 		explicitEndpoint := false
 		explicitSecretID := false
+		explicitConnection := false
 		if b.Config != nil {
 			if prov, ok := b.Config["provider"].(string); ok && strings.TrimSpace(prov) != "" {
 				rb.Provider = strings.TrimSpace(prov)
@@ -663,6 +672,7 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			}
 			if mod, ok := b.Config["model"].(string); ok && strings.TrimSpace(mod) != "" {
 				rb.Model = strings.TrimSpace(mod)
+				explicitModel = true
 			}
 			if ep, ok := b.Config["endpoint"].(string); ok && strings.TrimSpace(ep) != "" {
 				rb.Endpoint = strings.TrimSpace(ep)
@@ -675,8 +685,27 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 				rb.SecretID = strings.TrimSpace(sec)
 				explicitSecretID = true
 			}
+			// F-814: Bind explicit registered ModelProvider by model_provider_id.
+			if mpID, ok := b.Config["model_provider_id"].(string); ok && strings.TrimSpace(mpID) != "" && providers != nil {
+				if mp, exists := providers[strings.TrimSpace(mpID)]; exists && mp != nil && mp.Active && (mp.Scope == "platform" || mp.WorkspaceID == wsID) && !isProviderExpired(mp, now) {
+					rb.Provider = mp.Provider
+					explicitProvider = true
+					if !explicitModel && mp.DefaultModel != "" {
+						rb.Model = mp.DefaultModel
+					}
+					if !explicitEndpoint && mp.EndpointURL != "" {
+						rb.Endpoint = mp.EndpointURL
+						explicitEndpoint = true
+					}
+					if !explicitSecretID && mp.SecretID != "" {
+						rb.SecretID = mp.SecretID
+						explicitSecretID = true
+					}
+				}
+			}
 			if connID, ok := b.Config["connection_id"].(string); ok && strings.TrimSpace(connID) != "" && conns != nil {
 				if conn, exists := conns[strings.TrimSpace(connID)]; exists && conn != nil && conn.WorkspaceID == wsID {
+					explicitConnection = true
 					if !explicitSecretID && conn.SecretID != "" {
 						rb.SecretID = conn.SecretID
 					}
@@ -743,6 +772,28 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			}
 			if doms := extractStringSlice(b.Config["allowed_domains"]); len(doms) > 0 {
 				rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, doms...)
+			}
+		}
+
+		// F-814: Default built-in model block automatically inherits the workspace/platform's
+		// active real LLM provider unless the block explicitly pinned provider/connection.
+		if rb.Kind == manifest.BlockKindModel && !explicitProvider && !explicitConnection && defaultMP != nil && defaultMP.Provider != "local_mock" {
+			rb.Provider = defaultMP.Provider
+			if !explicitModel && defaultMP.DefaultModel != "" {
+				rb.Model = defaultMP.DefaultModel
+			}
+			if !explicitEndpoint && defaultMP.EndpointURL != "" {
+				rb.Endpoint = defaultMP.EndpointURL
+			}
+			if !explicitSecretID && defaultMP.SecretID != "" {
+				rb.SecretID = defaultMP.SecretID
+			}
+		}
+
+		// Prevent sending local_mock placeholder model name to external OpenAI/Anthropic endpoints.
+		if rb.Kind == manifest.BlockKindModel && rb.Provider != "" && rb.Provider != "local_mock" {
+			if rb.Model == "" || rb.Model == "duckduck-local-v1" {
+				rb.Model = defaultModelForProvider(rb.Provider)
 			}
 		}
 
@@ -904,9 +955,11 @@ type persistedSnapshot struct {
 	Agents            map[string]*Agent              `json:"agents"`
 	Runs              map[string]*Run                `json:"runs"`
 	Approvals         map[string]*Approval           `json:"approvals"`
-	Connections       map[string]*Connection         `json:"connections"`
-	ConnectionSecrets map[string]string              `json:"connection_secrets,omitempty"`
-	Triggers          map[string]*AgentTrigger       `json:"triggers,omitempty"`
+	Connections          map[string]*Connection         `json:"connections"`
+	ConnectionSecrets    map[string]string              `json:"connection_secrets,omitempty"`
+	ModelProviders       map[string]*ModelProvider      `json:"model_providers,omitempty"`
+	ModelProviderSecrets map[string]string              `json:"model_provider_secrets,omitempty"`
+	Triggers             map[string]*AgentTrigger       `json:"triggers,omitempty"`
 	TriggerSecretIDs  map[string]string              `json:"trigger_secret_ids,omitempty"`
 	TriggerSecrets    map[string]string              `json:"trigger_secrets,omitempty"`
 	Settings          map[string]UserSettings        `json:"settings"`
@@ -953,6 +1006,12 @@ func (s *Server) saveSnapshotLocked() error {
 			connSecrets[id] = c.SecretID
 		}
 	}
+	mpSecrets := make(map[string]string, len(s.modelProviders))
+	for id, mp := range s.modelProviders {
+		if mp != nil && mp.SecretID != "" {
+			mpSecrets[id] = mp.SecretID
+		}
+	}
 	trigSecretIDs := make(map[string]string, len(s.triggers))
 	for id, tr := range s.triggers {
 		if tr != nil && tr.SecretID != "" {
@@ -960,15 +1019,17 @@ func (s *Server) saveSnapshotLocked() error {
 		}
 	}
 	snap := persistedSnapshot{
-		Initialized:       s.initialized,
-		Workspaces:        s.workspaces,
-		Memberships:       s.memberships,
-		Agents:            s.agents,
-		Runs:              s.runs,
-		Approvals:         s.approvals,
-		Connections:       s.connections,
-		ConnectionSecrets: connSecrets,
-		Triggers:          s.triggers,
+		Initialized:          s.initialized,
+		Workspaces:           s.workspaces,
+		Memberships:          s.memberships,
+		Agents:               s.agents,
+		Runs:                 s.runs,
+		Approvals:            s.approvals,
+		Connections:          s.connections,
+		ConnectionSecrets:    connSecrets,
+		ModelProviders:       s.modelProviders,
+		ModelProviderSecrets: mpSecrets,
+		Triggers:             s.triggers,
 		TriggerSecretIDs:  trigSecretIDs,
 		TriggerSecrets:    s.triggerSecrets,
 		Settings:          s.settingsByAcct,
@@ -1032,6 +1093,15 @@ func (s *Server) loadSnapshotIfExists() error {
 		for id, secID := range snap.ConnectionSecrets {
 			if c := s.connections[id]; c != nil && secID != "" {
 				c.SecretID = secID
+			}
+		}
+	}
+	if snap.ModelProviders != nil {
+		s.modelProviders = snap.ModelProviders
+		for id, secID := range snap.ModelProviderSecrets {
+			if mp := s.modelProviders[id]; mp != nil && secID != "" {
+				mp.SecretID = secID
+				mp.HasAPIKey = true
 			}
 		}
 	}

@@ -173,6 +173,7 @@ var compiledAllowlist = map[string]struct{}{
 	"core->keys:secret.store":           {},
 	"core->keys:secret.delete":          {},
 	"core->keys:audit.sign_tip":         {},
+	"core->keys:audit_pubkey.get":       {},
 	"core->keys:key.rotate":             {},
 	"core->keys:identity.revoke":        {},
 	"engine->keys:dek.wrap":             {},
@@ -214,6 +215,8 @@ var compiledAllowlist = map[string]struct{}{
 	"engine->egress:http.proxy":      {},
 	"core->egress:http.proxy":        {},
 	"core->egress:webhook.verify":    {},
+	"core->egress:model.terms_sync":  {},
+	"core->egress:model.test":        {},
 	"guard->egress:http.proxy":       {},
 	"sandboxd->egress:http.proxy":    {},
 

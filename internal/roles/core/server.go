@@ -9,6 +9,7 @@ package core
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,7 @@ type Server struct {
 	runs           map[string]*Run
 	approvals      map[string]*Approval
 	connections    map[string]*Connection
+	modelProviders map[string]*ModelProvider
 	triggers       map[string]*AgentTrigger
 	triggerSecrets map[string]string // triggerID -> local HMAC secret (standalone tests when egressClient == nil)
 	settingsByAcct map[string]UserSettings
@@ -158,9 +160,17 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("core: init state key: %w", err)
 	}
 
+	var auditTipPub ed25519.PublicKey
+	if keysClient != nil {
+		if pubResp, pubErr := keysClient.GetAuditPublicKey(context.Background()); pubErr == nil && pubResp != nil && len(pubResp.PublicKey) == ed25519.PublicKeySize {
+			auditTipPub = ed25519.PublicKey(pubResp.PublicKey)
+		}
+	}
+
 	auditSvc, err := audit.NewService(audit.Config{
 		RegistryPath: cfg.AuditRegistryPath,
 		KeysClient:   keysAudit,
+		TipPubKey:    auditTipPub,
 		LocalKey:     snapDEK,
 		Clock:        clk,
 	})
@@ -225,6 +235,7 @@ func NewServer(cfg Config) (*Server, error) {
 		runs:           make(map[string]*Run),
 		approvals:      make(map[string]*Approval),
 		connections:    make(map[string]*Connection),
+		modelProviders: make(map[string]*ModelProvider),
 		triggers:       make(map[string]*AgentTrigger),
 		triggerSecrets: make(map[string]string),
 		settingsByAcct: make(map[string]UserSettings),
@@ -271,17 +282,21 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	// Sync persisted active D-85 model provider terms to egress on startup (F-814).
+	s.syncAllModelProvidersToEgress(context.Background())
+
 	// TC-819-11 Fail-closed D-94 restore replay gate BEFORE serving HTTP traffic.
 	if _, err := s.retentionSvc.ReplayLedgerBeforeServe(context.Background(), nil); err != nil {
 		return nil, fmt.Errorf("core: D-94 replay gate failed (fail-closed): %w", err)
 	}
 
 	// Start background hourly audit tip signer (ADR-034), 15s F-302 schedule loop,
-	// and 1h retention / D-39 expiry sweep ticker.
+	// 60s F-610 revocation feed refresh loop, and 1h retention / D-39 expiry sweep ticker.
 	bgCtx, cancel := context.WithCancel(context.Background())
 	s.bgCancel = cancel
 	s.auditSvc.StartHourlyTipSigner(bgCtx, time.Hour)
 	s.startScheduleTriggerLoop(bgCtx, 15*time.Second)
+	s.startRevocationRefreshLoop(bgCtx, 60*time.Second)
 	s.startRetentionSweepLoop(bgCtx, time.Hour)
 
 	s.handler = s.buildHandler()
@@ -566,6 +581,24 @@ func (s *Server) EvaluateDueScheduleTriggers(ctx context.Context) int {
 		}
 	}
 	return fired
+}
+
+func (s *Server) startRevocationRefreshLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.marketSvc.RefreshRevocationTimestamp()
+			}
+		}
+	}()
 }
 
 func (s *Server) startRetentionSweepLoop(ctx context.Context, interval time.Duration) {
@@ -936,6 +969,28 @@ func (s *Server) callEgressWebhookVerify(ctx context.Context, req rpc.WebhookVer
 	}
 	var resp rpc.WebhookVerifyResp
 	if err := s.egressClient.PostJSON(ctx, "/egress/v1/webhook/verify", "webhook.verify", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (s *Server) callEgressModelTermsSync(ctx context.Context, req rpc.ModelProviderTermsSyncReq) (*rpc.ModelProviderTermsSyncResp, error) {
+	if s.egressClient == nil {
+		return nil, errors.New("core: egress client not configured")
+	}
+	var resp rpc.ModelProviderTermsSyncResp
+	if err := s.egressClient.PostJSON(ctx, "/egress/v1/model/terms", "model.terms_sync", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (s *Server) callEgressModelTest(ctx context.Context, req rpc.ModelProviderTestReq) (*rpc.ModelProviderTestResp, error) {
+	if s.egressClient == nil {
+		return nil, errors.New("core: egress client not configured")
+	}
+	var resp rpc.ModelProviderTestResp
+	if err := s.egressClient.PostJSON(ctx, "/egress/v1/model/test", "model.test", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

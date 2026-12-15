@@ -5,7 +5,7 @@ import { SafeMarkdown } from "../components/SafeMarkdown";
 import { StatusBadge } from "../components/StatusBadge";
 import { ReauthCancelledError } from "../lib/api";
 import { formatGuardVerdict, formatRiskLevel, formatRunStatus, formatTime } from "../lib/format";
-import type { Agent, Approval, ApprovalDecision, ApprovalScope, ChatMessage } from "../lib/types";
+import type { Agent, Approval, ApprovalDecision, ApprovalScope, ChatMessage, ModelProvider } from "../lib/types";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
 
@@ -13,7 +13,9 @@ export interface ChatScreenProps {
   agent: Agent;
   messages: ChatMessage[];
   pendingApprovals: Approval[];
+  modelProviders?: ModelProvider[];
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
+  onGoSettings?: () => void;
   onSendMessage: (message: string, isTestRun: boolean) => Promise<void>;
   onUploadAttachment: (filename: string, content: string) => Promise<void>;
   onDecideApproval: (
@@ -23,6 +25,7 @@ export interface ChatScreenProps {
     editedText?: string
   ) => Promise<void>;
   onResumeAgent?: (agent: Agent) => Promise<void>;
+  onUnpauseAgent?: (agent: Agent) => Promise<void>;
 }
 
 /**
@@ -37,11 +40,14 @@ export function ChatScreen({
   agent,
   messages,
   pendingApprovals,
+  modelProviders = [],
   onSwitchSubTab,
+  onGoSettings,
   onSendMessage,
   onUploadAttachment,
   onDecideApproval,
   onResumeAgent,
+  onUnpauseAgent,
 }: ChatScreenProps) {
   const [input, setInput] = useState("");
   const [isTestRun, setIsTestRun] = useState(false);
@@ -66,14 +72,38 @@ export function ChatScreen({
     setEditedDrafts({});
   }, [agent.id]);
 
-  const isInactive = agent.state === "paused" || agent.state === "stopped";
+  // F-104 (OD-73 / OD-95):
+  // - stopped (emergency paused): blocks BOTH normal and test runs -> must use dedicated unpause!
+  // - paused ("꺼짐"): blocks normal runs, allows isTestRun=true!
+  const isEmergencyStopped = agent.state === "stopped";
+  const isTurnedOff = agent.state === "paused";
+  const isSendBlocked = isEmergencyStopped || (isTurnedOff && !isTestRun);
+
+  // Determine effective model provider for this agent (F-814 UX visibility)
+  const modelBlock = (agent.blocks ?? []).find((b) => b.kind === "model" && b.enabled);
+  const pinnedProviderId = modelBlock?.config?.model_provider_id;
+  const pinnedProvider = pinnedProviderId
+    ? modelProviders.find((mp) => mp.id === pinnedProviderId && mp.active)
+    : undefined;
+  const defaultRealProvider = modelProviders.find(
+    (mp) => mp.active && mp.provider !== "local_mock" && mp.kind !== "embedding"
+  );
+  const explicitBlockProv = modelBlock?.config?.provider;
+  const activeRealLabel = pinnedProvider
+    ? `${pinnedProvider.display_name} · ${modelBlock?.config?.model || pinnedProvider.default_model}`
+    : explicitBlockProv && explicitBlockProv !== "local_mock"
+      ? `${explicitBlockProv} · ${modelBlock?.config?.model || (explicitBlockProv === "anthropic_compat" ? "claude-sonnet-4-20250514" : "gpt-4o-mini")}`
+      : !explicitBlockProv && defaultRealProvider
+        ? `${defaultRealProvider.display_name} · ${modelBlock?.config?.model || defaultRealProvider.default_model}`
+        : null;
+
   const agentApprovals = pendingApprovals.filter(
     (a) => a.agent_id === agent.id && a.status === "pending"
   );
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!input.trim() || sending || isInactive) return;
+    if (!input.trim() || sending || isSendBlocked) return;
     const text = input.trim();
     setSendError(null);
     setSending(true);
@@ -89,7 +119,7 @@ export function ChatScreen({
   }
 
   async function handleQuickForget() {
-    if (sending || isInactive) return;
+    if (sending || isSendBlocked) return;
     setSendError(null);
     setSending(true);
     try {
@@ -102,13 +132,20 @@ export function ChatScreen({
   }
 
   async function handleResume() {
-    if (!onResumeAgent || resuming) return;
+    const fn = isEmergencyStopped ? onUnpauseAgent ?? onResumeAgent : onResumeAgent;
+    if (!fn || resuming) return;
     setResuming(true);
     setSendError(null);
     try {
-      await onResumeAgent(agent);
+      await fn(agent);
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : "에이전트를 다시 켜지 못했어요.");
+      setSendError(
+        err instanceof Error
+          ? err.message
+          : isEmergencyStopped
+            ? "일시 정지를 풀지 못했어요."
+            : "에이전트를 다시 켜지 못했어요."
+      );
     } finally {
       setResuming(false);
     }
@@ -196,30 +233,64 @@ export function ChatScreen({
         </button>
       </nav>
 
-      {isInactive && (
+      {/* Active LLM Provider Indicator (F-814) */}
+      <div
+        className="dd-card dd-row dd-row--between"
+        style={{
+          padding: "var(--space-2) var(--space-4)",
+          background: activeRealLabel ? "var(--status-success-bg-subtle, var(--bg-sunken))" : "var(--status-warning-bg-subtle)",
+          fontSize: 13,
+        }}
+      >
+        <span className="dd-row" style={{ gap: 8, fontWeight: 600 }}>
+          <StatusBadge
+            variant={activeRealLabel ? "success" : "warning"}
+            label={activeRealLabel ? "실제 LLM 연결됨" : "모의 응답 모드 (local_mock)"}
+            icon={activeRealLabel ? "shield" : "info"}
+          />
+          <span>
+            {activeRealLabel
+              ? activeRealLabel
+              : "실제 AI 모델(OpenAI·Anthropic)이 아직 연결되지 않아 로컬 모의 응답으로 답하고 있어요."}
+          </span>
+        </span>
+        {onGoSettings && !activeRealLabel && (
+          <button type="button" className="dd-btn dd-btn--secondary dd-btn--sm" onClick={onGoSettings}>
+            실제 LLM 연결하기
+          </button>
+        )}
+      </div>
+
+      {(isEmergencyStopped || isTurnedOff) && (
         <div
           role="alert"
           className="dd-row dd-row--between"
           style={{
             padding: "var(--space-3) var(--space-4)",
             borderRadius: "var(--radius-md)",
-            background: "var(--status-danger-bg-subtle)",
-            color: "var(--status-danger-text)",
+            background: isEmergencyStopped ? "var(--status-danger-bg-subtle)" : "var(--status-warning-bg-subtle)",
+            color: isEmergencyStopped ? "var(--status-danger-text)" : "var(--status-warning-text)",
             fontWeight: 600,
             fontSize: 14,
           }}
         >
           <span>
-            현재 에이전트가 {agent.state === "stopped" ? "즉시 멈춤" : "일시 정지"} 상태예요. 대화를 계속하려면 다시 켜 주세요.
+            {isEmergencyStopped
+              ? "현재 에이전트가 즉시 멈춤(일시 정지) 상태예요. 운영 실행과 시험 실행 모두 멈춰 있어요."
+              : "현재 에이전트가 꺼짐 상태예요. 시험 실행은 가능하며, 일반 대화를 하려면 다시 켜 주세요."}
           </span>
-          {onResumeAgent && (
+          {(isEmergencyStopped ? onUnpauseAgent ?? onResumeAgent : onResumeAgent) && (
             <button
               type="button"
               className="dd-btn dd-btn--primary dd-btn--sm"
               onClick={() => void handleResume()}
               disabled={resuming}
             >
-              {resuming ? "켜는 중..." : "에이전트 다시 켜기"}
+              {resuming
+                ? "처리 중..."
+                : isEmergencyStopped
+                  ? "일시 정지 풀기"
+                  : "에이전트 다시 켜기"}
             </button>
           )}
         </div>
@@ -538,19 +609,21 @@ export function ChatScreen({
             className="dd-input"
             style={{ flex: 1 }}
             placeholder={
-              isInactive
-                ? "에이전트를 다시 켜면 메시지를 보낼 수 있어요"
+              isSendBlocked
+                ? isEmergencyStopped
+                  ? "일시 정지를 풀면 메시지를 보낼 수 있어요"
+                  : "에이전트를 켜거나 시험 실행을 켜면 메시지를 보낼 수 있어요"
                 : "메시지를 입력하세요 (예: 오늘 일정 알려 줘 / 이거 잊어줘)"
             }
             aria-label="대화 메시지 입력"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            disabled={sending || isInactive}
+            disabled={sending || isSendBlocked}
           />
           <button
             type="submit"
             className="dd-btn dd-btn--primary"
-            disabled={sending || isInactive || !input.trim()}
+            disabled={sending || isSendBlocked || !input.trim()}
           >
             {sending ? "실행 중..." : "보내기"}
           </button>
@@ -570,7 +643,7 @@ export function ChatScreen({
               type="button"
               className="dd-btn dd-btn--ghost dd-btn--sm"
               onClick={() => void handleQuickForget()}
-              disabled={sending || isInactive}
+              disabled={sending || isSendBlocked}
             >
               이거 잊어줘
             </button>

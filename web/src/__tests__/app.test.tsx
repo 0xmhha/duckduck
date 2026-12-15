@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { SafeMarkdown } from "../components/SafeMarkdown";
+import { api } from "../lib/api";
 import { createOfflineDemoBootstrap } from "../lib/demoData";
 import {
   DUCK_DUCK_DURATION_MS,
@@ -12,7 +13,10 @@ import {
 import { ApprovalsScreen } from "../screens/ApprovalsScreen";
 import { AssemblyScreen } from "../screens/AssemblyScreen";
 import { BrainEditorScreen } from "../screens/BrainEditorScreen";
+import { ChatScreen } from "../screens/ChatScreen";
+import { HomeScreen } from "../screens/HomeScreen";
 import { SecurityCenterScreen } from "../screens/SecurityCenterScreen";
+import { SettingsScreen } from "../screens/SettingsScreen";
 import { contrastRatio, DESIGN_TOKENS } from "../styles/designTokens";
 
 afterEach(() => {
@@ -581,5 +585,188 @@ describe("Core UI Screens (Setup Wizard, Home, Assembly, Brain Diff, Approval In
     await waitFor(() =>
       expect(onUpdateMemory).toHaveBeenCalledWith("mem-1", "오전 10시 이전 회의만 강조해 주세요.")
     );
+  });
+
+  it("F-814: SettingsScreen validates D-85 checkboxes and creates model provider", async () => {
+    const demo = createOfflineDemoBootstrap();
+    const onCreate = vi.fn().mockResolvedValue({
+      id: "mp-1",
+      scope: "workspace",
+      kind: "llm",
+      display_name: "OpenAI 기본",
+      provider: "openai_compat",
+      default_model: "gpt-4o-mini",
+      endpoint_url: "https://api.openai.com/v1/chat/completions",
+      has_api_key: true,
+      zero_data_retention: true,
+      no_training: true,
+      retention_policy: "0일",
+      region: "us",
+      evidence_url: "https://openai.com/enterprise-privacy",
+      allowed_max_grade: "D-C3",
+      confirmed_at: new Date().toISOString(),
+      confirmed_by: "u1",
+      is_default: true,
+      active: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    render(
+      <SettingsScreen
+        settings={demo.settings!}
+        user={demo.user}
+        workspace={demo.workspace}
+        previewMode={true}
+        modelProviders={[]}
+        onCreateModelProvider={onCreate}
+        onUpdateSettings={vi.fn().mockResolvedValue(undefined)}
+        onPreviewSound={vi.fn()}
+        onLogout={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    // Fill API key without checking D-85 boxes -> shows alert & blocks submission
+    fireEvent.change(screen.getByLabelText(/API 키/), { target: { value: "sk-test-fake-key-123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "모델 제공자 등록하고 켜기" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("학습 미사용");
+    expect(onCreate).not.toHaveBeenCalled();
+
+    // Check both D-85 boxes -> submits cleanly
+    fireEvent.click(screen.getByLabelText(/모델 학습에 사용하지 않음을/));
+    fireEvent.click(screen.getByLabelText(/무보존\(Zero Data Retention\)/));
+    fireEvent.click(screen.getByRole("button", { name: "모델 제공자 등록하고 켜기" }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      provider: "openai_compat",
+      default_model: "gpt-4o-mini",
+      no_training: true,
+      zero_data_retention: true,
+    });
+  });
+
+  it("F-814 & F-104: ChatScreen shows local_mock banner + Settings CTA and HomeScreen separates stopped unpause", async () => {
+    const demo = createOfflineDemoBootstrap();
+    const stoppedAgent = { ...demo.agents[0], state: "stopped" as const };
+    const onGoSettings = vi.fn();
+    const onUnpause = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <ChatScreen
+        agent={stoppedAgent}
+        messages={[]}
+        pendingApprovals={[]}
+        modelProviders={[]}
+        onSwitchSubTab={vi.fn()}
+        onGoSettings={onGoSettings}
+        onSendMessage={vi.fn().mockResolvedValue(undefined)}
+        onUploadAttachment={vi.fn().mockResolvedValue(undefined)}
+        onDecideApproval={vi.fn().mockResolvedValue(undefined)}
+        onUnpauseAgent={onUnpause}
+      />
+    );
+
+    expect(screen.getByText(/모의 응답 모드 \(local_mock\)/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "실제 LLM 연결하기" }));
+    expect(onGoSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "일시 정지 풀기" }));
+    await waitFor(() => expect(onUnpause).toHaveBeenCalledWith(stoppedAgent));
+
+    // When active real LLM provider is present, banner shows connected status
+    rerender(
+      <ChatScreen
+        agent={{ ...demo.agents[0], state: "active" }}
+        messages={[]}
+        pendingApprovals={[]}
+        modelProviders={[
+          {
+            id: "mp-openai",
+            scope: "platform",
+            kind: "llm",
+            display_name: "OpenAI 기본",
+            provider: "openai_compat",
+            default_model: "gpt-4o-mini",
+            has_api_key: true,
+            zero_data_retention: true,
+            no_training: true,
+            retention_policy: "0일",
+            region: "us",
+            evidence_url: "https://openai.com/enterprise-privacy",
+            allowed_max_grade: "D-C3",
+            confirmed_at: new Date().toISOString(),
+            confirmed_by: "admin",
+            is_default: true,
+            active: true,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ]}
+        onSwitchSubTab={vi.fn()}
+        onSendMessage={vi.fn().mockResolvedValue(undefined)}
+        onUploadAttachment={vi.fn().mockResolvedValue(undefined)}
+        onDecideApproval={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(screen.getByText("실제 LLM 연결됨")).toBeInTheDocument();
+
+    // HomeScreen shows dedicated "일시 정지 풀기" button for stopped agent (OD-73)
+    const onHomeUnpause = vi.fn().mockResolvedValue(undefined);
+    const onHomeToggle = vi.fn().mockResolvedValue(undefined);
+    render(
+      <HomeScreen
+        agents={[stoppedAgent]}
+        notifications={[]}
+        pendingApprovals={[]}
+        onCreateNew={vi.fn()}
+        onOpenAgent={vi.fn()}
+        onToggleAgentState={onHomeToggle}
+        onUnpauseAgent={onHomeUnpause}
+        onEmergencyStop={vi.fn().mockResolvedValue(undefined)}
+        onDeleteAgent={vi.fn().mockResolvedValue(undefined)}
+        onGoApprovals={vi.fn()}
+        onMarkAllRead={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "일시 정지 풀기" }));
+    await waitFor(() => expect(onHomeUnpause).toHaveBeenCalledWith(stoppedAgent));
+    expect(onHomeToggle).not.toHaveBeenCalled();
+  });
+
+  it("F-212: api.diffBrain formats RelaxationFinding objects cleanly without [object Object]", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          from_version: "v1",
+          to_version: "v2",
+          has_relaxation: true,
+          relaxations: [
+            {
+              category: "autonomy_up",
+              field: "autonomy_level",
+              before: "L1",
+              after: "L2",
+              reason: "자율 수준을 L1에서 L2로 높이는 변경에는 본인 재확인이 필요해요.",
+            },
+            {
+              category: "egress_expanded",
+              field: "allowed_domains",
+              before: "a.com",
+              after: "a.com, b.com",
+            },
+          ],
+          lines: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const diff = await api.diffBrain("ag-1", "v1", "v2");
+    expect(diff.relaxations).toEqual([
+      "자율 수준을 L1에서 L2로 높이는 변경에는 본인 재확인이 필요해요.",
+      "allowed_domains: a.com → a.com, b.com",
+    ]);
+    expect(diff.relaxations?.join(" ")).not.toContain("[object Object]");
   });
 });

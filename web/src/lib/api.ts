@@ -16,11 +16,14 @@ import type {
   ChatMessage,
   CompareBatch,
   Connection,
+  CreateModelProviderInput,
   CustomMarket,
   GuardEvent,
   KnowledgeDoc,
   MarketPlugin,
   MemoryItem,
+  ModelProvider,
+  ModelProviderTestResult,
   Notification,
   PreviewRunResponse,
   Run,
@@ -199,6 +202,7 @@ export const api = {
     display_name: string;
     workspace_name: string;
     preview_ack: true;
+    model_provider?: CreateModelProviderInput;
   }): Promise<BootstrapResponse> {
     return request<BootstrapResponse>("/setup", { method: "POST", body: input });
   },
@@ -408,13 +412,28 @@ export const api = {
         }
       }
     }
+    const formattedRelaxations = Array.isArray(raw.relaxations)
+      ? raw.relaxations.map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const r = item as Record<string, unknown>;
+            if (typeof r.reason === "string" && r.reason.trim()) return r.reason.trim();
+            const field = r.field ? String(r.field) : String(r.category ?? "보안 완화");
+            const before = r.before !== undefined ? String(r.before) : "";
+            const after = r.after !== undefined ? String(r.after) : "";
+            return before || after ? `${field}: ${before} → ${after}` : field;
+          }
+          return String(item);
+        })
+      : undefined;
+
     return {
       from_version: String(raw.from ?? raw.from_version ?? fromVer),
       to_version: String(raw.to ?? raw.to_version ?? toVer),
       from_hash: raw.from_hash ? String(raw.from_hash) : undefined,
       to_hash: raw.to_hash ? String(raw.to_hash) : undefined,
       has_relaxation: Boolean(raw.has_relaxation),
-      relaxations: Array.isArray(raw.relaxations) ? raw.relaxations.map(String) : undefined,
+      relaxations: formattedRelaxations,
       lines,
       summary: raw.summary ? String(raw.summary) : undefined,
     };
@@ -471,6 +490,12 @@ export const api = {
 
   emergencyStop(agentId: string): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/emergency-stop`, {
+      method: "POST",
+    });
+  },
+
+  unpauseAgent(agentId: string): Promise<{ unpaused: boolean; agent?: Agent }> {
+    return request<{ unpaused: boolean; agent?: Agent }>(`/agents/${encodeURIComponent(agentId)}/unpause`, {
       method: "POST",
     });
   },
@@ -551,6 +576,51 @@ export const api = {
     return request<Record<string, unknown>>("/marketplace/rate", {
       method: "POST",
       body: input,
+    });
+  },
+
+  revokePlugin(input: {
+    plugin_id: string;
+    status?: "revoked" | "suspended";
+    reason_category?: string;
+    reauth_token: string;
+  }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/revoke", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  async listModelProviders(): Promise<ModelProvider[]> {
+    const raw = await request<ModelProvider[] | { providers?: ModelProvider[] }>("/model-providers");
+    return Array.isArray(raw) ? raw : raw.providers ?? [];
+  },
+
+  createModelProvider(input: CreateModelProviderInput): Promise<ModelProvider> {
+    return request<ModelProvider>("/model-providers", { method: "POST", body: input });
+  },
+
+  testModelProvider(providerId: string, activateOnSuccess = false): Promise<ModelProviderTestResult> {
+    return request<ModelProviderTestResult>(`/model-providers/${encodeURIComponent(providerId)}/test`, {
+      method: "POST",
+      body: { activate_on_success: activateOnSuccess },
+    });
+  },
+
+  updateModelProvider(
+    providerId: string,
+    patch: Partial<CreateModelProviderInput> & { reconfirm_terms?: boolean }
+  ): Promise<ModelProvider> {
+    return request<ModelProvider>(`/model-providers/${encodeURIComponent(providerId)}`, {
+      method: "PATCH",
+      body: patch,
+    });
+  },
+
+  deleteModelProvider(providerId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/model-providers/${encodeURIComponent(providerId)}`, {
+      method: "DELETE",
     });
   },
 
@@ -669,6 +739,7 @@ export const api = {
       "guard_event",
       "brain_updated",
       "assembly_updated",
+      "agent_updated",
       "resync_required",
     ];
     for (const evName of knownEvents) {

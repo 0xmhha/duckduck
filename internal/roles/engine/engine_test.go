@@ -2222,3 +2222,33 @@ func TestM0EngineHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestIntersectAllowlistsF435F440(t *testing.T) {
+	// 1. Strict intersection: block cannot widen agent allowlist (F-435/F-440).
+	got := pluginhost.IntersectAllowlists(
+		[]string{"api.example.com", "docs.example.com"},
+		[]string{"docs.example.com", "evil.attacker.com"},
+	)
+	if !slices.Equal(got, []string{"docs.example.com"}) {
+		t.Fatalf("expected strict intersection [docs.example.com], got %v", got)
+	}
+
+	// 2. Empty agent allowlist MUST fail closed (never inherit block domains).
+	if empty := pluginhost.IntersectAllowlists(nil, []string{"evil.attacker.com"}); len(empty) != 0 {
+		t.Fatalf("expected fail-closed nil when agent allowlist is empty, got %v", empty)
+	}
+
+	// 3. Empty block allowlist keeps sanitized agent allowlist (strips wildcards & IP literals).
+	sanitized := pluginhost.IntersectAllowlists(
+		[]string{"api.example.com", "*.example.com", "*", "127.0.0.1", "::1"},
+		nil,
+	)
+	if !slices.Equal(sanitized, []string{"api.example.com"}) {
+		t.Fatalf("expected wildcards and IPs stripped, got %v", sanitized)
+	}
+
+	// 4. Wildcard/IP inside block domains can never match or expand agent allowlist.
+	if blocked := pluginhost.IntersectAllowlists([]string{"api.example.com"}, []string{"*.example.com", "10.0.0.1"}); len(blocked) != 0 {
+		t.Fatalf("expected wildcard/IP block domains rejected, got %v", blocked)
+	}
+}

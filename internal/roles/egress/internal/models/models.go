@@ -69,13 +69,18 @@ func IsTransient(err error) bool {
 	return errors.As(err, &te)
 }
 
-// ProviderTerms records D-85 provider retention & training compliance (DP-27, E-21).
+// ProviderTerms records D-85 provider retention & training compliance (DP-27, E-21, F-814).
 type ProviderTerms struct {
 	Provider          string
 	ZeroDataRetention bool
 	NoTraining        bool
+	RetentionPolicy   string // e.g. "0 days (zero retention)"
+	Region            string // e.g. "us", "eu", "local"
+	EvidenceURL       string // URL documenting no-training / retention terms (required for external providers)
+	ConfirmedBy       string // account ID of administrator who verified terms
 	AllowedMaxGrade   string // e.g. "D-C3"; D-C4 is never permitted
 	ApprovedAt        time.Time
+	ExpiresAt         time.Time // optional 6-month re-verification deadline (F-814)
 	Active            bool
 }
 
@@ -85,21 +90,61 @@ type TermsRegistry struct {
 	terms map[string]ProviderTerms
 }
 
-// DefaultTermsRegistry creates a registry pre-seeded with DuckDuck's 3 standard M0 providers.
+// DefaultTermsRegistry creates a registry pre-seeded ONLY with the built-in zero-key
+// local_mock provider. External providers (openai_compat, anthropic_compat) MUST NOT
+// be marked active without explicit administrator-verified D-85 terms (F-814 MUST 1 / MUST NOT 1).
 func DefaultTermsRegistry() *TermsRegistry {
 	now := time.Now().UTC()
-	r := &TermsRegistry{terms: make(map[string]ProviderTerms, 3)}
-	for _, p := range []string{ProviderLocalMock, ProviderOpenAICompat, ProviderAnthropicCompat} {
-		r.terms[p] = ProviderTerms{
-			Provider:          p,
-			ZeroDataRetention: true,
-			NoTraining:        true,
-			AllowedMaxGrade:   "D-C3",
-			ApprovedAt:        now,
-			Active:            true,
-		}
+	r := &TermsRegistry{terms: make(map[string]ProviderTerms, 1)}
+	r.terms[ProviderLocalMock] = ProviderTerms{
+		Provider:          ProviderLocalMock,
+		ZeroDataRetention: true,
+		NoTraining:        true,
+		RetentionPolicy:   "in-process ephemeral (zero outbound transfer)",
+		Region:            "local",
+		EvidenceURL:       "local://built-in-mock",
+		ConfirmedBy:       "platform",
+		AllowedMaxGrade:   "D-C3",
+		ApprovedAt:        now,
+		Active:            true,
 	}
 	return r
+}
+
+// ValidateStrictD85Terms validates all mandatory F-814 D-85 fields before activating an external provider.
+func ValidateStrictD85Terms(t ProviderTerms) error {
+	prov := strings.ToLower(strings.TrimSpace(t.Provider))
+	if prov == "" {
+		return fmt.Errorf("%w: provider name is required", ErrProviderTermsViolation)
+	}
+	if !t.ZeroDataRetention || !t.NoTraining {
+		return fmt.Errorf("%w: provider %q requires zero-data-retention and no-training guarantees (SR-25)", ErrProviderTermsViolation, prov)
+	}
+	if strings.EqualFold(strings.TrimSpace(t.AllowedMaxGrade), "D-C4") {
+		return fmt.Errorf("%w: provider %q cannot allow D-C4 data", ErrProviderTermsViolation, prov)
+	}
+	if prov != ProviderLocalMock {
+		if strings.TrimSpace(t.EvidenceURL) == "" {
+			return fmt.Errorf("%w: provider %q requires evidence_url documenting terms (F-814 MUST NOT 1)", ErrProviderTermsViolation, prov)
+		}
+		u, err := url.Parse(strings.TrimSpace(t.EvidenceURL))
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("%w: provider %q evidence_url must be a valid HTTP(S) URL", ErrProviderTermsViolation, prov)
+		}
+		if strings.TrimSpace(t.Region) == "" {
+			return fmt.Errorf("%w: provider %q requires processing region (F-814)", ErrProviderTermsViolation, prov)
+		}
+		if strings.TrimSpace(t.RetentionPolicy) == "" {
+			return fmt.Errorf("%w: provider %q requires retention_policy (F-814)", ErrProviderTermsViolation, prov)
+		}
+		if t.ApprovedAt.IsZero() {
+			return fmt.Errorf("%w: provider %q requires confirmed_at timestamp (F-814 MUST NOT 1)", ErrProviderTermsViolation, prov)
+		}
+		if strings.TrimSpace(t.ConfirmedBy) == "" {
+			return fmt.Errorf("%w: provider %q requires confirmed_by identity (F-814)", ErrProviderTermsViolation, prov)
+		}
+	}
+	return nil
 }
 
 // NewTermsRegistry creates an empty registry where providers must be explicitly registered.
@@ -125,7 +170,7 @@ func (r *TermsRegistry) Revoke(provider string) {
 	delete(r.terms, strings.ToLower(strings.TrimSpace(provider)))
 }
 
-// Check verifies that provider has active, compliant D-85 terms (DP-27).
+// Check verifies that provider has active, compliant, unexpired D-85 terms (DP-27, F-814).
 func (r *TermsRegistry) Check(provider string) error {
 	if r == nil {
 		return fmt.Errorf("%w: terms registry not configured", ErrProviderTermsViolation)
@@ -135,13 +180,16 @@ func (r *TermsRegistry) Check(provider string) error {
 	t, ok := r.terms[key]
 	r.mu.RUnlock()
 	if !ok || !t.Active {
-		return fmt.Errorf("%w: provider %q is not registered", ErrProviderTermsViolation, provider)
+		return fmt.Errorf("%w: provider %q is not registered or inactive (F-814)", ErrProviderTermsViolation, provider)
 	}
 	if !t.ZeroDataRetention || !t.NoTraining {
 		return fmt.Errorf("%w: provider %q lacks zero-retention/no-training guarantee", ErrProviderTermsViolation, provider)
 	}
 	if strings.EqualFold(t.AllowedMaxGrade, "D-C4") {
 		return fmt.Errorf("%w: provider %q illegally permits D-C4", ErrProviderTermsViolation, provider)
+	}
+	if !t.ExpiresAt.IsZero() && time.Now().UTC().After(t.ExpiresAt) {
+		return fmt.Errorf("%w: provider %q D-85 terms verification expired (re-verification required)", ErrProviderTermsViolation, provider)
 	}
 	return nil
 }
@@ -191,6 +239,7 @@ type ServiceConfig struct {
 type Service struct {
 	keys             SecretReleaser
 	ssrfBlocker      *ssrf.Blocker
+	httpClient       *http.Client
 	terms            *TermsRegistry
 	verifyProof      ProofVerifyFunc
 	providers        map[string]Provider
@@ -244,6 +293,7 @@ func NewService(cfg ServiceConfig) *Service {
 	return &Service{
 		keys:             cfg.KeysClient,
 		ssrfBlocker:      ssrfBlocker,
+		httpClient:       cfg.HTTPClient,
 		terms:            terms,
 		verifyProof:      cfg.VerifyProof,
 		providers:        provs,
@@ -407,6 +457,163 @@ func (s *Service) invokeWithRetry(ctx context.Context, req rpc.ModelCallReq, pro
 		}
 	}
 	return nil, lastErr
+}
+
+// TestConnection performs an SR-27 TLS-verified connectivity probe against a model provider
+// without leaking API keys in responses or errors (F-814).
+func (s *Service) TestConnection(ctx context.Context, req rpc.ModelProviderTestReq) (*rpc.ModelProviderTestResp, error) {
+	start := time.Now()
+	providerName := strings.ToLower(strings.TrimSpace(req.Provider))
+	if providerName == "" {
+		return nil, fmt.Errorf("%w: provider is required", ErrProviderBadRequest)
+	}
+	if providerName == ProviderLocalMock {
+		return &rpc.ModelProviderTestResp{
+			OK:          true,
+			TLSVerified: true,
+			StatusCode:  http.StatusOK,
+			LatencyMs:   time.Since(start).Milliseconds(),
+		}, nil
+	}
+	if providerName != ProviderOpenAICompat && providerName != ProviderAnthropicCompat {
+		return nil, fmt.Errorf("%w: %q", ErrProviderUnknown, req.Provider)
+	}
+
+	targetHost, err := resolveProviderHost(providerName, req.EndpointURL, s.ssrfBlocker, s.allowInsecureURL)
+	if err != nil {
+		return &rpc.ModelProviderTestResp{
+			OK:           false,
+			TLSVerified:  false,
+			LatencyMs:    time.Since(start).Milliseconds(),
+			ErrorSummary: err.Error(),
+		}, nil
+	}
+
+	var apiKey []byte
+	if strings.TrimSpace(req.SecretID) != "" {
+		if s.keys == nil {
+			return nil, fmt.Errorf("%w: keys client unavailable", ErrSecretReleaseFailed)
+		}
+		secResp, err := s.keys.ReleaseSecret(ctx, rpc.ReleaseSecretReq{
+			WorkspaceID: req.WorkspaceID,
+			SecretID:    req.SecretID,
+			TargetHost:  targetHost,
+			Purpose:     "model_caller",
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrSecretReleaseFailed, err)
+		}
+		apiKey = []byte(secResp.SecretValue)
+		defer clear(apiKey)
+	}
+
+	testCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var endpoint string
+	var bodyBytes []byte
+	headers := map[string]string{"Content-Type": "application/json"}
+
+	switch providerName {
+	case ProviderOpenAICompat:
+		endpoint = normalizeEndpoint(req.EndpointURL, DefaultOpenAIEndpoint, "/v1/chat/completions")
+		u, uErr := url.Parse(endpoint)
+		if uErr != nil || u.Hostname() == "" || (!s.allowInsecureURL && u.Scheme != "https") {
+			return &rpc.ModelProviderTestResp{OK: false, TLSVerified: false, LatencyMs: time.Since(start).Milliseconds(), ErrorSummary: ErrInsecureEndpoint.Error()}, nil
+		}
+		modelName := defaultModelName(req.Model, "gpt-4o-mini")
+		bodyBytes, _ = json.Marshal(map[string]any{
+			"model":      modelName,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+			"max_tokens": 1,
+		})
+		if len(apiKey) > 0 {
+			headers["Authorization"] = "Bearer " + string(apiKey)
+		}
+	case ProviderAnthropicCompat:
+		endpoint = normalizeEndpoint(req.EndpointURL, DefaultAnthropicEndpoint, "/v1/messages")
+		u, uErr := url.Parse(endpoint)
+		if uErr != nil || u.Hostname() == "" || (!s.allowInsecureURL && u.Scheme != "https") {
+			return &rpc.ModelProviderTestResp{OK: false, TLSVerified: false, LatencyMs: time.Since(start).Milliseconds(), ErrorSummary: ErrInsecureEndpoint.Error()}, nil
+		}
+		modelName := defaultModelName(req.Model, "claude-sonnet-4-20250514")
+		bodyBytes, _ = json.Marshal(map[string]any{
+			"model":      modelName,
+			"max_tokens": 1,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+		})
+		headers["anthropic-version"] = DefaultAnthropicVersion
+		if len(apiKey) > 0 {
+			headers["x-api-key"] = string(apiKey)
+		}
+	}
+
+	httpReq, err := http.NewRequestWithContext(testCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
+	}
+
+	client := s.httpClient
+	if client == nil {
+		if s.allowInsecureURL {
+			client = defaultInsecureHTTPClient(15 * time.Second)
+		} else {
+			blocker := s.ssrfBlocker
+			if blocker == nil {
+				blocker = ssrf.NewBlocker(ssrf.Config{})
+			}
+			normHost, allowlist, vErr := validateEndpointSSRF(endpoint, blocker)
+			if vErr != nil {
+				return &rpc.ModelProviderTestResp{
+					OK:           false,
+					TLSVerified:  false,
+					LatencyMs:    time.Since(start).Milliseconds(),
+					ErrorSummary: vErr.Error(),
+				}, nil
+			}
+			client = blocker.NewHTTPClient(allowlist, ssrf.ClientOptions{
+				Timeout:         15 * time.Second,
+				SecretBoundHost: normHost,
+			})
+		}
+	}
+	httpResp, err := client.Do(httpReq)
+	if err != nil {
+		safeErr := sanitizeSecretFromError(err, apiKey)
+		lower := strings.ToLower(safeErr.Error())
+		tlsOK := !strings.Contains(lower, "x509") && !strings.Contains(lower, "tls") && !strings.Contains(lower, "certificate")
+		return &rpc.ModelProviderTestResp{
+			OK:           false,
+			TLSVerified:  tlsOK,
+			LatencyMs:    time.Since(start).Milliseconds(),
+			ErrorSummary: safeErr.Error(),
+		}, nil
+	}
+	defer httpResp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
+	tlsVerified := httpResp.TLS != nil || s.allowInsecureURL
+
+	if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
+		return &rpc.ModelProviderTestResp{
+			OK:          true,
+			TLSVerified: tlsVerified,
+			StatusCode:  httpResp.StatusCode,
+			LatencyMs:   time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	summary := fmt.Sprintf("HTTP %d: %s", httpResp.StatusCode, truncateText(strings.TrimSpace(string(respBody)), 220))
+	summary = sanitizeSecretFromError(errors.New(summary), apiKey).Error()
+	return &rpc.ModelProviderTestResp{
+		OK:           false,
+		TLSVerified:  tlsVerified,
+		StatusCode:   httpResp.StatusCode,
+		LatencyMs:    time.Since(start).Milliseconds(),
+		ErrorSummary: summary,
+	}, nil
 }
 
 func resolveProviderHost(providerName, endpointURL string, blocker *ssrf.Blocker, allowInsecure bool) (string, error) {
