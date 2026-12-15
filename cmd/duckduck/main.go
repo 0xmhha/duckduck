@@ -44,12 +44,14 @@ import (
 	keyssandbox "github.com/0xmhha/duckduck/internal/contracts/keysclient/sandboxd"
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/dal"
 	"github.com/0xmhha/duckduck/internal/roles/core"
 	"github.com/0xmhha/duckduck/internal/roles/egress"
 	"github.com/0xmhha/duckduck/internal/roles/engine"
 	"github.com/0xmhha/duckduck/internal/roles/guard"
 	"github.com/0xmhha/duckduck/internal/roles/keys"
 	"github.com/0xmhha/duckduck/internal/roles/sandboxd"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const versionString = "0.1.0-preview"
@@ -254,6 +256,10 @@ func runSingleRole(args []string) error {
 	socketPath := fs.String("socket", "", "UDS socket path for this role (defaults to /run/duckduck/<role>.sock)")
 	dataDir := fs.String("data-dir", ".duckduck-data", "persistent data directory")
 	pgDataDir := fs.String("pg-data-dir", "", "PostgreSQL data directory (asserted separate from keys/ledger)")
+	pgDSN := fs.String("pg-dsn", "", "PostgreSQL 17+ DSN for Main DB (env: DUCKDUCK_PG_DSN)")
+	pgCredFile := fs.String("pg-cred-file", "", "path to 0600 file containing PostgreSQL Main DB DSN")
+	guardPGDSN := fs.String("guard-pg-dsn", "", "PostgreSQL 17+ DSN for isolated Guard DB (env: DUCKDUCK_GUARD_PG_DSN)")
+	guardPGCredFile := fs.String("guard-pg-cred-file", "", "path to 0600 file containing Guard DB DSN")
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "public HTTP listen address (core role only)")
 	staticDir := fs.String("static-dir", defaultStaticDir(), "SPA static asset directory (core role only)")
 	auditRegistry := fs.String("audit-registry", defaultAuditRegistry(), "path to spec/registries/audit_events.json (core role only)")
@@ -311,10 +317,19 @@ func runSingleRole(args []string) error {
 		return srv.Shutdown(shutCtx)
 
 	case serviceauth.RoleGuard:
+		guardDB, err := openOptionalPG(ctx, *guardPGDSN, *guardPGCredFile, "DUCKDUCK_GUARD_PG_DSN")
+		if err != nil {
+			return fmt.Errorf("guard pg: %w", err)
+		}
+		if guardDB != nil {
+			defer guardDB.Close()
+		}
 		kc := keysguard.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second))
 		srv, err := guard.NewServer(guard.Config{
 			Identity:   id,
 			KeysClient: kc,
+			DB:         guardDB,
+			DataDir:    filepath.Join(*dataDir, "guard"),
 		})
 		if err != nil {
 			return err
@@ -351,6 +366,13 @@ func runSingleRole(args []string) error {
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleEngine:
+		engineDB, err := openOptionalPG(ctx, *pgDSN, *pgCredFile, "DUCKDUCK_PG_DSN")
+		if err != nil {
+			return fmt.Errorf("engine pg: %w", err)
+		}
+		if engineDB != nil {
+			defer engineDB.Close()
+		}
 		srv, err := engine.NewServer(engine.Config{
 			Identity:       id,
 			KeysClient:     keysengine.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
@@ -358,14 +380,24 @@ func runSingleRole(args []string) error {
 			EgressClient:   serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 120*time.Second),
 			SandboxdClient: serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
 			CoreClient:     serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 15*time.Second),
+			DB:             engineDB,
+			DataDir:        filepath.Join(*dataDir, "engine"),
 		})
 		if err != nil {
 			return err
 		}
+		defer srv.Close()
 		log.Printf("[engine] listening on UDS %s", *socketPath)
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
 	case serviceauth.RoleCore:
+		coreDB, err := openOptionalPG(ctx, *pgDSN, *pgCredFile, "DUCKDUCK_PG_DSN")
+		if err != nil {
+			return fmt.Errorf("core pg: %w", err)
+		}
+		if coreDB != nil {
+			defer coreDB.Close()
+		}
 		srv, err := core.NewServer(core.Config{
 			Identity:          id,
 			KeysClient:        keyscore.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
@@ -373,6 +405,7 @@ func runSingleRole(args []string) error {
 			EgressClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second),
 			SandboxdClient:    serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
 			EngineClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEngine, *engineSock, 120*time.Second),
+			DB:                coreDB,
 			DataDir:           filepath.Join(*dataDir, "core"),
 			PGDataDir:         *pgDataDir,
 			StaticDir:         *staticDir,
@@ -420,6 +453,11 @@ func runUp(args []string) error {
 	socketDir := fs.String("socket-dir", "", "directory for UDS sockets (defaults to <data-dir>/sockets)")
 	devAllowRunc := fs.Bool("sandbox-dev-runc", false, "opt-in hardened Docker runc driver for local dev (OD-166)")
 	dockerBin := fs.String("docker-bin", "", "optional custom docker binary path")
+	pgDSN := fs.String("pg-dsn", "", "PostgreSQL 17+ DSN for Main DB core role (env: DUCKDUCK_PG_DSN)")
+	pgCredFile := fs.String("pg-cred-file", "", "path to 0600 file containing Main DB DSN")
+	enginePGDSN := fs.String("engine-pg-dsn", "", "optional separate PostgreSQL DSN for engine role (env: DUCKDUCK_ENGINE_PG_DSN)")
+	guardPGDSN := fs.String("guard-pg-dsn", "", "PostgreSQL 17+ DSN for isolated Guard DB (env: DUCKDUCK_GUARD_PG_DSN)")
+	guardPGCredFile := fs.String("guard-pg-cred-file", "", "path to 0600 file containing Guard DB DSN")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -441,6 +479,31 @@ func runUp(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	coreDB, err := openOptionalPG(ctx, *pgDSN, *pgCredFile, "DUCKDUCK_PG_DSN")
+	if err != nil {
+		return fmt.Errorf("init core pg: %w", err)
+	}
+	if coreDB != nil {
+		defer coreDB.Close()
+	}
+	engineDB, err := openOptionalPG(ctx, *enginePGDSN, "", "DUCKDUCK_ENGINE_PG_DSN")
+	if err != nil {
+		return fmt.Errorf("init engine pg: %w", err)
+	}
+	if engineDB != nil {
+		defer engineDB.Close()
+	} else {
+		engineDB = coreDB
+	}
+	guardDB, err := openOptionalPG(ctx, *guardPGDSN, *guardPGCredFile, "DUCKDUCK_GUARD_PG_DSN")
+	if err != nil {
+		return fmt.Errorf("init guard pg: %w", err)
+	}
+	if guardDB != nil {
+		defer guardDB.Close()
+	}
+
+	pgHandles := upPGHandles{coreDB: coreDB, engineDB: engineDB, guardDB: guardDB}
 	allowRunc := effectiveDevAllowRunc(*devAllowRunc)
 	mode := strings.ToLower(strings.TrimSpace(*transport))
 	switch mode {
@@ -449,12 +512,47 @@ func runUp(args []string) error {
 		if sockDir == "" {
 			sockDir = filepath.Join(absData, "sockets")
 		}
-		return runUpUDS(ctx, kb, absData, sockDir, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin)
+		return runUpUDS(ctx, kb, absData, sockDir, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin, pgHandles)
 	case "inproc":
-		return runUpInProc(ctx, kb, absData, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin)
+		return runUpInProc(ctx, kb, absData, *listenAddr, *staticDir, *auditRegistry, allowRunc, *dockerBin, pgHandles)
 	default:
 		return fmt.Errorf("invalid --transport %q (expected uds or inproc)", *transport)
 	}
+}
+
+type upPGHandles struct {
+	coreDB   *dal.DB
+	engineDB *dal.DB
+	guardDB  *dal.DB
+}
+
+func openOptionalPG(ctx context.Context, dsnFlag, credFileFlag, envName string) (*dal.DB, error) {
+	dsn := strings.TrimSpace(dsnFlag)
+	if dsn == "" && strings.TrimSpace(credFileFlag) != "" {
+		if err := dal.CheckCredFilePermissions(credFileFlag); err != nil {
+			return nil, err
+		}
+		raw, err := os.ReadFile(credFileFlag)
+		if err != nil {
+			return nil, err
+		}
+		dsn = strings.TrimSpace(string(raw))
+	}
+	if dsn == "" && envName != "" {
+		dsn = strings.TrimSpace(os.Getenv(envName))
+	}
+	if dsn == "" {
+		return nil, nil
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return dal.New(pool), nil
 }
 
 func runUpUDS(
@@ -463,6 +561,7 @@ func runUpUDS(
 	dataDir, sockDir, listenAddr, staticDir, auditRegistry string,
 	devAllowRunc bool,
 	dockerBin string,
+	pg upPGHandles,
 ) error {
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return err
@@ -500,6 +599,8 @@ func runUpUDS(
 	guardSrv, err := guard.NewServer(guard.Config{
 		Identity:   guardID,
 		KeysClient: keysguard.New(serviceauth.NewUDSClient(guardID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		DB:         pg.guardDB,
+		DataDir:    filepath.Join(dataDir, "guard"),
 	})
 	if err != nil {
 		return fmt.Errorf("init guard: %w", err)
@@ -526,21 +627,8 @@ func runUpUDS(
 		return fmt.Errorf("init sandboxd: %w", err)
 	}
 
-	engineID := kb.IdentityFor(serviceauth.RoleEngine)
-	engineSrv, err := engine.NewServer(engine.Config{
-		Identity:       engineID,
-		KeysClient:     keysengine.New(serviceauth.NewUDSClient(engineID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
-		GuardClient:    serviceauth.NewUDSClient(engineID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
-		EgressClient:   serviceauth.NewUDSClient(engineID, serviceauth.RoleEgress, sockEgress, 120*time.Second),
-		SandboxdClient: serviceauth.NewUDSClient(engineID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
-		CoreClient:     serviceauth.NewUDSClient(engineID, serviceauth.RoleCore, sockCore, 15*time.Second),
-	})
-	if err != nil {
-		return fmt.Errorf("init engine: %w", err)
-	}
-
 	// Remove stale peer sockets before launching listeners so readiness checks verify fresh binds.
-	for _, stale := range []string{sockGuard, sockEgress, sockSandboxd, sockEngine} {
+	for _, stale := range []string{sockGuard, sockEgress, sockSandboxd, sockEngine, sockCore} {
 		_ = os.Remove(stale)
 	}
 
@@ -559,12 +647,11 @@ func runUpUDS(
 		}()
 	}
 
-	// Start guard, egress, sandboxd, and engine UDS listeners BEFORE initializing core
+	// Start guard, egress, and sandboxd UDS listeners BEFORE initializing core
 	// so marketplace.seedOfficialCatalog passes GP-9 verification cleanly on startup!
 	launch("guard", func() error { return guardSrv.ListenAndServeUDS(subCtx, sockGuard) })
 	launch("egress", func() error { return egressSrv.ListenAndServeUDS(subCtx, sockEgress) })
 	launch("sandboxd", func() error { return sandboxSrv.ListenAndServeUDS(subCtx, sockSandboxd) })
-	launch("engine", func() error { return engineSrv.ListenAndServeUDS(subCtx, sockEngine) })
 
 	if err := waitForUDSSockets(subCtx, errCh, []string{sockGuard, sockEgress, sockSandboxd}, 2*time.Second); err != nil {
 		cancelAll()
@@ -580,6 +667,7 @@ func runUpUDS(
 		EgressClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
 		SandboxdClient:    serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
 		EngineClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
+		DB:                pg.coreDB,
 		DataDir:           filepath.Join(dataDir, "core"),
 		StaticDir:         staticDir,
 		AuditRegistryPath: auditRegistry,
@@ -590,7 +678,49 @@ func runUpUDS(
 		return fmt.Errorf("init core: %w", err)
 	}
 
+	// Start core internal UDS BEFORE initializing engine so F-307 startup recovery can verify
+	// plugin revocations and push expired/stopped/resumed Run updates back to core immediately!
 	launch("core-uds", func() error { return coreSrv.ServeInternalUDS(sockCore) })
+	if err := waitForUDSSockets(subCtx, errCh, []string{sockCore}, 2*time.Second); err != nil {
+		cancelAll()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = coreSrv.Close(shutCtx)
+		wg.Wait()
+		return fmt.Errorf("wait for core UDS listener: %w", err)
+	}
+
+	engineID := kb.IdentityFor(serviceauth.RoleEngine)
+	engineSrv, err := engine.NewServer(engine.Config{
+		Identity:       engineID,
+		KeysClient:     keysengine.New(serviceauth.NewUDSClient(engineID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardClient:    serviceauth.NewUDSClient(engineID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		EgressClient:   serviceauth.NewUDSClient(engineID, serviceauth.RoleEgress, sockEgress, 120*time.Second),
+		SandboxdClient: serviceauth.NewUDSClient(engineID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
+		CoreClient:     serviceauth.NewUDSClient(engineID, serviceauth.RoleCore, sockCore, 15*time.Second),
+		DB:             pg.engineDB,
+		DataDir:        filepath.Join(dataDir, "engine"),
+	})
+	if err != nil {
+		cancelAll()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = coreSrv.Close(shutCtx)
+		wg.Wait()
+		return fmt.Errorf("init engine: %w", err)
+	}
+	defer engineSrv.Close()
+
+	launch("engine", func() error { return engineSrv.ListenAndServeUDS(subCtx, sockEngine) })
+	if err := waitForUDSSockets(subCtx, errCh, []string{sockEngine}, 2*time.Second); err != nil {
+		cancelAll()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = coreSrv.Close(shutCtx)
+		wg.Wait()
+		return fmt.Errorf("wait for engine UDS listener: %w", err)
+	}
+
 	launch("core-http", func() error { return coreSrv.ListenAndServe(listenAddr) })
 
 	log.Printf("DuckDuck %s ready on http://%s (6 F-828 roles over UDS in %s, sandbox=%s)",
@@ -619,6 +749,7 @@ func runUpInProc(
 	dataDir, listenAddr, staticDir, auditRegistry string,
 	devAllowRunc bool,
 	dockerBin string,
+	pg upPGHandles,
 ) error {
 	coreRT := &handlerRoundTripper{}
 
@@ -639,6 +770,8 @@ func runUpInProc(
 	guardSrv, err := guard.NewServer(guard.Config{
 		Identity:   guardID,
 		KeysClient: keysguard.New(serviceauth.NewInProcessClient(guardID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		DB:         pg.guardDB,
+		DataDir:    filepath.Join(dataDir, "guard"),
 	})
 	if err != nil {
 		return fmt.Errorf("init guard: %w", err)
@@ -676,10 +809,13 @@ func runUpInProc(
 		EgressClient:   serviceauth.NewInProcessClient(engineID, serviceauth.RoleEgress, "http://egress.local", egressRT, 120*time.Second),
 		SandboxdClient: serviceauth.NewInProcessClient(engineID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
 		CoreClient:     serviceauth.NewInProcessClient(engineID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
+		DB:             pg.engineDB,
+		DataDir:        filepath.Join(dataDir, "engine"),
 	})
 	if err != nil {
 		return fmt.Errorf("init engine: %w", err)
 	}
+	defer engineSrv.Close()
 	engineRT := &handlerRoundTripper{handler: engineSrv.Handler()}
 
 	coreID := kb.IdentityFor(serviceauth.RoleCore)
@@ -690,6 +826,7 @@ func runUpInProc(
 		EgressClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
 		SandboxdClient:    serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
 		EngineClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 120*time.Second),
+		DB:                pg.coreDB,
 		DataDir:           filepath.Join(dataDir, "core"),
 		StaticDir:         staticDir,
 		AuditRegistryPath: auditRegistry,

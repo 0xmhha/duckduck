@@ -28,6 +28,7 @@ import (
 	keysengine "github.com/0xmhha/duckduck/internal/contracts/keysclient/engine"
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/dal"
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/approval"
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/assembler"
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/ctxpack"
@@ -79,10 +80,12 @@ const (
 	StatusStopped         = "stopped"
 	StatusExpired         = "expired"
 
-	DefaultMaxThinkIterations = 8
-	DefaultApprovalTTL        = 15 * time.Minute
-	DefaultBlockChoiceTTL     = 1 * time.Hour
-	cleanupTimeout            = 5 * time.Second
+	DefaultMaxThinkIterations        = 8
+	DefaultApprovalTTL               = 15 * time.Minute
+	DefaultBlockChoiceTTL            = 1 * time.Hour
+	DefaultMaxConcurrentRunsPerAgent = 3
+	DefaultQueueWaitTTL              = 30 * time.Minute
+	cleanupTimeout                   = 5 * time.Second
 )
 
 var (
@@ -138,19 +141,26 @@ type RunStatusReq struct {
 
 // Config configures the isolated engine HTTP-over-UDS server and its peer clients.
 type Config struct {
-	Identity           *serviceauth.Identity
-	KeysClient         *keysengine.Client
-	GuardClient        *serviceauth.UDSClient
-	EgressClient       *serviceauth.UDSClient
-	SandboxdClient     *serviceauth.UDSClient
-	CoreClient         *serviceauth.UDSClient
-	MaxThinkIterations int
-	CharBudget         int
-	ApprovalTTL        time.Duration
-	BlockChoiceTTL     time.Duration
-	PluginCacheTTL     time.Duration
-	CustomProofVerify  pluginhost.ProofVerifyFunc
-	Now                func() time.Time
+	Identity                  *serviceauth.Identity
+	KeysClient                *keysengine.Client
+	GuardClient               *serviceauth.UDSClient
+	EgressClient              *serviceauth.UDSClient
+	SandboxdClient            *serviceauth.UDSClient
+	CoreClient                *serviceauth.UDSClient
+	DB                        *dal.DB
+	DataDir                   string
+	InstanceID                string
+	MaxThinkIterations        int
+	MaxConcurrentRunsPerAgent int
+	QueueWaitTTL              time.Duration
+	CharBudget                int
+	ApprovalTTL               time.Duration
+	BlockChoiceTTL            time.Duration
+	PluginCacheTTL            time.Duration
+	RequireAuditOnTransition  bool
+	FailCheckpointForTest     func() error
+	CustomProofVerify         pluginhost.ProofVerifyFunc
+	Now                       func() time.Time
 }
 
 type activeRunHandle struct {
@@ -182,23 +192,31 @@ type runState struct {
 	isTestRun          bool
 	provenance         manifest.Provenance
 	sanitizedUserInput string
-	spec               *rpc.AgentRuntimeSpec
-	status            string
-	responseText      string
-	steps             []rpc.StepRecord
-	stepSeq           int
-	pendingApproval   *rpc.PendingApproval
-	guardBlocks       int
-	startedAt         time.Time
-	finishedAt        time.Time
-	promptTokens      int
-	outputTokens      int
-	externalReadMark  bool
-	sensitiveReadMark bool
-	memoryCandidates  []string
-	sandboxUsed       bool
-	runKeyCreated     bool
-	cleanedUp         bool
+	spec                   *rpc.AgentRuntimeSpec
+	wakeupPolicy           *approval.PolicyRuleSet
+	policyWakeupVerdict    string
+	pendingLivePolicy      *approval.PolicyRuleSet
+	status                 string
+	terminationReason      string
+	priorApprovalStatus    string
+	responseText           string
+	steps                  []rpc.StepRecord
+	transitions            []RunTransition
+	invalidTransitionCount int
+	stepSeq                int
+	pendingApproval        *rpc.PendingApproval
+	guardBlocks            int
+	startedAt              time.Time
+	finishedAt             time.Time
+	promptTokens           int
+	outputTokens           int
+	externalReadMark       bool
+	sensitiveReadMark      bool
+	memoryCandidates       []string
+	sandboxUsed            bool
+	runKeyCreated          bool
+	cleanedUp              bool
+	leaseGeneration        int64
 
 	// Checkpoint state for paused runs (waiting_approval / blocked, QA-06).
 	messages          []rpc.ChatMessage
@@ -220,22 +238,35 @@ type Server struct {
 	egress     *serviceauth.UDSClient
 	sandboxd   *serviceauth.UDSClient
 	core       *serviceauth.UDSClient
+	db         *dal.DB
+	dataDir    string
+	instanceID string
+	localDEK   []byte
 	pluginHost *pluginhost.Host
 	grants     *approval.GrantStore
 
-	maxIter        int
-	charBudget     int
-	approvalTTL    time.Duration
-	blockChoiceTTL time.Duration
-	nowFn          func() time.Time
+	maxIter                  int
+	maxConcurrentPerAgent    int
+	queueWaitTTL             time.Duration
+	charBudget               int
+	approvalTTL              time.Duration
+	blockChoiceTTL           time.Duration
+	requireAuditOnTransition bool
+	failCheckpointForTest    func() error
+	nowFn                    func() time.Time
 
-	mu            sync.RWMutex
-	pausedAgents  map[string]string
-	activeCancels map[string]*activeRunHandle
-	runs          map[string]*runState
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+
+	mu              sync.RWMutex
+	pausedAgents    map[string]string
+	activeCancels   map[string]*activeRunHandle
+	runs            map[string]*runState
+	agentSemaphores map[string]chan struct{}
 }
 
-// NewServer constructs a configured engine Server.
+// NewServer constructs a configured engine Server, restores persisted grants/pauses,
+// and recovers any non-terminal Run checkpoints (F-307, F-312).
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.Identity == nil {
 		return nil, fmt.Errorf("%w: Identity is required", ErrInvalidRequest)
@@ -243,6 +274,14 @@ func NewServer(cfg Config) (*Server, error) {
 	maxIter := cfg.MaxThinkIterations
 	if maxIter <= 0 {
 		maxIter = DefaultMaxThinkIterations
+	}
+	maxConc := cfg.MaxConcurrentRunsPerAgent
+	if maxConc <= 0 {
+		maxConc = DefaultMaxConcurrentRunsPerAgent
+	}
+	queueTTL := cfg.QueueWaitTTL
+	if queueTTL <= 0 {
+		queueTTL = DefaultQueueWaitTTL
 	}
 	charBudget := cfg.CharBudget
 	if charBudget <= 0 {
@@ -260,6 +299,15 @@ func NewServer(cfg Config) (*Server, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	instID := strings.TrimSpace(cfg.InstanceID)
+	if instID == "" {
+		instID = "engine-" + randomID()
+	}
+
+	localDEK, err := loadOrCreateEngineLocalKey(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("engine: init local state key: %w", err)
+	}
 
 	ph := pluginhost.New(pluginhost.Config{
 		EgressClient:    cfg.EgressClient,
@@ -271,24 +319,54 @@ func NewServer(cfg Config) (*Server, error) {
 		CustomProofFunc: cfg.CustomProofVerify,
 	})
 
-	return &Server{
-		id:             cfg.Identity,
-		keys:           cfg.KeysClient,
-		guard:          cfg.GuardClient,
-		egress:         cfg.EgressClient,
-		sandboxd:       cfg.SandboxdClient,
-		core:           cfg.CoreClient,
-		pluginHost:     ph,
-		grants:         approval.NewGrantStore(),
-		maxIter:        maxIter,
-		charBudget:     charBudget,
-		approvalTTL:    approvalTTL,
-		blockChoiceTTL: blockTTL,
-		nowFn:          nowFn,
-		pausedAgents:   make(map[string]string),
-		activeCancels:  make(map[string]*activeRunHandle),
-		runs:           make(map[string]*runState),
-	}, nil
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	srv := &Server{
+		id:                       cfg.Identity,
+		keys:                     cfg.KeysClient,
+		guard:                    cfg.GuardClient,
+		egress:                   cfg.EgressClient,
+		sandboxd:                 cfg.SandboxdClient,
+		core:                     cfg.CoreClient,
+		db:                       cfg.DB,
+		dataDir:                  cfg.DataDir,
+		instanceID:               instID,
+		localDEK:                 localDEK,
+		pluginHost:               ph,
+		grants:                   approval.NewGrantStore(),
+		maxIter:                  maxIter,
+		maxConcurrentPerAgent:    maxConc,
+		queueWaitTTL:             queueTTL,
+		charBudget:               charBudget,
+		approvalTTL:              approvalTTL,
+		blockChoiceTTL:           blockTTL,
+		requireAuditOnTransition: cfg.RequireAuditOnTransition,
+		failCheckpointForTest:    cfg.FailCheckpointForTest,
+		nowFn:                    nowFn,
+		bgCtx:                    bgCtx,
+		bgCancel:                 bgCancel,
+		pausedAgents:             make(map[string]string),
+		activeCancels:            make(map[string]*activeRunHandle),
+		runs:                     make(map[string]*runState),
+		agentSemaphores:          make(map[string]chan struct{}),
+	}
+
+	if err := srv.loadEngineMeta(); err != nil {
+		bgCancel()
+		return nil, err
+	}
+	if _, err := srv.RecoverOnStartup(bgCtx); err != nil {
+		bgCancel()
+		return nil, err
+	}
+	return srv, nil
+}
+
+// Close cancels the engine's detached lifecycle context cleanly on shutdown.
+func (s *Server) Close() {
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
 }
 
 // GrantStore returns the engine's approval grant store (site_until, this_run, approved_recipients).
@@ -305,12 +383,13 @@ func (s *Server) InvalidatePluginCache(pluginID string) {
 // An empty agentID (or "*") lifts a workspace-wide emergency-stop pause.
 func (s *Server) LiftAgentPause(workspaceID, agentID string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if agentID == "" || agentID == "*" {
 		delete(s.pausedAgents, pauseKey(workspaceID, "*"))
-		return
+	} else {
+		delete(s.pausedAgents, pauseKey(workspaceID, agentID))
 	}
-	delete(s.pausedAgents, pauseKey(workspaceID, agentID))
+	s.mu.Unlock()
+	_ = s.persistEngineMeta()
 }
 
 // Handler returns the HTTP handler exposing all F-828 authenticated engine routes.
@@ -348,11 +427,13 @@ func (s *Server) ListenAndServeUDS(ctx context.Context, socketPath string) error
 	}()
 	select {
 	case <-ctx.Done():
+		s.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		return <-errCh
 	case err := <-errCh:
+		s.Close()
 		return err
 	}
 }
@@ -683,15 +764,16 @@ func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*
 		stopped++
 	}
 
-	// Step 3: Transition any waiting_approval / blocked runs to stopped & release their Run keys.
+	// Step 3: Transition any waiting_approval / waiting_takeover / blocked / queued runs to stopped & release their Run keys.
 	for _, st := range pausedToStop {
 		st.mu.Lock()
-		isWaiting := st.status == StatusWaitingApproval || st.status == StatusBlocked || st.status == StatusQueued
+		isWaiting := st.status == StatusWaitingApproval || st.status == StatusWaitingTakeover || st.status == StatusBlocked || st.status == StatusQueued
 		if isWaiting {
 			st.status = StatusStopped
+			st.terminationReason = "emergency_stop"
 			st.finishedAt = now
 			st.responseText = "긴급 정지 요청으로 실행이 중단되었어요."
-			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
+			if st.pendingApproval != nil && (st.pendingApproval.Status == "pending" || st.pendingApproval.Status == "open") {
 				st.pendingApproval.Status = "cancelled"
 			}
 			st.appendStepLocked("record", "skipped", "stopped by emergency stop: "+reason, "", false, now, now)
@@ -702,6 +784,8 @@ func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*
 			s.cleanupTerminalRun(st)
 		}
 	}
+
+	_ = s.persistEngineMeta()
 
 	// Best-effort audit record (must not block emergency stop responsiveness).
 	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
@@ -719,7 +803,7 @@ func (s *Server) EmergencyStop(ctx context.Context, req rpc.EmergencyStopReq) (*
 	}, nil
 }
 
-// TriggerRun executes the full 9-stage DuckDuck Flow:
+// TriggerRun executes the full 9-stage DuckDuck Flow detached from caller HTTP cancellation (F-307):
 // Trigger -> Intake Guard (GP-1) -> Context (GP-2) -> Think (GP-3) ->
 // Action Guard (GP-4) -> Act (GP-5/Sandbox) -> Result (GP-6) -> Respond (GP-7) -> Record (GP-8).
 func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.TriggerRunResp, error) {
@@ -731,7 +815,10 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	}
 
 	now := s.nowFn()
-	runID := "run_" + randomID()
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		runID = newUUID()
+	}
 	triggerKind := strings.TrimSpace(req.TriggerKind)
 	if triggerKind == "" {
 		triggerKind = "user_request"
@@ -754,20 +841,64 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		isTestRun:        req.IsTestRun,
 		provenance:       prov,
 		spec:             req.AgentSnapshot,
-		status:           StatusRunning,
+		status:           "",
 		startedAt:        now,
 		externalReadMark: prov == manifest.ProvenanceExternal,
+		leaseGeneration:  1,
 	}
+
+	// F-306 / F-307: Transition "" -> queued and persist initial checkpoint BEFORE registering!
+	st.mu.Lock()
+	if err := s.transitionRunLocked(s.bgCtx, st, StatusQueued, "trigger_accepted", "platform"); err != nil {
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	st.mu.Unlock()
 
 	s.mu.Lock()
 	s.runs[runID] = st
 	s.mu.Unlock()
 
-	runCtx, cancel := context.WithCancel(ctx)
-	s.registerActiveRun(runID, req.WorkspaceID, req.AgentID, cancel)
+	type runOutcome struct {
+		resp *rpc.TriggerRunResp
+		err  error
+	}
+	doneCh := make(chan runOutcome, 1)
+
+	// CRITICAL F-307 INVARIANT: Run execution context is derived from engine-owned s.bgCtx,
+	// NEVER from HTTP request ctx, so client disconnect or closing the browser NEVER cancels the Run!
+	go func() {
+		resp, err := s.executeRunDetached(st, req)
+		if req.Async {
+			s.notifyCoreRunUpdate(st)
+		}
+		doneCh <- runOutcome{resp: resp, err: err}
+	}()
+
+	if req.Async {
+		return s.snapshot(st), nil
+	}
+
+	select {
+	case out := <-doneCh:
+		return out.resp, out.err
+	case <-ctx.Done():
+		// Caller disconnected while detached Run continues running in background (F-307 MUST NOT 4)!
+		// Notify core once the detached Run finishes so UI/chat history stay up-to-date.
+		go func() {
+			<-doneCh
+			s.notifyCoreRunUpdate(st)
+		}()
+		return s.snapshot(st), nil
+	}
+}
+
+func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.TriggerRunResp, error) {
+	runCtx, cancel := context.WithCancel(s.bgCtx)
+	s.registerActiveRun(st.runID, st.workspaceID, st.agentID, cancel)
 	defer func() {
 		cancel()
-		s.unregisterActiveRun(runID)
+		s.unregisterActiveRun(st.runID)
 		st.mu.Lock()
 		term := isTerminalStatus(st.status)
 		if term && st.finishedAt.IsZero() {
@@ -776,8 +907,57 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		st.mu.Unlock()
 		if term {
 			s.cleanupTerminalRun(st)
+		} else {
+			st.mu.Lock()
+			_ = s.persistCheckpointLocked(s.bgCtx, st)
+			st.mu.Unlock()
 		}
 	}()
+
+	// F-305 MUST 5: Per-agent concurrency cap (default 3); excess runs wait in `queued` up to 30m.
+	sem := s.agentSemaphore(st.workspaceID, st.agentID)
+	waitTimer := time.NewTimer(s.queueWaitTTL)
+	select {
+	case sem <- struct{}{}:
+		waitTimer.Stop()
+		defer func() { <-sem }()
+	case <-waitTimer.C:
+		st.mu.Lock()
+		_ = s.transitionRunLocked(runCtx, st, StatusExpired, "queue_wait_expired", "limit")
+		st.terminationReason = "queue_wait_expired"
+		st.responseText = "실행 대기열에서 30분 이상 기다려 실행이 만료되었어요."
+		st.appendStepLocked("trigger", StepSkipped, "run expired waiting in agent concurrency queue (F-305/F-306)", "", false, s.nowFn(), s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), nil
+	case <-runCtx.Done():
+		st.mu.Lock()
+		_ = s.transitionRunLocked(s.bgCtx, st, StatusStopped, "cancelled_while_queued", "user")
+		st.terminationReason = "cancelled_while_queued"
+		st.mu.Unlock()
+		return s.snapshot(st), runCtx.Err()
+	}
+
+	// F-305 MUST 9 / TC-305-14: Re-check agent pause state right before queued -> running!
+	if s.isAgentPaused(st.workspaceID, st.agentID) {
+		st.mu.Lock()
+		_ = s.transitionRunLocked(runCtx, st, StatusStopped, "agent_paused_while_queued", "platform")
+		st.terminationReason = "agent_paused_while_queued"
+		st.responseText = "대기 중 에이전트가 일시 정지되어 실행을 시작하지 않고 멈췄어요."
+		st.appendStepLocked("trigger", StepSkipped, "agent paused before queued run started (TC-305-14)", "", false, s.nowFn(), s.nowFn())
+		st.mu.Unlock()
+		return s.snapshot(st), ErrAgentPaused
+	}
+
+	st.mu.Lock()
+	if err := s.transitionRunLocked(runCtx, st, StatusRunning, "slot_acquired", "engine"); err != nil {
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
+	st.mu.Unlock()
+
+	runID := st.runID
+	triggerKind := st.triggerKind
+	prov := st.provenance
 
 	// --- Stage 1: Trigger (CP-20) ---
 	stage1Start := s.nowFn()
@@ -786,7 +966,8 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		eff := approval.EffectiveAutonomy(req.AgentSnapshot.AutonomyLevel, req.AgentSnapshot.WorkspaceCap, req.AgentSnapshot.AutonomyLevel)
 		if eff == manifest.AutonomyL0 {
 			st.mu.Lock()
-			st.status = StatusStopped
+			_ = s.transitionRunLocked(runCtx, st, StatusStopped, "autonomy_l0_automated_trigger", "platform")
+			st.terminationReason = "autonomy_l0"
 			st.responseText = "현재 자율 수준이 L0(수동 전용)으로 설정되어 있어 자동 트리거 실행을 멈췄어요."
 			st.appendStepLocked("trigger", "skipped", "automated trigger rejected at L0 autonomy (OD-07)", "", false, stage1Start, s.nowFn())
 			st.mu.Unlock()
@@ -797,14 +978,14 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	// Create ephemeral Run Key via keys role (OD-156: engine never unwraps Run keys!).
 	if s.keys == nil {
 		st.mu.Lock()
-		st.status = StatusFailed
+		_ = s.transitionRunLocked(runCtx, st, StatusFailed, "keys_unavailable", "platform")
 		st.appendStepLocked("trigger", "failed", "keys client unavailable", "", false, stage1Start, s.nowFn())
 		st.mu.Unlock()
 		return s.snapshot(st), ErrKeysUnavailable
 	}
 	if _, err := s.keys.CreateRunKey(runCtx, runID); err != nil {
 		st.mu.Lock()
-		st.status = statusForError(err)
+		_ = s.transitionRunLocked(runCtx, st, statusForError(err), "run_key_create_failed", "platform")
 		st.appendStepLocked("trigger", "failed", "create run key failed: "+err.Error(), "", false, stage1Start, s.nowFn())
 		st.mu.Unlock()
 		return s.snapshot(st), fmt.Errorf("%w: %v", ErrKeysUnavailable, err)
@@ -833,7 +1014,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	})
 	if err != nil {
 		st.mu.Lock()
-		st.status = statusForError(err)
+		_ = s.transitionRunLocked(runCtx, st, statusForError(err), "gp1_guard_error", "platform")
 		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "failed", "guard GP-1 failed (fail-closed): "+err.Error(), "", false, stage2Start, s.nowFn())
 		st.mu.Unlock()
 		return s.snapshot(st), err
@@ -841,7 +1022,8 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	if gp1Resp.Verdict == rpc.VerdictBlock {
 		st.mu.Lock()
 		st.guardBlocks++
-		st.status = StatusStopped
+		_ = s.transitionRunLocked(runCtx, st, StatusStopped, "gp1_blocked", "platform")
+		st.terminationReason = "gp1_blocked"
 		st.responseText = "입력 내용에서 보안 규칙 위반이 감지되어 실행을 차단했어요. 민감정보나 위험한 지시를 제거한 뒤 다시 시도해 주세요."
 		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "blocked", "intake blocked by GP-1", gp1Resp.Verdict, false, stage2Start, s.nowFn())
 		st.mu.Unlock()
@@ -882,7 +1064,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	})
 	if err != nil {
 		st.mu.Lock()
-		st.status = statusForError(err)
+		_ = s.transitionRunLocked(runCtx, st, statusForError(err), "gp2_context_error", "platform")
 		st.appendStepWithIDLocked(ctxStepID, "context", "failed", "context GP-2 packing failed (fail-closed): "+err.Error(), "", false, stage3Start, s.nowFn())
 		st.mu.Unlock()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -902,13 +1084,15 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 	st.appendStepWithIDLocked(ctxStepID, "context", "succeeded", fmt.Sprintf("packed %d snippets (%d chars)", len(packed.Snippets), packed.TotalChars), rpc.VerdictAllow, false, stage3Start, s.nowFn())
 	// Assemble deterministic 7-layer instruction hierarchy (CP-19, OD-09).
 	st.messages = assembler.Assemble(req.AgentSnapshot, sanitizedInput, prov, packed.Snippets)
+	_ = s.persistCheckpointLocked(runCtx, st)
 	st.mu.Unlock()
 
 	// --- Stages 4..9: Think -> Action Guard -> Act -> Result -> Respond -> Record ---
 	return s.executeThinkLoop(runCtx, st)
 }
 
-// ResumeRun resumes a paused Run in waiting_approval or blocked status (QA-06, QA-20, OD-43, OD-152).
+// ResumeRun resumes a paused Run in waiting_approval or blocked status (QA-06, QA-20, OD-43, OD-129, OD-152).
+// Execution is detached from HTTP cancellation so client disconnect cannot abort an approved action (F-307).
 func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.TriggerRunResp, error) {
 	if req.WorkspaceID == "" || req.RunID == "" || req.ApprovalID == "" {
 		return nil, fmt.Errorf("%w: workspace_id, run_id, and approval_id are required", ErrInvalidRequest)
@@ -925,10 +1109,11 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 	if s.isAgentPaused(st.workspaceID, st.agentID) {
 		st.mu.Lock()
 		if !isTerminalStatus(st.status) {
-			st.status = StatusStopped
+			_ = s.transitionRunLocked(s.bgCtx, st, StatusStopped, "agent_paused", "platform")
+			st.terminationReason = "agent_paused"
 			st.finishedAt = s.nowFn()
 			st.responseText = "긴급 정지로 에이전트가 일시 정지되어 대기 중이던 작업을 중단했어요."
-			if st.pendingApproval != nil && st.pendingApproval.Status == "pending" {
+			if st.pendingApproval != nil && (st.pendingApproval.Status == "pending" || st.pendingApproval.Status == "open") {
 				st.pendingApproval.Status = "cancelled"
 			}
 		}
@@ -937,7 +1122,30 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 		return s.snapshot(st), ErrAgentPaused
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	type resumeOutcome struct {
+		resp *rpc.TriggerRunResp
+		err  error
+	}
+	doneCh := make(chan resumeOutcome, 1)
+	go func() {
+		resp, err := s.executeResumeDetached(st, req)
+		doneCh <- resumeOutcome{resp: resp, err: err}
+	}()
+
+	select {
+	case out := <-doneCh:
+		return out.resp, out.err
+	case <-ctx.Done():
+		go func() {
+			<-doneCh
+			s.notifyCoreRunUpdate(st)
+		}()
+		return s.snapshot(st), nil
+	}
+}
+
+func (s *Server) executeResumeDetached(st *runState, req rpc.ResumeRunReq) (*rpc.TriggerRunResp, error) {
+	runCtx, cancel := context.WithCancel(s.bgCtx)
 	s.registerActiveRun(st.runID, st.workspaceID, st.agentID, cancel)
 	defer func() {
 		cancel()
@@ -950,6 +1158,10 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 		st.mu.Unlock()
 		if term {
 			s.cleanupTerminalRun(st)
+		} else {
+			st.mu.Lock()
+			_ = s.persistCheckpointLocked(s.bgCtx, st)
+			st.mu.Unlock()
 		}
 	}()
 
@@ -957,6 +1169,7 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 	decision := strings.ToLower(strings.TrimSpace(req.Decision))
 
 	st.mu.Lock()
+	st.priorApprovalStatus = ""
 	if st.status != StatusWaitingApproval && st.status != StatusBlocked {
 		st.mu.Unlock()
 		return s.snapshot(st), ErrRunNotPaused
@@ -968,19 +1181,32 @@ func (s *Server) ResumeRun(ctx context.Context, req rpc.ResumeRunReq) (*rpc.Trig
 	}
 	if !pending.ExpiresAt.IsZero() && now.After(pending.ExpiresAt) {
 		pending.Status = "expired"
-		st.status = StatusExpired
+		st.priorApprovalStatus = "expired"
+		_ = s.transitionRunLocked(runCtx, st, StatusExpired, "approval_expired", "limit")
+		st.terminationReason = "approval_expired"
 		st.responseText = "승인 대기 시간이 만료되어 실행을 종료했어요. 필요하시면 다시 요청해 주세요."
-		st.appendStepLocked("action_guard", "skipped", "pending approval/choice expired", "", false, now, now)
+		st.appendStepLocked("action_guard", StepSkipped, "pending approval/choice expired", "", false, now, now)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
 
 	// Reject or cancel stops the run cleanly.
 	if decision == "reject" || decision == "cancel" {
-		pending.Status = "rejected"
-		st.status = StatusStopped
+		if decision == "cancel" {
+			pending.Status = "cancelled"
+			st.priorApprovalStatus = "cancelled"
+		} else {
+			pending.Status = "rejected"
+			st.priorApprovalStatus = "rejected"
+		}
+		reasonCode := "user_rejected"
+		if pending.Kind == "policy_changed_approval" {
+			reasonCode = "policy_changed"
+		}
+		_ = s.transitionRunLocked(runCtx, st, StatusStopped, reasonCode, "user")
+		st.terminationReason = reasonCode
 		st.responseText = "사용자 요청으로 대기 중이던 작업을 취소했어요."
-		st.appendStepLocked("action_guard", "skipped", "user rejected or cancelled pending action", "", false, now, now)
+		st.appendStepLocked("action_guard", StepSkipped, "user rejected or cancelled pending action", "", false, now, now)
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
@@ -1028,13 +1254,11 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		return s.snapshot(st), fmt.Errorf("%w: scope %q not in %v", approval.ErrDisallowedScope, scope, pending.AllowedScopes)
 	}
 
-	// Canonical SHA-256 ArgsHash verification (OD-43, QA-20).
+	// Canonical SHA-256 ArgsHash verification (OD-43, QA-20, AC-313-13).
 	if decision == "approve" {
 		// Verify both stored call args and pending approval snapshot args have NOT been mutated.
 		if !approval.VerifyArgsHash(pending.ArgsHash, tc.Arguments) || !approval.VerifyArgsHash(pending.ArgsHash, pending.ParsedArgs) {
-			pending.Status = "rejected"
-			st.status = StatusStopped
-			st.appendStepLocked("action_guard", "failed", "argument hash mismatch before execution (QA-20)", "", false, s.nowFn(), s.nowFn())
+			s.reissueOnArgsMismatchLocked(st, pending, tc, block, dest, actionKind)
 			st.mu.Unlock()
 			return s.snapshot(st), approval.ErrArgsHashMismatch
 		}
@@ -1042,9 +1266,7 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		if strings.TrimSpace(req.EditedText) != "" {
 			var supplied map[string]any
 			if err := json.Unmarshal([]byte(req.EditedText), &supplied); err != nil || !approval.VerifyArgsHash(pending.ArgsHash, supplied) {
-				pending.Status = "rejected"
-				st.status = StatusStopped
-				st.appendStepLocked("action_guard", "failed", "tampered arguments rejected before execution (QA-20)", "", false, s.nowFn(), s.nowFn())
+				s.reissueOnArgsMismatchLocked(st, pending, tc, block, dest, actionKind)
 				st.mu.Unlock()
 				return s.snapshot(st), approval.ErrArgsHashMismatch
 			}
@@ -1062,8 +1284,87 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		pending.ArgsHash = approval.ArgsHash(editedArgs)
 	}
 
+	// F-307 / F-313 (OD-129, OD-137, OD-139): Compare pinned Policy vs current live Policy on wakeup!
+	if pending.Kind == "policy_changed_approval" {
+		// User explicitly chose to continue after an incomparable Policy change:
+		// merge both prohibitions & drop effective autonomy to L0 for the rest of the Run (OD-139, TC-307-11).
+		pinnedPol := effectivePolicyLocked(st)
+		livePol := pinnedPol
+		if st.pendingLivePolicy != nil {
+			livePol = *st.pendingLivePolicy
+		} else if req.LivePolicy != nil && !req.LivePolicy.ReadFailed {
+			livePol = policyFromRPC(req.LivePolicy, pinnedPol)
+		}
+		merged := approval.MergeIncomparablePolicies(pinnedPol, livePol)
+		st.wakeupPolicy = &merged
+		st.policyWakeupVerdict = string(approval.WakeupIncomparable) + "_merged_l0"
+		st.pendingLivePolicy = nil
+		// If the merged PolicyDont now prohibits this pending action, block immediately!
+		if matchesPolicyList(merged.PolicyDont, tc.ToolName, actionKind, dest, true) {
+			pending.Status = "rejected"
+			st.priorApprovalStatus = "rejected"
+			_ = s.transitionRunLocked(ctx, st, StatusStopped, "policy_changed", "platform")
+			st.terminationReason = "Policy가 바뀜"
+			st.responseText = "변경된 정책(Policy가 바뀜)에 따라 승인 요청된 작업을 실행하지 않고 중단했어요."
+			st.appendStepLocked("action_guard", StepSkipped, "action prohibited by merged wakeup policy (OD-139)", "", false, s.nowFn(), s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
+	} else if req.LivePolicy != nil {
+		pinnedPol := effectivePolicyLocked(st)
+		if req.LivePolicy.ReadFailed {
+			// Fail-closed (AC-313-12, TC-307-10): close prior approval as closed_used & ask fresh once-only confirmation.
+			s.issuePolicyChangedApprovalLocked(st, pending, tc, block, dest, actionKind, nil, []rpc.PolicyDiffItem{{
+				Field:  "live_policy",
+				Pinned: fmt.Sprintf("%s", pinnedPol.AutonomyLevel),
+				Live:   "unreadable (fail-closed)",
+			}}, "현재 적용 중인 Policy를 읽지 못해 안전을 위해 다시 확인이 필요해요 (OD-129).")
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
+		livePol := policyFromRPC(req.LivePolicy, pinnedPol)
+		verdict, diffs := approval.CompareWakeupPolicies(pinnedPol, livePol)
+		st.policyWakeupVerdict = string(verdict)
+		switch verdict {
+		case approval.WakeupIncomparable:
+			// Mixed tightening & relaxation -> fail-closed: close as closed_used & request fresh confirmation (AC-307-9).
+			s.issuePolicyChangedApprovalLocked(st, pending, tc, block, dest, actionKind, &livePol, diffs, "승인을 기다리는 동안 Policy에 완화와 강화가 함께 변경되어 다시 확인이 필요해요 (OD-129).")
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		case approval.WakeupStricterCurrent:
+			// Adopt tightened live policy (keeping pinned RevisionID & BrainVersionID unchanged, AC-307-6).
+			cpPol := livePol
+			st.wakeupPolicy = &cpPol
+			if matchesPolicyList(cpPol.PolicyDont, tc.ToolName, actionKind, dest, true) {
+				// AC-313-11: tightened live policy now forbids this action -> stop cleanly without executing!
+				pending.Status = "rejected"
+				st.priorApprovalStatus = "rejected"
+				_ = s.transitionRunLocked(ctx, st, StatusStopped, "policy_changed", "platform")
+				st.terminationReason = "Policy가 바뀜"
+				st.responseText = "Policy가 바뀌어 승인한 일을 실행하지 않았어요."
+				st.appendStepLocked("action_guard", StepSkipped, "action prohibited by tightened live policy on wakeup (AC-313-11)", "", false, s.nowFn(), s.nowFn())
+				st.mu.Unlock()
+				return s.snapshot(st), nil
+			}
+		case approval.WakeupStricterPinned:
+			// Keep pinned policy; never retroactively relax (AC-307-7).
+		}
+	}
+
+	// Validate site_until custom TTL ceiling (<= 7d, OD-88, AC-313-8) BEFORE mutating state.
+	siteGrantTTL := approval.MaxSiteGrantTTL
+	if scope == approval.ScopeSiteUntil && req.SiteGrantTTLSecs > 0 {
+		customTTL := time.Duration(req.SiteGrantTTLSecs) * time.Second
+		if customTTL > approval.MaxSiteGrantTTL {
+			st.mu.Unlock()
+			return s.snapshot(st), approval.ErrGrantTTLExceeded
+		}
+		siteGrantTTL = customTTL
+	}
+
 	approvedHash := pending.ArgsHash
 	approvedStepID := pending.StepID
+	isTestRun := st.isTestRun
 	st.mu.Unlock()
 
 	// Re-check guard GP-4 right before execution (fresh proof + current guard rules).
@@ -1169,61 +1470,78 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 		}
 	}
 
-	// Record approved recipient & scoped grants.
-	if approval.IsExternalSendKind(actionKind) && dest != "" {
-		s.grants.ApproveRecipient(st.workspaceID, st.agentID, dest)
-	}
-	switch scope {
-	case approval.ScopeThisRun:
-		s.grants.AddThisRunGrant(approval.ThisRunGrant{
-			RunID:             st.runID,
-			ToolName:          tc.ToolName,
-			ActionKind:        actionKind,
-			Destination:       dest,
-			WithExternalRead:  extMark,
-			WithSensitiveRead: sensMark,
-		})
-	case approval.ScopeSiteUntil:
-		now := s.nowFn()
-		if err := s.grants.AddSiteGrant(approval.SiteGrant{
-			WorkspaceID: st.workspaceID,
-			AgentID:     st.agentID,
-			ToolName:    tc.ToolName,
-			ActionKind:  actionKind,
-			Host:        host,
-			Destination: dest,
-			CreatedAt:   now,
-			ExpiresAt:   now.Add(approval.MaxSiteGrantTTL),
-		}); err != nil {
-			return s.snapshot(st), err
+	// Record approved recipient & scoped grants (NEVER persist grants on test runs, F-313 MUST NOT 7).
+	if !isTestRun {
+		grantsChanged := false
+		if approval.IsExternalSendKind(actionKind) && dest != "" {
+			s.grants.ApproveRecipient(st.workspaceID, st.agentID, dest)
+			grantsChanged = true
 		}
-	case approval.ScopeAlways:
-		if err := s.grants.AddAlwaysGrant(approval.AlwaysGrant{
-			WorkspaceID: st.workspaceID,
-			AgentID:     st.agentID,
-			ToolName:    tc.ToolName,
-			ActionKind:  actionKind,
-			Host:        host,
-			Destination: dest,
-			CreatedAt:   s.nowFn(),
-		}); err != nil {
-			return s.snapshot(st), err
+		switch scope {
+		case approval.ScopeThisRun:
+			s.grants.AddThisRunGrant(approval.ThisRunGrant{
+				RunID:             st.runID,
+				ToolName:          tc.ToolName,
+				ActionKind:        actionKind,
+				Destination:       dest,
+				WithExternalRead:  extMark,
+				WithSensitiveRead: sensMark,
+			})
+		case approval.ScopeSiteUntil:
+			now := s.nowFn()
+			if err := s.grants.AddSiteGrant(approval.SiteGrant{
+				WorkspaceID: st.workspaceID,
+				AgentID:     st.agentID,
+				ToolName:    tc.ToolName,
+				ActionKind:  actionKind,
+				Host:        host,
+				Destination: dest,
+				CreatedAt:   now,
+				ExpiresAt:   now.Add(siteGrantTTL),
+			}); err != nil {
+				return s.snapshot(st), err
+			}
+			grantsChanged = true
+		case approval.ScopeAlways:
+			if err := s.grants.AddAlwaysGrant(approval.AlwaysGrant{
+				WorkspaceID: st.workspaceID,
+				AgentID:     st.agentID,
+				ToolName:    tc.ToolName,
+				ActionKind:  actionKind,
+				Host:        host,
+				Destination: dest,
+				CreatedAt:   s.nowFn(),
+			}); err != nil {
+				return s.snapshot(st), err
+			}
+			grantsChanged = true
+		}
+		if grantsChanged {
+			_ = s.persistEngineMeta()
 		}
 	}
 
-	// Final pre-execution canonical ArgsHash check immediately before Act (QA-20).
+	// Final pre-execution canonical ArgsHash check immediately before Act (QA-20, AC-313-13).
 	if !approval.VerifyArgsHash(approvedHash, tc.Arguments) {
 		st.mu.Lock()
-		st.status = StatusStopped
-		st.responseText = "승인된 인자와 실행 직전 인자가 일치하지 않아 안전을 위해 작업을 중단했어요."
+		s.reissueOnArgsMismatchLocked(st, pending, tc, block, dest, actionKind)
 		st.mu.Unlock()
 		return s.snapshot(st), approval.ErrArgsHashMismatch
 	}
 
 	st.mu.Lock()
-	pending.Status = "approved"
+	if decision == "edit" {
+		pending.Status = "approved_edited"
+		st.priorApprovalStatus = "approved_edited"
+	} else {
+		pending.Status = "approved"
+		st.priorApprovalStatus = "approved"
+	}
 	st.pendingApproval = nil
-	st.status = StatusRunning
+	if err := s.transitionRunLocked(ctx, st, StatusRunning, "approval_granted", "user"); err != nil {
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
 	remaining := cloneToolCalls(st.pendingCalls[1:])
 	st.pendingCalls = nil
 	st.mu.Unlock()
@@ -1345,10 +1663,25 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 	}
 
 	st.mu.Lock()
+	// F-307 / OD-139: Apply wakeup policy tightening when resuming from blocked choice too.
+	if req.LivePolicy != nil && !req.LivePolicy.ReadFailed {
+		pinnedPol := effectivePolicyLocked(st)
+		livePol := policyFromRPC(req.LivePolicy, pinnedPol)
+		verdict, _ := approval.CompareWakeupPolicies(pinnedPol, livePol)
+		st.policyWakeupVerdict = string(verdict)
+		if verdict == approval.WakeupStricterCurrent {
+			cpPol := livePol
+			st.wakeupPolicy = &cpPol
+		}
+	}
 	pending.Status = "approved"
+	st.priorApprovalStatus = "approved"
 	st.pendingApproval = nil
 	st.blockPause = nil
-	st.status = StatusRunning
+	if err := s.transitionRunLocked(ctx, st, StatusRunning, "block_choice_resolved", "user"); err != nil {
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
 	st.mu.Unlock()
 
 	switch stage {
@@ -1537,16 +1870,16 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 			// GP-3 blocked: pause in blocked choice state (OD-152, QA-15: no failover).
 			st.mu.Lock()
 			st.guardBlocks++
-			st.status = StatusBlocked
 			st.appendStepWithIDLocked(thinkStepID, "think", "blocked", "outbound model prompt blocked by GP-3", rpc.VerdictBlock, false, thinkStart, s.nowFn())
 			s.setBlockChoiceLocked(st, thinkStepID, "think", rpc.GP3, gp3BlockedResp.SanitizedText, string(serializedMsgs), gp3BlockedDest, gp3BlockedResp.Findings, gp3BlockedBlock, nil, nil, nil, nil)
+			_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp3_blocked", "platform")
 			st.mu.Unlock()
 			return s.snapshot(st), nil
 		}
 
 		if err != nil {
 			st.mu.Lock()
-			st.status = statusForError(err)
+			_ = s.transitionRunLocked(ctx, st, statusForError(err), "think_error", "platform")
 			st.appendStepWithIDLocked(thinkStepID, "think", "failed", "think failed: "+err.Error(), "", false, thinkStart, s.nowFn())
 			st.mu.Unlock()
 			if errors.Is(err, ErrGuardUnavailable) {
@@ -1575,6 +1908,8 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 				ToolCalls: cloneToolCalls(toolCalls),
 			})
 		}
+		// F-307 Checkpoint Point 2: persist immediately after Model call completes!
+		_ = s.persistCheckpointLocked(ctx, st)
 		st.mu.Unlock()
 
 		// If no tool calls, proceed to Stage 8 (Respond) & Stage 9 (Record).
@@ -1651,11 +1986,11 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 		if gp4Resp.Verdict == rpc.VerdictBlock {
 			st.mu.Lock()
 			st.guardBlocks++
-			st.status = StatusBlocked
 			st.appendStepWithIDLocked(agStepID, "action_guard", "blocked", "action blocked by GP-4", rpc.VerdictBlock, false, agStart, s.nowFn())
 			tcCopy := cloneToolCall(tc)
 			blkCopy := block
 			s.setBlockChoiceLocked(st, agStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, dest, gp4Resp.Findings, nil, &tcCopy, &blkCopy, gp4Resp.Proof, remaining)
+			_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp4_blocked", "platform")
 			st.mu.Unlock()
 			return true, nil
 		}
@@ -1691,6 +2026,7 @@ func (s *Server) finishToolCallAfterGP4(
 ) (bool, error) {
 	st.mu.Lock()
 	spec := st.spec
+	activePol := effectivePolicyLocked(st)
 	extMark := st.externalReadMark
 	sensMark := st.sensitiveReadMark
 	isTestRun := st.isTestRun
@@ -1705,14 +2041,14 @@ func (s *Server) finishToolCallAfterGP4(
 	}
 	argsHash := approval.ArgsHash(tc.Arguments)
 
-	allowedDests := pluginhost.IntersectAllowlists(spec.AllowedDomains, block.AllowedDomains)
+	allowedDests := pluginhost.IntersectAllowlists(activePol.AllowedDomains, block.AllowedDomains)
 	actionKind := block.ActionKind
 	if actionKind == "" {
 		actionKind = manifest.ActionKindNone
 	}
-	policyDenied := matchesPolicyList(spec.PolicyDont, tc.ToolName, actionKind, dest, true)
-	policyAskFirst := matchesPolicyList(spec.PolicyAskFirst, tc.ToolName, actionKind, dest, true)
-	autoAllowedAtL3 := !policyDenied && matchesPolicyList(spec.PolicyDo, tc.ToolName, actionKind, dest, false)
+	policyDenied := matchesPolicyList(activePol.PolicyDont, tc.ToolName, actionKind, dest, true)
+	policyAskFirst := matchesPolicyList(activePol.PolicyAskFirst, tc.ToolName, actionKind, dest, true)
+	autoAllowedAtL3 := !policyDenied && matchesPolicyList(activePol.PolicyDo, tc.ToolName, actionKind, dest, false)
 
 	decision := approval.Decide(approval.ActionDecisionReq{
 		WorkspaceID:       st.workspaceID,
@@ -1721,8 +2057,8 @@ func (s *Server) finishToolCallAfterGP4(
 		ToolName:          tc.ToolName,
 		RiskTier:          block.RiskTier,
 		ActionKind:        actionKind,
-		AgentAutonomy:     spec.AutonomyLevel,
-		WorkspaceCap:      spec.WorkspaceCap,
+		AgentAutonomy:     activePol.AutonomyLevel,
+		WorkspaceCap:      activePol.WorkspaceCap,
 		ToolCap:           block.MaxAutonomy,
 		Host:              host,
 		Destination:       dest,
@@ -1777,7 +2113,7 @@ func (s *Server) finishToolCallAfterGP4(
 		pendingCalls = append(pendingCalls, cloneToolCalls(remaining)...)
 
 		pending := &rpc.PendingApproval{
-			ApprovalID:      "apr_" + randomID(),
+			ApprovalID:      newUUID(),
 			WorkspaceID:     st.workspaceID,
 			RunID:           st.runID,
 			StepID:          agStepID,
@@ -1803,7 +2139,6 @@ func (s *Server) finishToolCallAfterGP4(
 		}
 
 		st.mu.Lock()
-		st.status = StatusWaitingApproval
 		st.pendingApproval = pending
 		st.pendingCalls = pendingCalls
 		st.pendingBlock = block
@@ -1817,6 +2152,10 @@ func (s *Server) finishToolCallAfterGP4(
 			st.responseText = fmt.Sprintf("'%s' 작업을 실행하기 전에 사용자 승인이 필요해요. 아래 승인 카드에서 상세 내용을 확인하고 승인해 주세요.", displayToolName(tc.ToolName, block))
 		}
 		st.appendStepWithIDLocked(agStepID, "action_guard", "waiting_approval", reason, gp4Resp.Verdict, false, agStart, now)
+		if err := s.transitionRunLocked(ctx, st, StatusWaitingApproval, "approval_required", "platform"); err != nil {
+			st.mu.Unlock()
+			return false, err
+		}
 		st.mu.Unlock()
 		return true, nil
 	}
@@ -1865,7 +2204,6 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	}
 
 	st.mu.Lock()
-	spec := st.spec
 	prov := st.provenance
 	st.mu.Unlock()
 
@@ -1902,13 +2240,23 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	if gp5Resp.Verdict == rpc.VerdictBlock {
 		st.mu.Lock()
 		st.guardBlocks++
-		st.status = StatusBlocked
 		st.appendStepWithIDLocked(actStepID, "act", "blocked", "action payload blocked by GP-5", rpc.VerdictBlock, false, actStart, s.nowFn())
 		tcCopy := cloneToolCall(tc)
 		blkCopy := block
 		s.setBlockChoiceLocked(st, actStepID, "act", rpc.GP5, gp5Resp.SanitizedText, gp5Content, dest, gp5Resp.Findings, nil, &tcCopy, &blkCopy, gp4Proof, remaining)
+		_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp5_blocked", "platform")
 		st.mu.Unlock()
 		return true, nil
+	}
+
+	// F-307 MUST 2 / TC-307-4: Persist D-45 checkpoint BEFORE executing any write Action (fail-closed!).
+	if block.RiskTier != manifest.RiskTierRead {
+		st.mu.Lock()
+		cpErr := s.persistCheckpointLocked(ctx, st)
+		st.mu.Unlock()
+		if cpErr != nil {
+			return false, cpErr
+		}
 	}
 
 	// Execute via CP-27 PluginHost (binds GP-4 proof to proofStepID).
@@ -1921,7 +2269,7 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		ToolName:       tc.ToolName,
 		Destination:    dest,
 		Arguments:      tc.Arguments,
-		AllowedDomains: spec.AllowedDomains,
+		AllowedDomains: effectiveAllowedDomains(st),
 		GP4Proof:       gp4Proof,
 	})
 	if err != nil {
@@ -1976,6 +2324,10 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		st.sandboxUsed = true
 	}
 	st.appendStepWithIDLocked(actStepID, "act", "succeeded", fmt.Sprintf("executed tool %s", tc.ToolName), gp5Resp.Verdict, false, actStart, s.nowFn())
+	// F-307 Checkpoint Point 3b: persist right after write Action completes!
+	if block.RiskTier != manifest.RiskTierRead {
+		_ = s.persistCheckpointLocked(ctx, st)
+	}
 	st.mu.Unlock()
 
 	// --- Stage 7: Result (GP-6 + custom guard blocks + mark propagation) ---
@@ -2039,6 +2391,8 @@ func (s *Server) executeResultStage(ctx context.Context, st *runState, tc rpc.Pl
 		ToolName:   tc.ToolName,
 	})
 	st.appendStepWithIDLocked(resStepID, "result", "succeeded", fmt.Sprintf("GP-6 checked tool %s output", tc.ToolName), gp6Resp.Verdict, false, resStart, s.nowFn())
+	// F-307 Checkpoint Point 4: persist right after Result GP-6 check completes!
+	_ = s.persistCheckpointLocked(ctx, st)
 	st.mu.Unlock()
 	return false, nil
 }
@@ -2076,9 +2430,9 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 	if gp7Resp.Verdict == rpc.VerdictBlock {
 		st.mu.Lock()
 		st.guardBlocks++
-		st.status = StatusBlocked
 		st.appendStepWithIDLocked(respStepID, "respond", "blocked", "response blocked by GP-7", rpc.VerdictBlock, false, respStart, s.nowFn())
 		s.setBlockChoiceLocked(st, respStepID, "respond", rpc.GP7, gp7Resp.SanitizedText, draftResponse, "", gp7Resp.Findings, nil, nil, nil, nil, nil)
+		_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp7_blocked", "platform")
 		st.mu.Unlock()
 		return s.snapshot(st), nil
 	}
@@ -2145,21 +2499,13 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 			st.memoryCandidates = append(st.memoryCandidates, strings.TrimSpace(candidate))
 		}
 	}
-	st.status = StatusCompleted
 	st.finishedAt = s.nowFn()
 	st.appendStepWithIDLocked(recStepID, "record", "succeeded", "GP-8 record check & audit completed", gp8Resp.Verdict, false, recStart, st.finishedAt)
+	if err := s.transitionRunLocked(ctx, st, StatusCompleted, "completed", "engine"); err != nil {
+		st.mu.Unlock()
+		return s.snapshot(st), err
+	}
 	st.mu.Unlock()
-
-	s.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
-		WorkspaceID:    st.workspaceID,
-		ChainScope:     "workspace",
-		EventKind:      "run_state_changed",
-		ActorAccountID: st.actorAccountID,
-		ActorKind:      "role",
-		TargetRefs:     []string{st.agentID, st.runID},
-		RunID:          st.runID,
-		Result:         "ok",
-	})
 
 	return s.snapshot(st), nil
 }
@@ -2239,6 +2585,8 @@ func (s *Server) cleanupTerminalRun(st *runState) {
 	}
 	// 4. Evict any this_run grants.
 	s.grants.ClearRunGrants(runID)
+	// 5. Immediately delete D-45 Run checkpoint on terminal state (F-307, OD-109, AC-307-5).
+	_ = s.deleteCheckpoint(cleanCtx, wsID, runID)
 }
 
 func (s *Server) appendAuditBestEffort(ctx context.Context, req rpc.AuditAppendReq) {
@@ -2391,28 +2739,255 @@ func (s *Server) snapshot(st *runState) *rpc.TriggerRunResp {
 
 	var pendingCopy *rpc.PendingApproval
 	if st.pendingApproval != nil {
-		cp := *st.pendingApproval
-		cp.AllowedScopes = slices.Clone(st.pendingApproval.AllowedScopes)
-		cp.ParsedArgs = deepCopyMap(st.pendingApproval.ParsedArgs)
-		pendingCopy = &cp
+		pendingCopy = clonePendingApproval(st.pendingApproval)
+	}
+	revID := ""
+	brainID := ""
+	if st.spec != nil {
+		revID = st.spec.RevisionID
+		brainID = st.spec.BrainVersionID
 	}
 
 	return &rpc.TriggerRunResp{
-		RunID:             st.runID,
-		Status:            st.status,
-		RevisionID:        st.spec.RevisionID,
-		BrainVersionID:    st.spec.BrainVersionID,
-		ResponseText:      st.responseText,
-		Steps:             slices.Clone(st.steps),
-		PendingApproval:   pendingCopy,
-		GuardBlocks:       st.guardBlocks,
-		LatencyMs:         latencyMs,
-		PromptTokens:      st.promptTokens,
-		OutputTokens:      st.outputTokens,
-		ExternalReadMark:  st.externalReadMark,
-		SensitiveReadMark: st.sensitiveReadMark,
-		MemoryCandidates:  slices.Clone(st.memoryCandidates),
+		RunID:               st.runID,
+		Status:              st.status,
+		OverallStatus:       ComputeOverallRunStatus(st.status, st.steps),
+		TerminationReason:   st.terminationReason,
+		PolicyWakeupVerdict: st.policyWakeupVerdict,
+		PriorApprovalStatus: st.priorApprovalStatus,
+		RevisionID:          revID,
+		BrainVersionID:      brainID,
+		ResponseText:        st.responseText,
+		Steps:               slices.Clone(st.steps),
+		PendingApproval:     pendingCopy,
+		GuardBlocks:         st.guardBlocks,
+		LatencyMs:           latencyMs,
+		PromptTokens:        st.promptTokens,
+		OutputTokens:        st.outputTokens,
+		ExternalReadMark:    st.externalReadMark,
+		SensitiveReadMark:   st.sensitiveReadMark,
+		MemoryCandidates:    slices.Clone(st.memoryCandidates),
 	}
+}
+
+// --- F-306 State Transition Enforcement, Wakeup Policy & Concurrency Helpers ---
+
+// transitionRunLocked validates the closed 21-edge F-306 Run state transition table,
+// persists the D-45 checkpoint BEFORE mutating live status (TC-306-3), and emits
+// `run_state_changed` audit records (TC-306-4). Caller MUST hold st.mu.
+func (s *Server) transitionRunLocked(ctx context.Context, st *runState, nextStatus, reasonCode, triggeredBy string) error {
+	prev := st.status
+	if prev == nextStatus && prev != "" {
+		return nil
+	}
+	if !CanTransitionRun(prev, nextStatus) {
+		st.invalidTransitionCount++
+		if st.invalidTransitionCount >= 3 && !isTerminalStatus(prev) {
+			st.status = StatusFailed
+			st.terminationReason = "invalid_state_transition_engine_fault"
+		}
+		return fmt.Errorf("%w: %q -> %q", ErrIllegalStateTransition, prev, nextStatus)
+	}
+
+	// Persist BEFORE committing transition (F-306 MUST 3, TC-306-3).
+	st.status = nextStatus
+	if err := s.persistCheckpointLocked(ctx, st); err != nil {
+		st.status = prev
+		return err
+	}
+
+	// Emit run_state_changed audit event (F-306 MUST 4, TC-306-4).
+	if s.core != nil {
+		auditReq := rpc.AuditAppendReq{
+			WorkspaceID:    st.workspaceID,
+			ChainScope:     "workspace",
+			EventKind:      "run_state_changed",
+			ActorAccountID: st.actorAccountID,
+			ActorKind:      "role",
+			TargetRefs:     []string{"agent:" + st.agentID, "run:" + st.runID, "from:" + prev, "to:" + nextStatus, "reason:" + reasonCode, "by:" + triggeredBy},
+			RunID:          st.runID,
+			Result:         "ok",
+		}
+		if s.requireAuditOnTransition {
+			auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			err := s.core.PostJSON(auditCtx, PathCoreAudit, ActionCoreAudit, auditReq, nil)
+			cancel()
+			if err != nil {
+				st.status = prev
+				return fmt.Errorf("%w: %v", ErrAuditTransitionFailed, err)
+			}
+		} else {
+			s.appendAuditBestEffort(ctx, auditReq)
+		}
+	}
+
+	st.transitions = append(st.transitions, RunTransition{
+		From:        prev,
+		To:          nextStatus,
+		ReasonCode:  reasonCode,
+		TriggeredBy: triggeredBy,
+		OccurredAt:  s.nowFn(),
+	})
+	return nil
+}
+
+func (s *Server) agentSemaphore(wsID, agentID string) chan struct{} {
+	key := pauseKey(wsID, agentID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sem, ok := s.agentSemaphores[key]
+	if !ok {
+		sem = make(chan struct{}, s.maxConcurrentPerAgent)
+		s.agentSemaphores[key] = sem
+	}
+	return sem
+}
+
+func effectivePolicyLocked(st *runState) approval.PolicyRuleSet {
+	if st.wakeupPolicy != nil {
+		return *st.wakeupPolicy
+	}
+	if st.spec == nil {
+		return approval.PolicyRuleSet{AutonomyLevel: manifest.AutonomyL0}
+	}
+	return approval.PolicyRuleSet{
+		AutonomyLevel:  st.spec.AutonomyLevel,
+		WorkspaceCap:   st.spec.WorkspaceCap,
+		PolicyDo:       slices.Clone(st.spec.PolicyDo),
+		PolicyDont:     slices.Clone(st.spec.PolicyDont),
+		PolicyAskFirst: slices.Clone(st.spec.PolicyAskFirst),
+		AllowedDomains: slices.Clone(st.spec.AllowedDomains),
+	}
+}
+
+func effectiveAllowedDomains(st *runState) []string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return effectivePolicyLocked(st).AllowedDomains
+}
+
+func policyFromRPC(lp *rpc.PolicySnapshot, fallback approval.PolicyRuleSet) approval.PolicyRuleSet {
+	if lp == nil {
+		return fallback
+	}
+	aut := lp.AutonomyLevel
+	if aut == "" {
+		aut = fallback.AutonomyLevel
+	}
+	wsCap := lp.WorkspaceCap
+	if wsCap == "" {
+		wsCap = fallback.WorkspaceCap
+	}
+	return approval.PolicyRuleSet{
+		AutonomyLevel:  aut,
+		WorkspaceCap:   wsCap,
+		PolicyDo:       slices.Clone(lp.PolicyDo),
+		PolicyDont:     slices.Clone(lp.PolicyDont),
+		PolicyAskFirst: slices.Clone(lp.PolicyAskFirst),
+		AllowedDomains: slices.Clone(lp.AllowedDomains),
+	}
+}
+
+// reissueOnArgsMismatchLocked closes the mismatched approval as closed_used and opens
+// a fresh pending approval card with the current args (F-313 AC-313-13, OD-162).
+func (s *Server) reissueOnArgsMismatchLocked(st *runState, prior *rpc.PendingApproval, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest string, actionKind manifest.ActionKind) {
+	now := s.nowFn()
+	prior.Status = "closed_used"
+	st.priorApprovalStatus = "closed_used"
+	st.pendingApproval = &rpc.PendingApproval{
+		ApprovalID:      newUUID(),
+		WorkspaceID:     st.workspaceID,
+		RunID:           st.runID,
+		StepID:          prior.StepID,
+		AgentID:         st.agentID,
+		AgentName:       prior.AgentName,
+		ToolName:        tc.ToolName,
+		ActionKind:      string(actionKind),
+		Destination:     dest,
+		ParsedArgs:      deepCopyMap(tc.Arguments),
+		ArgsHash:        approval.ArgsHash(tc.Arguments),
+		Reason:          "실행 직전 인자가 승인 당시와 달라져 새 승인이 필요해요 (OD-43, AC-313-13)",
+		AlwaysApprove:   prior.AlwaysApprove,
+		AllowedScopes:   slices.Clone(prior.AllowedScopes),
+		Kind:            "approval",
+		Status:          "pending",
+		GuardRule:       "cp22.args_hash_mismatch",
+		GuardStage:      string(rpc.GP4),
+		OutboundSummary: prior.OutboundSummary,
+		RiskLevel:       prior.RiskLevel,
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(s.approvalTTL),
+	}
+	st.status = StatusWaitingApproval
+	st.responseText = "승인된 인자와 실행 직전 인자가 달라 안전을 위해 새 승인 요청을 만들었어요."
+	st.appendStepLocked("action_guard", StepWaitingApproval, "argument hash mismatch before execution; closed prior as closed_used and reissued (AC-313-13)", "", false, now, now)
+}
+
+// issuePolicyChangedApprovalLocked closes prior approval as closed_used and asks the user
+// once-only confirmation when wakeup policies are incomparable or unreadable (F-307/F-313 OD-129).
+func (s *Server) issuePolicyChangedApprovalLocked(
+	st *runState,
+	prior *rpc.PendingApproval,
+	tc rpc.PlannedToolCall,
+	block rpc.RuntimeBlock,
+	dest string,
+	actionKind manifest.ActionKind,
+	livePol *approval.PolicyRuleSet,
+	diffs []rpc.PolicyDiffItem,
+	reason string,
+) {
+	now := s.nowFn()
+	prior.Status = "closed_used"
+	st.priorApprovalStatus = "closed_used"
+	st.pendingLivePolicy = livePol
+	st.pendingApproval = &rpc.PendingApproval{
+		ApprovalID:      newUUID(),
+		WorkspaceID:     st.workspaceID,
+		RunID:           st.runID,
+		StepID:          prior.StepID,
+		AgentID:         st.agentID,
+		AgentName:       prior.AgentName,
+		ToolName:        tc.ToolName,
+		ActionKind:      string(actionKind),
+		Destination:     dest,
+		ParsedArgs:      deepCopyMap(tc.Arguments),
+		ArgsHash:        approval.ArgsHash(tc.Arguments),
+		Reason:          reason,
+		AlwaysApprove:   true,
+		AllowedScopes:   []string{approval.ScopeOnce},
+		Kind:            "policy_changed_approval",
+		Status:          "pending",
+		GuardRule:       "od129.policy_wakeup_incomparable",
+		GuardStage:      string(rpc.GP4),
+		OutboundSummary: prior.OutboundSummary,
+		RiskLevel:       "high",
+		PolicyDiffs:     diffs,
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(s.approvalTTL),
+	}
+	st.status = StatusWaitingApproval
+	st.responseText = reason
+	st.appendStepLocked("action_guard", StepWaitingApproval, "wakeup policy incomparable or unreadable; closed prior as closed_used and requested confirmation (OD-129)", "", false, now, now)
+}
+
+func clonePendingApproval(p *rpc.PendingApproval) *rpc.PendingApproval {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.AllowedScopes = slices.Clone(p.AllowedScopes)
+	cp.ParsedArgs = deepCopyMap(p.ParsedArgs)
+	cp.PolicyDiffs = slices.Clone(p.PolicyDiffs)
+	return &cp
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func (st *runState) nextStepID(stage string) string {
@@ -2965,20 +3540,23 @@ func writeError(w http.ResponseWriter, status int, err error) {
 func writeRunError(w http.ResponseWriter, resp *rpc.TriggerRunResp, err error) {
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrUnknownDecision), errors.Is(err, ErrUnknownTool):
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrUnknownDecision), errors.Is(err, ErrUnknownTool),
+		errors.Is(err, approval.ErrGrantTTLExceeded):
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrRunNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, approval.ErrArgsHashMismatch),
 		errors.Is(err, approval.ErrAlwaysApproveOnly),
 		errors.Is(err, approval.ErrDisallowedScope),
+		errors.Is(err, ErrIllegalStateTransition),
 		errors.Is(err, ErrRunNotPaused),
 		errors.Is(err, ErrApprovalMismatch),
 		errors.Is(err, ErrAgentPaused),
 		errors.Is(err, pluginhost.ErrPluginBlocked),
 		errors.Is(err, pluginhost.ErrSiteBlocked):
 		status = http.StatusConflict
-	case errors.Is(err, ErrGuardUnavailable), errors.Is(err, ErrKeysUnavailable), errors.Is(err, ErrEgressUnavailable):
+	case errors.Is(err, ErrGuardUnavailable), errors.Is(err, ErrKeysUnavailable), errors.Is(err, ErrEgressUnavailable),
+		errors.Is(err, ErrCheckpointPersistFailed), errors.Is(err, ErrAuditTransitionFailed):
 		status = http.StatusServiceUnavailable
 	}
 	payload := map[string]any{"error": err.Error()}

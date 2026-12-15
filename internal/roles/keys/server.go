@@ -254,10 +254,12 @@ func (s *Server) buildHandler() http.Handler {
 	// Unauthenticated health probe
 	mux.HandleFunc("/healthz", s.handleHealthz)
 
-	// DEK endpoints (OD-167, DP-02, OD-169 TableOwnerACL)
+	// DEK endpoints (OD-167, DP-02, OD-169 TableOwnerACL, F-810)
 	mux.Handle("/keys/v1/dek/wrap", serviceauth.RequireCaller(s.id, "dek.wrap", postOnly(s.handleWrapDEK)))
 	mux.Handle("/keys/v1/dek/unwrap", serviceauth.RequireCaller(s.id, "dek.unwrap", postOnly(s.handleUnwrapDEK)))
 	mux.Handle("/keys/v1/dek/batch-unwrap", serviceauth.RequireCaller(s.id, "dek.batch_unwrap", postOnly(s.handleBatchUnwrapDEK)))
+	mux.Handle("/keys/v1/dek/rewrap", serviceauth.RequireCaller(s.id, "dek.rewrap", postOnly(s.handleRewrapDEK)))
+	mux.Handle("/keys/v1/key/rotate", serviceauth.RequireCaller(s.id, "key.rotate", postOnly(s.handleRotateKey)))
 
 	// HMAC endpoints (OD-167)
 	mux.Handle("/keys/v1/hmac/compute", serviceauth.RequireCaller(s.id, "hmac.compute", postOnly(s.handleComputeHMAC)))
@@ -360,6 +362,44 @@ func (s *Server) handleBatchUnwrapDEK(w http.ResponseWriter, r *http.Request) {
 			clear(resp.Items[i].PlaintextDEK)
 		}
 	}()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRewrapDEK(w http.ResponseWriter, r *http.Request) {
+	caller, ok := serviceauth.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var req rpc.RewrapDEKReq
+	if err := readJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp, err := s.store.RewrapDEK(caller, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
+	caller, ok := serviceauth.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var req rpc.RotateKeyReq
+	if err := readJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp, err := s.store.RotateKey(caller, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	keysguard "github.com/0xmhha/duckduck/internal/contracts/keysclient/guard"
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/contracts/serviceauth"
+	"github.com/0xmhha/duckduck/internal/lib/dal"
 	"github.com/0xmhha/duckduck/internal/roles/guard/internal/detectors"
 	internalproof "github.com/0xmhha/duckduck/internal/roles/guard/internal/proof"
 	"github.com/0xmhha/duckduck/internal/roles/guard/internal/pseudonym"
@@ -54,6 +56,8 @@ var _ KeysClient = (*keysguard.Client)(nil)
 type Config struct {
 	Identity       *serviceauth.Identity
 	KeysClient     KeysClient         // Optional in unit tests; used in production for Run DEKs & signing keys
+	DB             *dal.DB            // Optional dedicated Guard PostgreSQL DB (001_guard.sql, F-405)
+	DataDir        string             // Optional isolated local Guard persistence directory (F-405)
 	SigningKeyID   string             // Optional static signing key ID (unit tests)
 	SigningPrivKey ed25519.PrivateKey // Optional static signing key (unit tests)
 	SigningPubKey  ed25519.PublicKey  // Optional static public key (derived from SigningPrivKey if omitted)
@@ -65,8 +69,10 @@ type Config struct {
 type Server struct {
 	identity   *serviceauth.Identity
 	keysClient KeysClient
+	db         *dal.DB
 	store      *pseudonym.Store
 	clock      func() time.Time
+	eventsPath string
 
 	keyMu       sync.RWMutex
 	signingID   string
@@ -99,14 +105,35 @@ func NewServer(cfg Config) (*Server, error) {
 		runKeyClient = cfg.KeysClient
 	}
 
+	var backing pseudonym.BackingStore
+	if cfg.DB != nil {
+		if err := verifyGuardDB(context.Background(), cfg.DB); err != nil {
+			return nil, err
+		}
+		backing = newGuardPGBackingStore(cfg.DB)
+	} else if cfg.DataDir != "" {
+		backing = newGuardFileBackingStore(cfg.DataDir)
+	}
+
+	var eventsPath string
+	if cfg.DataDir != "" {
+		eventsPath = filepath.Join(cfg.DataDir, "guard_events.json")
+	}
+
 	s := &Server{
 		identity:   cfg.Identity,
 		keysClient: cfg.KeysClient,
-		store:      pseudonym.NewStore(runKeyClient),
+		db:         cfg.DB,
+		store:      pseudonym.NewStoreWithBacking(runKeyClient, backing),
 		clock:      clock,
+		eventsPath: eventsPath,
 		regexCache: make(map[string]*regexp.Regexp),
 		events:     make([]rpc.GuardEventSummary, 0, min(maxEvents, 64)),
 		maxEvents:  maxEvents,
+	}
+
+	if err := s.loadPersistedEvents(); err != nil {
+		return nil, err
 	}
 
 	if len(cfg.SigningPrivKey) > 0 {
@@ -1019,6 +1046,7 @@ func (s *Server) recordEvent(req rpc.GuardCheckReq, resp *rpc.GuardCheckResp) {
 	} else {
 		s.events = append(s.events, ev)
 	}
+	s.persistEventsLocked()
 	s.eventsMu.Unlock()
 }
 

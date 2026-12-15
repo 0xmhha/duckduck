@@ -2,6 +2,7 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -229,19 +230,37 @@ type Approval struct {
 
 // AgentTrigger represents an F-302 schedule (cron) or F-303 inbound HMAC webhook trigger.
 type AgentTrigger struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	AgentID     string `json:"agent_id"`
-	Kind        string `json:"kind"` // "schedule" | "webhook"
-	Name        string `json:"name,omitempty"`
-	CronExpr    string `json:"cron_expr,omitempty"`
-	Prompt      string `json:"prompt,omitempty"`
-	Enabled     bool   `json:"enabled"`
-	SecretID    string `json:"-"` // internal reference to keys vault only
-	WebhookPath string `json:"webhook_path,omitempty"`
-	WebhookURL  string `json:"webhook_url,omitempty"`
-	LastFiredAt string `json:"last_fired_at,omitempty"`
-	CreatedAt   string `json:"created_at"`
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id,omitempty"`
+	AgentID          string `json:"agent_id"`
+	Kind             string `json:"kind"` // "schedule" | "webhook" | "condition_watch"
+	Name             string `json:"name,omitempty"`
+	CronExpr         string `json:"cron_expr,omitempty"`
+	Prompt           string `json:"prompt,omitempty"`
+	PinnedRevisionID string `json:"pinned_revision_id,omitempty"` // F-142/F-305 trigger pin
+	Enabled          bool   `json:"enabled"`
+	SecretID         string `json:"-"` // internal reference to keys vault only
+	WebhookPath      string `json:"webhook_path,omitempty"`
+	WebhookURL       string `json:"webhook_url,omitempty"`
+	LastFiredAt      string `json:"last_fired_at,omitempty"`
+	CreatedAt        string `json:"created_at"`
+}
+
+// IntakeRecord is a persisted D-44 Trigger Intake Gate audit record (F-305).
+// It NEVER contains raw message or webhook body content.
+type IntakeRecord struct {
+	ID          string              `json:"id"`
+	WorkspaceID string              `json:"workspace_id"`
+	AgentID     string              `json:"agent_id"`
+	TriggerKind string              `json:"trigger_kind"`
+	IntakeKey   string              `json:"intake_key,omitempty"`
+	Provenance  manifest.Provenance `json:"provenance"`
+	RevisionID  string              `json:"revision_id,omitempty"`
+	Pinned      bool                `json:"pinned,omitempty"`
+	Accepted    bool                `json:"accepted"`
+	Reason      string              `json:"reason,omitempty"`
+	RunID       string              `json:"run_id,omitempty"`
+	OccurredAt  time.Time           `json:"occurred_at"`
 }
 
 // Connection matches web/src/lib/types.ts Connection interface (secret NEVER stored here!).
@@ -949,28 +968,34 @@ func templateBlocksAndBrain(templateID, name string, autonomy manifest.AutonomyL
 // --- Encrypted Snapshot Persistence ---
 
 type persistedSnapshot struct {
-	Initialized       bool                           `json:"initialized"`
-	Workspaces        map[string]*Workspace          `json:"workspaces"`
-	Memberships       []Membership                   `json:"memberships"`
-	Agents            map[string]*Agent              `json:"agents"`
-	Runs              map[string]*Run                `json:"runs"`
-	Approvals         map[string]*Approval           `json:"approvals"`
-	Connections          map[string]*Connection         `json:"connections"`
-	ConnectionSecrets    map[string]string              `json:"connection_secrets,omitempty"`
-	ModelProviders       map[string]*ModelProvider      `json:"model_providers,omitempty"`
-	ModelProviderSecrets map[string]string              `json:"model_provider_secrets,omitempty"`
-	Triggers             map[string]*AgentTrigger       `json:"triggers,omitempty"`
-	TriggerSecretIDs  map[string]string              `json:"trigger_secret_ids,omitempty"`
-	TriggerSecrets    map[string]string              `json:"trigger_secrets,omitempty"`
-	Settings          map[string]UserSettings        `json:"settings"`
-	ChatHistory       map[string][]ChatMessageRecord `json:"chat_history"`
-	Auth              auth.Snapshot                  `json:"auth"`
-	Brain             brain.Snapshot                 `json:"brain"`
-	Audit             audit.Snapshot                 `json:"audit"`
-	Knowledge         knowledge.Snapshot             `json:"knowledge,omitempty"`
-	Marketplace       marketplace.Snapshot           `json:"marketplace,omitempty"`
-	Notifications     NotificationSnapshot           `json:"notifications,omitempty"`
-	Usage             UsageSnapshot                  `json:"usage,omitempty"`
+	Initialized            bool                              `json:"initialized"`
+	WorkspaceIDs           []string                          `json:"workspace_ids,omitempty"`
+	PerWorkspaceEnvelopes  bool                              `json:"per_workspace_envelopes,omitempty"`
+	Workspaces             map[string]*Workspace             `json:"workspaces,omitempty"`
+	Memberships            []Membership                      `json:"memberships,omitempty"`
+	Agents                 map[string]*Agent                 `json:"agents,omitempty"`
+	Runs                   map[string]*Run                   `json:"runs,omitempty"`
+	Approvals              map[string]*Approval              `json:"approvals,omitempty"`
+	Connections            map[string]*Connection            `json:"connections,omitempty"`
+	ConnectionSecrets      map[string]string                 `json:"connection_secrets,omitempty"`
+	ModelProviders         map[string]*ModelProvider         `json:"model_providers,omitempty"`
+	ModelProviderSecrets   map[string]string                 `json:"model_provider_secrets,omitempty"`
+	Triggers               map[string]*AgentTrigger          `json:"triggers,omitempty"`
+	TriggerSecretIDs       map[string]string                 `json:"trigger_secret_ids,omitempty"`
+	TriggerSecrets         map[string]string                 `json:"trigger_secrets,omitempty"`
+	Settings               map[string]UserSettings           `json:"settings"`
+	ChatHistory            map[string][]ChatMessageRecord    `json:"chat_history,omitempty"`
+	IntakeRecords          []IntakeRecord                    `json:"intake_records,omitempty"`
+	ProcessedWebhookEvents map[string]map[string]time.Time   `json:"processed_webhook_events,omitempty"`
+	RequestIDToRun         map[string]map[string]string      `json:"request_id_to_run,omitempty"`
+	C3SideValues           map[string]C3SideValue            `json:"c3_side_values,omitempty"`
+	Auth                   auth.Snapshot                     `json:"auth"`
+	Brain                  brain.Snapshot                    `json:"brain,omitempty"`
+	Audit                  audit.Snapshot                    `json:"audit"`
+	Knowledge              knowledge.Snapshot                `json:"knowledge,omitempty"`
+	Marketplace            marketplace.Snapshot              `json:"marketplace,omitempty"`
+	Notifications          NotificationSnapshot              `json:"notifications,omitempty"`
+	Usage                  UsageSnapshot                     `json:"usage,omitempty"`
 }
 
 var (
@@ -985,6 +1010,100 @@ var (
 )
 
 func (s *Server) saveSnapshotLocked() error {
+	wsIDs := s.listWorkspaceIDsSortedLocked()
+
+	// F-810 + F-809: When keysClient or PG DB is configured, seal each workspace strictly
+	// under its OWN per-workspace key (never sharing a single installation key across workspaces!).
+	usePerWorkspace := s.keysClient != nil && s.statePath != ""
+	if usePerWorkspace || s.db != nil {
+		for _, wsID := range wsIDs {
+			if err := s.saveWorkspaceLocked(wsID); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Build installation/platform snapshot.
+	platformMPs := make(map[string]*ModelProvider)
+	platformMPSecrets := make(map[string]string)
+	for id, mp := range s.modelProviders {
+		if mp == nil {
+			continue
+		}
+		if !usePerWorkspace || mp.WorkspaceID == "" {
+			platformMPs[id] = mp
+			if mp.SecretID != "" {
+				platformMPSecrets[id] = mp.SecretID
+			}
+		}
+	}
+
+	var snap persistedSnapshot
+	if usePerWorkspace {
+		snap = persistedSnapshot{
+			Initialized:           s.initialized,
+			WorkspaceIDs:          wsIDs,
+			PerWorkspaceEnvelopes: true,
+			ModelProviders:        platformMPs,
+			ModelProviderSecrets:  platformMPSecrets,
+			Settings:              s.settingsByAcct,
+			Auth:                  s.authSvc.ExportSnapshot(),
+			Audit:                 s.auditSvc.ExportSnapshot(),
+			Knowledge:             s.knowledgeSvc.ExportSnapshot(),
+			Marketplace:           s.marketSvc.ExportSnapshot(),
+			Notifications:         s.notifyRouter.ExportSnapshot(),
+			Usage:                 s.usageMeter.ExportSnapshot(),
+		}
+	} else {
+		connSecrets := make(map[string]string, len(s.connections))
+		for id, c := range s.connections {
+			if c != nil && c.SecretID != "" {
+				connSecrets[id] = c.SecretID
+			}
+		}
+		trigSecretIDs := make(map[string]string, len(s.triggers))
+		for id, tr := range s.triggers {
+			if tr != nil && tr.SecretID != "" {
+				trigSecretIDs[id] = tr.SecretID
+			}
+		}
+		snap = persistedSnapshot{
+			Initialized:            s.initialized,
+			WorkspaceIDs:           wsIDs,
+			Workspaces:             s.workspaces,
+			Memberships:            s.memberships,
+			Agents:                 s.agents,
+			Runs:                   s.runs,
+			Approvals:              s.approvals,
+			Connections:            s.connections,
+			ConnectionSecrets:      connSecrets,
+			ModelProviders:         platformMPs,
+			ModelProviderSecrets:   platformMPSecrets,
+			Triggers:               s.triggers,
+			TriggerSecretIDs:       trigSecretIDs,
+			TriggerSecrets:         s.triggerSecrets,
+			Settings:               s.settingsByAcct,
+			ChatHistory:            s.chatHistory,
+			IntakeRecords:          s.intakeRecords,
+			ProcessedWebhookEvents: s.processedWebhooks,
+			RequestIDToRun:         s.requestIDToRun,
+			C3SideValues:           s.c3SideValues,
+			Auth:                   s.authSvc.ExportSnapshot(),
+			Brain:                  s.brainStore.ExportSnapshot(),
+			Audit:                  s.auditSvc.ExportSnapshot(),
+			Knowledge:              s.knowledgeSvc.ExportSnapshot(),
+			Marketplace:            s.marketSvc.ExportSnapshot(),
+			Notifications:          s.notifyRouter.ExportSnapshot(),
+			Usage:                  s.usageMeter.ExportSnapshot(),
+		}
+	}
+
+	if s.db != nil {
+		if err := s.syncInstallToPG(context.Background(), &snap); err != nil {
+			return err
+		}
+	}
+
 	if s.statePath == "" {
 		return nil
 	}
@@ -999,48 +1118,6 @@ func (s *Server) saveSnapshotLocked() error {
 		if subtle.ConstantTimeCompare(onDiskKey, s.snapshotDEK) != 1 {
 			return ErrSnapshotKeyChanged
 		}
-	}
-	connSecrets := make(map[string]string, len(s.connections))
-	for id, c := range s.connections {
-		if c != nil && c.SecretID != "" {
-			connSecrets[id] = c.SecretID
-		}
-	}
-	mpSecrets := make(map[string]string, len(s.modelProviders))
-	for id, mp := range s.modelProviders {
-		if mp != nil && mp.SecretID != "" {
-			mpSecrets[id] = mp.SecretID
-		}
-	}
-	trigSecretIDs := make(map[string]string, len(s.triggers))
-	for id, tr := range s.triggers {
-		if tr != nil && tr.SecretID != "" {
-			trigSecretIDs[id] = tr.SecretID
-		}
-	}
-	snap := persistedSnapshot{
-		Initialized:          s.initialized,
-		Workspaces:           s.workspaces,
-		Memberships:          s.memberships,
-		Agents:               s.agents,
-		Runs:                 s.runs,
-		Approvals:            s.approvals,
-		Connections:          s.connections,
-		ConnectionSecrets:    connSecrets,
-		ModelProviders:       s.modelProviders,
-		ModelProviderSecrets: mpSecrets,
-		Triggers:             s.triggers,
-		TriggerSecretIDs:  trigSecretIDs,
-		TriggerSecrets:    s.triggerSecrets,
-		Settings:          s.settingsByAcct,
-		ChatHistory:       s.chatHistory,
-		Auth:              s.authSvc.ExportSnapshot(),
-		Brain:             s.brainStore.ExportSnapshot(),
-		Audit:             s.auditSvc.ExportSnapshot(),
-		Knowledge:         s.knowledgeSvc.ExportSnapshot(),
-		Marketplace:       s.marketSvc.ExportSnapshot(),
-		Notifications:     s.notifyRouter.ExportSnapshot(),
-		Usage:             s.usageMeter.ExportSnapshot(),
 	}
 
 	ct, err := envelope.EncryptBody("core.state_snapshot", "installation", "", "core-state-v1", s.snapshotDEK, snap)
@@ -1057,20 +1134,9 @@ func (s *Server) saveSnapshotLocked() error {
 	return os.Rename(tmp, s.statePath)
 }
 
-func (s *Server) loadSnapshotIfExists() error {
-	if s.statePath == "" {
-		return nil
-	}
-	ct, err := os.ReadFile(s.statePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	var snap persistedSnapshot
-	if err := envelope.DecryptBody("core.state_snapshot", "installation", "", "core-state-v1", s.snapshotDEK, ct, &snap); err != nil {
-		return fmt.Errorf("core: decrypt state snapshot: %w", err)
+func (s *Server) applyInstallSnapshotLocked(snap *persistedSnapshot) {
+	if snap == nil {
+		return
 	}
 	s.initialized = snap.Initialized
 	if snap.Workspaces != nil {
@@ -1122,13 +1188,68 @@ func (s *Server) loadSnapshotIfExists() error {
 	if snap.ChatHistory != nil {
 		s.chatHistory = snap.ChatHistory
 	}
+	if snap.IntakeRecords != nil {
+		s.intakeRecords = snap.IntakeRecords
+	}
+	if snap.ProcessedWebhookEvents != nil {
+		s.processedWebhooks = snap.ProcessedWebhookEvents
+	}
+	if snap.RequestIDToRun != nil {
+		s.requestIDToRun = snap.RequestIDToRun
+	}
+	if snap.C3SideValues != nil {
+		s.c3SideValues = snap.C3SideValues
+	}
 	s.authSvc.ImportSnapshot(snap.Auth)
-	s.brainStore.ImportSnapshot(snap.Brain)
+	if len(snap.Brain.ByAgent) > 0 {
+		s.brainStore.ImportSnapshot(snap.Brain)
+	}
 	s.auditSvc.ImportSnapshot(snap.Audit)
 	s.knowledgeSvc.ImportSnapshot(snap.Knowledge)
 	s.marketSvc.ImportSnapshot(snap.Marketplace)
 	s.notifyRouter.ImportSnapshot(snap.Notifications)
 	s.usageMeter.ImportSnapshot(snap.Usage)
+}
+
+func (s *Server) loadSnapshotIfExists() error {
+	// Prefer PostgreSQL 17+ FORCE RLS storage when DB is attached (F-809).
+	if s.db != nil {
+		loaded, err := s.loadFromPG(context.Background())
+		if err != nil {
+			return err
+		}
+		if loaded {
+			return nil
+		}
+	}
+	if s.statePath == "" {
+		return nil
+	}
+	ct, err := os.ReadFile(s.statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var snap persistedSnapshot
+	if err := envelope.DecryptBody("core.state_snapshot", "installation", "", "core-state-v1", s.snapshotDEK, ct, &snap); err != nil {
+		return fmt.Errorf("core: decrypt state snapshot: %w", err)
+	}
+	s.applyInstallSnapshotLocked(&snap)
+
+	// Load per-workspace keys-wrapped encrypted envelopes (F-810, SR-52).
+	if snap.PerWorkspaceEnvelopes && s.keysClient != nil {
+		for _, wsID := range snap.WorkspaceIDs {
+			if err := s.loadWorkspaceEnvelopeLocked(wsID); err != nil {
+				// Crypto-shredded workspaces stay cryptographically unreadable without blocking others (AC-810-3).
+				if isKeyDestroyedError(err) {
+					continue
+				}
+				return err
+			}
+		}
+	}
 	return nil
 }
 

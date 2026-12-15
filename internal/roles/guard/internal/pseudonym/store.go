@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +52,26 @@ var (
 type RunKeyClient interface {
 	WrapDEK(ctx context.Context, req rpc.WrapDEKReq) (*rpc.WrapDEKResp, error)
 	UnwrapDEK(ctx context.Context, req rpc.UnwrapDEKReq) (*rpc.UnwrapDEKResp, error)
+}
+
+// PersistedRunBlob stores strictly encrypted D-53 & D-55 payloads plus the keys-wrapped Run DEK.
+// Plaintext DEKs and plaintext PII MUST NEVER appear in PersistedRunBlob (OD-154, OD-156, TC-307-8).
+type PersistedRunBlob struct {
+	WorkspaceID   string `json:"workspace_id"`
+	RunID         string `json:"run_id"`
+	WrappedDEK    []byte `json:"wrapped_dek"`
+	KeyVersion    int    `json:"key_version"`
+	PseudonymBody []byte `json:"pseudonym_body,omitempty"`
+	AccumBody     []byte `json:"accum_body,omitempty"`
+	Tainted       bool   `json:"tainted,omitempty"`
+}
+
+// BackingStore persists encrypted Run-scoped D-53/D-55 state in Guard's isolated storage
+// (dedicated Guard PostgreSQL DB 001_guard.sql or encrypted local Guard dir, F-405).
+type BackingStore interface {
+	SaveRunState(ctx context.Context, blob PersistedRunBlob) error
+	LoadRunState(ctx context.Context, workspaceID, runID string) (*PersistedRunBlob, error)
+	DeleteRunState(ctx context.Context, workspaceID, runID string) error
 }
 
 var rePseudonymToken = regexp.MustCompile(`\{\{PII_[A-Z]+_[0-9]+\}\}`)
@@ -97,6 +118,7 @@ type ExfilCheckResult struct {
 type Store struct {
 	mu        sync.Mutex
 	keyClient RunKeyClient
+	backing   BackingStore
 	runs      map[runKey]*runState
 	endedRuns map[runKey]struct{}
 }
@@ -104,8 +126,15 @@ type Store struct {
 // NewStore creates a new Run-scoped D-53/D-55 store. When keyClient is nil,
 // standalone ephemeral AES-256-GCM per-Run keys are generated locally.
 func NewStore(keyClient RunKeyClient) *Store {
+	return NewStoreWithBacking(keyClient, nil)
+}
+
+// NewStoreWithBacking creates a Run-scoped D-53/D-55 store backed by an isolated
+// Guard persistence store (Guard PG DB or Guard data directory, F-405 / TC-307-8).
+func NewStoreWithBacking(keyClient RunKeyClient, backing BackingStore) *Store {
 	return &Store{
 		keyClient: keyClient,
+		backing:   backing,
 		runs:      make(map[runKey]*runState),
 		endedRuns: make(map[runKey]struct{}),
 	}
@@ -134,6 +163,9 @@ func (s *Store) MarkTainted(ctx context.Context, workspaceID, runID string) erro
 		return err
 	}
 	st.injectionTainted = true
+	if err := s.persistLocked(ctx, workspaceID, runID, st); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -186,6 +218,9 @@ func (s *Store) Pseudonymize(ctx context.Context, workspaceID, runID, category, 
 		category:   tag,
 		ciphertext: ct,
 	}
+	if err := s.persistLocked(ctx, workspaceID, runID, st); err != nil {
+		return "", err
+	}
 	return placeholder, nil
 }
 
@@ -204,6 +239,20 @@ func (s *Store) Restore(ctx context.Context, workspaceID, runID, text string) (s
 		return "", ErrRunEnded
 	}
 	st, ok := s.runs[k]
+	if !ok && s.backing != nil {
+		loaded, loadErr := s.loadFromBackingLocked(ctx, workspaceID, runID)
+		if loadErr != nil {
+			// Fail closed whenever placeholders cannot be restored (OD-156 / QA-19 / TC-307-8).
+			if strings.Contains(text, "{{PII_") {
+				return "", loadErr
+			}
+			return text, nil
+		}
+		if loaded != nil {
+			st = loaded
+			ok = true
+		}
+	}
 	if !ok || len(st.tokenToEnc) == 0 || !strings.Contains(text, "{{PII_") {
 		return text, nil
 	}
@@ -267,6 +316,23 @@ func (s *Store) GetOutboundTail(ctx context.Context, workspaceID, runID string) 
 		return "", ErrRunEnded
 	}
 	st, ok := s.runs[k]
+	if !ok && s.backing != nil {
+		loaded, loadErr := s.loadFromBackingLocked(ctx, workspaceID, runID)
+		if loadErr != nil {
+			// If keys also rebooted (OD-109 RAM-only Run key wiped), the orphaned pre-reboot
+			// blob is unreadable by design. Remove the orphan; subsequent RecordOutbound/WrapDEK
+			// STILL fails closed if the Run key was destroyed or keys is unavailable!
+			if errors.Is(loadErr, ErrKeyOperationFailed) {
+				_ = s.backing.DeleteRunState(ctx, workspaceID, runID)
+				return "", nil
+			}
+			return "", loadErr
+		}
+		if loaded != nil {
+			st = loaded
+			ok = true
+		}
+	}
 	if !ok || len(st.tailCiphertext) == 0 {
 		return "", nil
 	}
@@ -334,6 +400,9 @@ func (s *Store) RecordOutbound(ctx context.Context, workspaceID, runID string, s
 		st.tailCiphertext = ct
 	}
 
+	if err := s.persistLocked(ctx, workspaceID, runID, st); err != nil {
+		return nil, err
+	}
 	res := &ExfilCheckResult{
 		TotalSensitiveBytes: st.totalSensitiveBytes,
 		UniqueSensitive:     len(st.uniqueSensitive),
@@ -355,6 +424,9 @@ func (s *Store) PurgeRun(workspaceID, runID string) {
 
 	k := runKey{workspaceID: workspaceID, runID: runID}
 	s.endedRuns[k] = struct{}{}
+	if s.backing != nil {
+		_ = s.backing.DeleteRunState(context.Background(), workspaceID, runID)
+	}
 
 	st, ok := s.runs[k]
 	if !ok {
@@ -388,6 +460,22 @@ func (s *Store) getOrCreateLocked(ctx context.Context, workspaceID, runID string
 	}
 	if st, ok := s.runs[k]; ok {
 		return st, nil
+	}
+	if s.backing != nil {
+		loaded, loadErr := s.loadFromBackingLocked(ctx, workspaceID, runID)
+		if loadErr != nil {
+			// If keys also rebooted (OD-109 RAM-only Run key wiped) and engine provisioned a fresh
+			// Run key during F-307 startup recovery, the orphaned pre-reboot blob is crypto-shredded
+			// by design. Delete the unreadable orphan and fall through to WrapDEK (which STILL fails
+			// closed if the Run key is destroyed or keys is unavailable!).
+			if errors.Is(loadErr, ErrKeyOperationFailed) {
+				_ = s.backing.DeleteRunState(ctx, workspaceID, runID)
+			} else {
+				return nil, loadErr
+			}
+		} else if loaded != nil {
+			return loaded, nil
+		}
 	}
 
 	dek := make([]byte, 32)
@@ -494,4 +582,161 @@ func decryptGCM(dek, sealed, aad []byte) ([]byte, error) {
 		return nil, errors.New("ciphertext too short")
 	}
 	return gcm.Open(nil, sealed[:ns], sealed[ns:], aad)
+}
+
+type persistedPseudonymBody struct {
+	NextSeq     map[string]int                      `json:"next_seq"`
+	HMACToToken map[string]string                   `json:"hmac_to_token"`
+	TokenToEnc  map[string]persistedEncryptedEntry  `json:"token_to_enc"`
+}
+
+type persistedEncryptedEntry struct {
+	Category   string `json:"category"`
+	Ciphertext []byte `json:"ciphertext"`
+}
+
+type persistedAccumBody struct {
+	TotalSensitiveBytes int      `json:"total_sensitive_bytes"`
+	UniqueSensitive     []string `json:"unique_sensitive"`
+	TailCiphertext      []byte   `json:"tail_ciphertext,omitempty"`
+	InjectionTainted    bool     `json:"injection_tainted"`
+}
+
+func (s *Store) persistLocked(ctx context.Context, workspaceID, runID string, st *runState) error {
+	if s.backing == nil || s.keyClient == nil || len(st.wrappedDEK) == 0 {
+		// Only persist when wrappedDEK is protected by keys Zone 2 Run key (never persist raw DEKs!).
+		return nil
+	}
+	pMap := make(map[string]persistedEncryptedEntry, len(st.tokenToEnc))
+	for tok, e := range st.tokenToEnc {
+		pMap[tok] = persistedEncryptedEntry{
+			Category:   e.category,
+			Ciphertext: append([]byte(nil), e.ciphertext...),
+		}
+	}
+	pPlain, err := json.Marshal(persistedPseudonymBody{
+		NextSeq:     st.nextSeq,
+		HMACToToken: st.hmacToToken,
+		TokenToEnc:  pMap,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: marshal pseudonym state: %v", ErrKeyOperationFailed, err)
+	}
+	defer clear(pPlain)
+	pBody, err := encryptGCM(st.dek, pPlain, buildAAD(workspaceID, "guard.pseudonym_mapping", runID, "state"))
+	if err != nil {
+		return fmt.Errorf("%w: encrypt pseudonym state: %v", ErrKeyOperationFailed, err)
+	}
+
+	uniq := make([]string, 0, len(st.uniqueSensitive))
+	for k := range st.uniqueSensitive {
+		uniq = append(uniq, k)
+	}
+	aPlain, err := json.Marshal(persistedAccumBody{
+		TotalSensitiveBytes: st.totalSensitiveBytes,
+		UniqueSensitive:     uniq,
+		TailCiphertext:      st.tailCiphertext,
+		InjectionTainted:    st.injectionTainted,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: marshal accum state: %v", ErrKeyOperationFailed, err)
+	}
+	defer clear(aPlain)
+	aBody, err := encryptGCM(st.dek, aPlain, buildAAD(workspaceID, "guard.run_accumulation", runID, "state"))
+	if err != nil {
+		return fmt.Errorf("%w: encrypt accum state: %v", ErrKeyOperationFailed, err)
+	}
+
+	return s.backing.SaveRunState(ctx, PersistedRunBlob{
+		WorkspaceID:   workspaceID,
+		RunID:         runID,
+		WrappedDEK:    append([]byte(nil), st.wrappedDEK...),
+		KeyVersion:    st.keyVersion,
+		PseudonymBody: pBody,
+		AccumBody:     aBody,
+		Tainted:       st.injectionTainted,
+	})
+}
+
+func (s *Store) loadFromBackingLocked(ctx context.Context, workspaceID, runID string) (*runState, error) {
+	if s.backing == nil || s.keyClient == nil {
+		return nil, nil
+	}
+	blob, err := s.backing.LoadRunState(ctx, workspaceID, runID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: load guard backing state: %v", ErrKeyOperationFailed, err)
+	}
+	if blob == nil || len(blob.WrappedDEK) == 0 {
+		return nil, nil
+	}
+	if blob.WorkspaceID != workspaceID || blob.RunID != runID {
+		return nil, fmt.Errorf("%w: workspace/run boundary mismatch on guard backing state", ErrKeyOperationFailed)
+	}
+	unwrapResp, err := s.keyClient.UnwrapDEK(ctx, rpc.UnwrapDEKReq{
+		Scope:      rpc.KeyScopeRun,
+		ScopeID:    runKeyScopeID(workspaceID, runID),
+		Table:      "guard.pseudonym_mapping",
+		RecordID:   runID,
+		WrappedDEK: blob.WrappedDEK,
+		KeyVersion: blob.KeyVersion,
+	})
+	if err != nil || unwrapResp == nil || len(unwrapResp.PlaintextDEK) != 32 {
+		return nil, fmt.Errorf("%w: unwrap persisted run DEK failed: %v", ErrKeyOperationFailed, err)
+	}
+	dek := unwrapResp.PlaintextDEK
+	st := &runState{
+		dek:              dek,
+		wrappedDEK:       append([]byte(nil), blob.WrappedDEK...),
+		keyVersion:       blob.KeyVersion,
+		nextSeq:          make(map[string]int),
+		hmacToToken:      make(map[string]string),
+		tokenToEnc:       make(map[string]encryptedEntry),
+		uniqueSensitive:  make(map[string]struct{}),
+		injectionTainted: blob.Tainted,
+	}
+	if len(blob.PseudonymBody) > 0 {
+		pPlain, decErr := decryptGCM(dek, blob.PseudonymBody, buildAAD(workspaceID, "guard.pseudonym_mapping", runID, "state"))
+		if decErr != nil {
+			clear(dek)
+			return nil, fmt.Errorf("%w: decrypt pseudonym state: %v", ErrKeyOperationFailed, decErr)
+		}
+		var pb persistedPseudonymBody
+		uErr := json.Unmarshal(pPlain, &pb)
+		clear(pPlain)
+		if uErr != nil {
+			clear(dek)
+			return nil, fmt.Errorf("%w: decode pseudonym state: %v", ErrKeyOperationFailed, uErr)
+		}
+		if pb.NextSeq != nil {
+			st.nextSeq = pb.NextSeq
+		}
+		if pb.HMACToToken != nil {
+			st.hmacToToken = pb.HMACToToken
+		}
+		for tok, e := range pb.TokenToEnc {
+			st.tokenToEnc[tok] = encryptedEntry{category: e.Category, ciphertext: e.Ciphertext}
+		}
+	}
+	if len(blob.AccumBody) > 0 {
+		aPlain, decErr := decryptGCM(dek, blob.AccumBody, buildAAD(workspaceID, "guard.run_accumulation", runID, "state"))
+		if decErr != nil {
+			clear(dek)
+			return nil, fmt.Errorf("%w: decrypt accum state: %v", ErrKeyOperationFailed, decErr)
+		}
+		var ab persistedAccumBody
+		uErr := json.Unmarshal(aPlain, &ab)
+		clear(aPlain)
+		if uErr != nil {
+			clear(dek)
+			return nil, fmt.Errorf("%w: decode accum state: %v", ErrKeyOperationFailed, uErr)
+		}
+		st.totalSensitiveBytes = ab.TotalSensitiveBytes
+		st.tailCiphertext = ab.TailCiphertext
+		st.injectionTainted = ab.InjectionTainted || blob.Tainted
+		for _, item := range ab.UniqueSensitive {
+			st.uniqueSensitive[item] = struct{}{}
+		}
+	}
+	s.runs[runKey{workspaceID: workspaceID, runID: runID}] = st
+	return st, nil
 }

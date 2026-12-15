@@ -757,6 +757,287 @@ func (s *Store) BatchUnwrapDEK(caller serviceauth.Role, req rpc.BatchUnwrapDEKRe
 	return &rpc.BatchUnwrapDEKResp{Items: out}, nil
 }
 
+// RewrapDEK re-wraps an existing wrapped DEK under the active version of the same
+// scope KEK without ever returning plaintext key material to the caller (F-810).
+func (s *Store) RewrapDEK(caller serviceauth.Role, req rpc.RewrapDEKReq) (*rpc.RewrapDEKResp, error) {
+	if caller != serviceauth.RoleCore {
+		return nil, fmt.Errorf("%w: only core may rewrap DEKs", ErrAccessDenied)
+	}
+	if req.Scope == rpc.KeyScopeRun {
+		return nil, fmt.Errorf("%w: run DEKs cannot be rewrapped", ErrRunKeyForbidden)
+	}
+	if err := ValidateDEKACL(caller, req.Scope, req.Table); err != nil {
+		return nil, err
+	}
+	if req.KeyVersion <= 0 {
+		return nil, fmt.Errorf("%w: key_version must be >= 1", ErrInvalidArgument)
+	}
+	aad, err := BuildDEKAAD(req.Scope, req.ScopeID, req.Table, req.RecordID)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+	vk, err := s.resolveZone1DEKKeyLocked(req.Scope, req.ScopeID, false)
+	if err != nil {
+		return nil, err
+	}
+	oldEntry, ok := vk.Versions[req.KeyVersion]
+	if !ok || oldEntry == nil {
+		return nil, fmt.Errorf("%w: version %d", ErrKeyVersionNotFound, req.KeyVersion)
+	}
+	pt, err := openGCM(oldEntry.aead, req.WrappedDEK, aad)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(pt)
+
+	activeEntry := vk.Versions[vk.ActiveVersion]
+	if activeEntry == nil {
+		return nil, ErrKeyVersionNotFound
+	}
+	if activeEntry.wrapCounter.Load() >= s.maxWrapsPerVersion {
+		rotated, rotErr := s.rotateVersionedKeyLocked(vk)
+		if rotErr != nil {
+			return nil, rotErr
+		}
+		if err := s.persistZone1Locked(); err != nil {
+			// Roll back uncommitted rotation so old active version stays intact (TC-810-5).
+			zeroVersionEntry(rotated)
+			delete(vk.Versions, rotated.Version)
+			vk.ActiveVersion = activeEntry.Version
+			return nil, err
+		}
+		activeEntry = rotated
+	}
+	activeEntry.wrapCounter.Add(1)
+	wrapped, err := sealGCM(activeEntry.aead, pt, aad)
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.RewrapDEKResp{
+		WrappedDEK:      wrapped,
+		KeyVersion:      activeEntry.Version,
+		PreviousVersion: req.KeyVersion,
+	}, nil
+}
+
+// RotateKey rotates the requested Zone 1 key (or master root key when scope=install & purpose=master_root)
+// while preserving prior key versions so existing ciphertexts remain decryptable until rewrapped (F-810).
+// On persistence failure, the in-memory rotation is rolled back so old keys stay active (TC-810-5).
+func (s *Store) RotateKey(caller serviceauth.Role, req rpc.RotateKeyReq) (*rpc.RotateKeyResp, error) {
+	if caller != serviceauth.RoleCore {
+		return nil, fmt.Errorf("%w: only core may rotate keys", ErrAccessDenied)
+	}
+	purpose := strings.ToLower(strings.TrimSpace(req.Purpose))
+	if req.Scope == rpc.KeyScopeInstall && purpose == "master_root" {
+		return s.rotateMasterRootKey()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+
+	var targets []*versionedKey
+	switch req.Scope {
+	case rpc.KeyScopeWorkspace:
+		b, err := s.getWorkspaceBundleLocked(req.ScopeID)
+		if err != nil {
+			return nil, err
+		}
+		switch purpose {
+		case "", "all":
+			targets = []*versionedKey{b.Data, b.Lookup, b.Pseudonym, b.Log, b.Fingerprint, b.DC3Field}
+		case "data":
+			targets = []*versionedKey{b.Data}
+		case "lookup":
+			targets = []*versionedKey{b.Lookup}
+		case "pseudonym":
+			targets = []*versionedKey{b.Pseudonym}
+		case "log":
+			targets = []*versionedKey{b.Log}
+		case "fingerprint":
+			targets = []*versionedKey{b.Fingerprint}
+		case "dc3_field":
+			targets = []*versionedKey{b.DC3Field}
+		default:
+			return nil, fmt.Errorf("%w: unsupported workspace key purpose %q", ErrInvalidArgument, req.Purpose)
+		}
+	case rpc.KeyScopeAccount:
+		if req.ScopeID == "" {
+			return nil, fmt.Errorf("%w: account scope_id required", ErrInvalidArgument)
+		}
+		if _, destroyed := s.state.DestroyedAccounts[req.ScopeID]; destroyed {
+			return nil, fmt.Errorf("%w: account %s", ErrKeyDestroyed, req.ScopeID)
+		}
+		vk, ok := s.state.Accounts[req.ScopeID]
+		if !ok {
+			return nil, fmt.Errorf("%w: account %s", ErrKeyNotFound, req.ScopeID)
+		}
+		targets = []*versionedKey{vk}
+	case rpc.KeyScopeInstall:
+		switch purpose {
+		case "", "data":
+			targets = []*versionedKey{s.state.InstallData}
+		case "lookup":
+			targets = []*versionedKey{s.state.InstallLookup}
+		case "pseudonym":
+			targets = []*versionedKey{s.state.InstallPseudonym}
+		case "platform_secret":
+			targets = []*versionedKey{s.state.PlatformSecret}
+		case "all":
+			targets = []*versionedKey{s.state.InstallData, s.state.InstallLookup, s.state.InstallPseudonym, s.state.InstallAudit, s.state.PlatformSecret}
+		default:
+			return nil, fmt.Errorf("%w: unsupported install key purpose %q", ErrInvalidArgument, req.Purpose)
+		}
+	case rpc.KeyScopeAudit:
+		targets = []*versionedKey{s.state.InstallAudit}
+	case rpc.KeyScopeMarket:
+		marketID := req.ScopeID
+		if marketID == "" {
+			marketID = "default"
+		}
+		vk, ok := s.state.MarketOps[marketID]
+		if !ok {
+			return nil, fmt.Errorf("%w: market %s", ErrKeyNotFound, marketID)
+		}
+		targets = []*versionedKey{vk}
+	default:
+		return nil, fmt.Errorf("%w: scope %s cannot be rotated", ErrAccessDenied, req.Scope)
+	}
+
+	type rollbackItem struct {
+		vk      *versionedKey
+		prevVer int
+		added   *keyVersionEntry
+	}
+	var rotated []rollbackItem
+	rollbackAll := func() {
+		for _, item := range rotated {
+			zeroVersionEntry(item.added)
+			delete(item.vk.Versions, item.added.Version)
+			item.vk.ActiveVersion = item.prevVer
+		}
+	}
+
+	for _, vk := range targets {
+		if vk == nil {
+			continue
+		}
+		prevVer := vk.ActiveVersion
+		entry, err := s.rotateVersionedKeyLocked(vk)
+		if err != nil {
+			rollbackAll()
+			return nil, err
+		}
+		rotated = append(rotated, rollbackItem{vk: vk, prevVer: prevVer, added: entry})
+	}
+	if len(rotated) == 0 {
+		return nil, ErrKeyNotFound
+	}
+	if err := s.persistZone1Locked(); err != nil {
+		rollbackAll()
+		return nil, err
+	}
+	return &rpc.RotateKeyResp{
+		KeyVersion:      rotated[0].added.Version,
+		PreviousVersion: rotated[0].prevVer,
+		Status:          "rotated",
+	}, nil
+}
+
+// rotateMasterRootKey generates a new 256-bit Platform Master Key, re-encrypts the entire
+// Zone 1 keystore under it, persists atomically, and ONLY destroys the old master key after
+// every key bundle has been safely re-wrapped (F-810 AC-810-7).
+func (s *Store) rotateMasterRootKey() (*rpc.RotateKeyResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+
+	newMaster, err := randomBytes(KeySize)
+	if err != nil {
+		return nil, err
+	}
+	newAEAD, err := newGCM(newMaster)
+	if err != nil {
+		clear(newMaster)
+		return nil, err
+	}
+
+	// Re-encrypt all Zone 1 workspace/account/install key bundles under the new master key first.
+	syncZone1Counters(s.state)
+	pt, err := json.Marshal(s.state)
+	if err != nil {
+		clear(newMaster)
+		return nil, fmt.Errorf("marshal zone 1 state: %w", err)
+	}
+	defer clear(pt)
+
+	enc, err := sealGCM(newAEAD, pt, []byte(zone1AAD))
+	if err != nil {
+		clear(newMaster)
+		return nil, fmt.Errorf("encrypt zone 1 state under new master key: %w", err)
+	}
+	blob := make([]byte, 0, len(zone1Magic)+len(enc))
+	blob = append(blob, zone1Magic...)
+	blob = append(blob, enc...)
+
+	// Persist new encrypted store and new master root key; keep old master intact if any write fails.
+	prevVer := s.state.FormatVersion
+	if prevVer <= 0 {
+		prevVer = 1
+	}
+	if err := WriteFileAtomic(s.storePath, blob, 0o600); err != nil {
+		clear(newMaster)
+		return nil, err
+	}
+	if err := WriteFileAtomic(s.rootKeyPath, newMaster, 0o600); err != nil {
+		// Restore old encrypted store with old master key so storePath & rootKeyPath never diverge.
+		_ = s.persistZone1Locked()
+		clear(newMaster)
+		return nil, err
+	}
+
+	// Only now destroy old master key material (AC-810-7).
+	oldMaster := s.masterKey
+	s.masterKey = newMaster
+	s.masterAEAD = newAEAD
+	clear(oldMaster)
+
+	return &rpc.RotateKeyResp{
+		KeyVersion:      prevVer + 1,
+		PreviousVersion: prevVer,
+		Status:          "rotated",
+	}, nil
+}
+
+// ValidateKeyBackupRetention enforces OD-127 / AC-810-9: key backup retention days
+// MUST NOT exceed data backup retention days.
+func ValidateKeyBackupRetention(keyBackupDays, dataBackupDays int) error {
+	if keyBackupDays <= 0 || dataBackupDays <= 0 {
+		return fmt.Errorf("%w: backup retention days must be positive", ErrInvalidArgument)
+	}
+	if keyBackupDays > dataBackupDays {
+		return fmt.Errorf("%w: key backup retention (%dd) cannot exceed data backup retention (%dd) (OD-127)", ErrInvalidArgument, keyBackupDays, dataBackupDays)
+	}
+	return nil
+}
+
+func zeroVersionEntry(e *keyVersionEntry) {
+	if e != nil {
+		clear(e.Key)
+		e.aead = nil
+	}
+}
+
 // WrapPlatformSecretDEK wraps a DEK under Zone 1's independent Platform Secret Key (ADR-030).
 // Intended strictly for internal in-process use by keys/internal/vault.
 func (s *Store) WrapPlatformSecretDEK(secretID string, plaintextDEK []byte) ([]byte, int, error) {

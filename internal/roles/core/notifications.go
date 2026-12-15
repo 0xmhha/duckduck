@@ -3,7 +3,6 @@ package core
 
 import (
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -514,10 +513,13 @@ func cloneNotification(n *Notification) *Notification {
 	return &cp
 }
 
-func newCoreID(prefix string) string {
-	var b [8]byte
+func newCoreID(_ string) string {
+	var b [16]byte
 	_, _ = io.ReadFull(rand.Reader, b[:])
-	return prefix + "-" + hex.EncodeToString(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // compiledNotificationRules mirrors all 69 canonical entries of spec/registries/notification_events.json (F-710).

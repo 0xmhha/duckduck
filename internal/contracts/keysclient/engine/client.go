@@ -40,3 +40,8 @@ func (c *Client) GetGuardPublicKey(ctx context.Context) (*rpc.GuardPublicKeyResp
 	var resp rpc.GuardPublicKeyResp
 	return &resp, c.uds.PostJSON(ctx, "/keys/v1/guard/pubkey", "guard_pubkey.get", struct{}{}, &resp)
 }
+
+func (c *Client) ComputeHMAC(ctx context.Context, req rpc.ComputeHMACReq) (*rpc.ComputeHMACResp, error) {
+	var resp rpc.ComputeHMACResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/hmac/compute", "hmac.compute", req, &resp)
+}

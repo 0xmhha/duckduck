@@ -915,16 +915,37 @@ func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
 	reqGood := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/"+whCreate.Trigger.ID, bytes.NewReader(whBody))
 	reqGood.Header.Set("Content-Type", "application/json")
 	reqGood.Header.Set("X-DuckDuck-Signature", validSig)
+	reqGood.Header.Set("X-DuckDuck-Timestamp", time.Now().UTC().Format(time.RFC3339))
+	reqGood.Header.Set("X-DuckDuck-Event-ID", "ord-101")
 	recGood := httptest.NewRecorder()
 	stack.coreSrv.Handler().ServeHTTP(recGood, reqGood)
-	if recGood.Code != http.StatusOK {
-		t.Fatalf("valid webhook HMAC expected 200, got %d: %s", recGood.Code, recGood.Body.String())
+	if recGood.Code != http.StatusAccepted {
+		t.Fatalf("valid webhook HMAC expected 202 Accepted, got %d: %s", recGood.Code, recGood.Body.String())
 	}
-	var whRunResp struct {
-		Run core.Run `json:"run"`
+	deadline := time.Now().Add(3 * time.Second)
+	var whCompleted bool
+	for time.Now().Before(deadline) {
+		runsRec := cli.do(http.MethodGet, "/api/v1/runs", nil, nil)
+		if runsRec.Code == http.StatusOK {
+			var runsResp struct {
+				Runs []core.Run `json:"runs"`
+			}
+			if err := json.Unmarshal(runsRec.Body.Bytes(), &runsResp); err == nil {
+				for _, r := range runsResp.Runs {
+					if r.TriggerLabel == "웹훅" && r.Status == "completed" {
+						whCompleted = true
+						break
+					}
+				}
+			}
+		}
+		if whCompleted {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if err := json.Unmarshal(recGood.Body.Bytes(), &whRunResp); err != nil || whRunResp.Run.Status != "completed" {
-		t.Fatalf("expected completed webhook run (unpoisoned after AWS key redaction), got err=%v status=%q body=%s", err, whRunResp.Run.Status, recGood.Body.String())
+	if !whCompleted {
+		t.Fatalf("expected async completed webhook run (unpoisoned after AWS key redaction) within 3s")
 	}
 
 	// 7. P0-1: Audit chain integrity across all recorded events!

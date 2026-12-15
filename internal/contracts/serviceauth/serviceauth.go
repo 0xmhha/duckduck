@@ -242,8 +242,9 @@ var compiledAllowlist = map[string]struct{}{
 	"core->engine:agent.unpause":      {},
 	"core->engine:plugin.invalidate":  {},
 
-	// -> core (internal plugin check & audit append)
+	// -> core (internal plugin check, run updates & audit append)
 	"engine->core:plugin.check":  {},
+	"engine->core:run.update":    {},
 	"engine->core:audit.append":  {},
 	"guard->core:audit.append":   {},
 	"egress->core:audit.append":  {},
