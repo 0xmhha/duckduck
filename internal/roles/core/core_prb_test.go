@@ -169,6 +169,13 @@ func newMockKeysService(kb *serviceauth.KeyBundle) *mockKeysService {
 	m.mux.Handle("/keys/v1/secret/delete", serviceauth.RequireCaller(keysID, "secret.delete", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]bool{"deleted": true})
 	})))
+	m.mux.Handle("/keys/v1/hmac/compute", serviceauth.RequireCaller(keysID, "hmac.compute", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.ComputeHMACReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mac := hmac.New(sha256.New, []byte("mock-hmac-key-"+req.ScopeID))
+		mac.Write(req.Input)
+		_ = json.NewEncoder(w).Encode(rpc.ComputeHMACResp{Digest: mac.Sum(nil), KeyVersion: 1})
+	})))
 	return m
 }
 

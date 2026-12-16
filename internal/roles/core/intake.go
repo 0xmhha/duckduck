@@ -205,8 +205,21 @@ func (s *Server) EvaluateTriggerIntake(ctx context.Context, req IntakeRequest) I
 		return reject(http.StatusTooManyRequests, "rate_limit_exceeded", "agent_run_rate_limit_exceeded", false, "")
 	}
 
-	// Step 8: Workspace usage quota check (F-305 #8).
-	if q := s.usageMeter.CheckQuota(req.WorkspaceID); !q.Allowed {
+	// Step 8: Workspace usage quota check — strictly fail-closed on quota store error (F-305 #8, F-822 MUST 5).
+	q, qErr := s.usageMeter.CheckQuotaErr(req.WorkspaceID)
+	if qErr != nil {
+		s.notifyRouter.Route(NotifyInput{
+			WorkspaceID: req.WorkspaceID,
+			AgentID:     ag.ID,
+			AgentName:   ag.Name,
+			EventKind:   "limit_reached_stopped",
+			Title:       "사용량 한도 저장소를 확인할 수 없어 새 실행을 멈췄어요",
+			Body:        "안전 우선 정책에 따라 사용량·한도 상태를 확인할 수 없을 때는 새 실행을 접수하지 않아요.",
+			TargetRef:   "quota-unavailable",
+		})
+		return reject(http.StatusServiceUnavailable, "quota_unavailable", "quota_store_unavailable", false, "")
+	}
+	if !q.Allowed {
 		return reject(http.StatusTooManyRequests, "quota_exceeded", "workspace_quota_exceeded", false, "")
 	}
 
@@ -825,6 +838,20 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if matchedTriggerID != "" && isTerminal {
 		s.recordScheduleTriggerOutcome(r.Context(), matchedTriggerID, req.WorkspaceID, req.AgentID, agentName, req.Run.Status, req.Run.TerminationReason)
+	}
+	// F-670: Track numeric-only completed plugin runs for rating eligibility (non-test runs only).
+	if req.Run.Status == "completed" && !existing.IsTestRun && len(req.Run.UsedPluginIDs) > 0 {
+		ownerAcct := ""
+		s.mu.RLock()
+		if ws := s.workspaces[req.WorkspaceID]; ws != nil {
+			ownerAcct = ws.OwnerID
+		}
+		s.mu.RUnlock()
+		if ownerAcct != "" {
+			for _, pid := range req.Run.UsedPluginIDs {
+				s.usageMeter.RecordPluginRun(req.WorkspaceID, ownerAcct, pid, "")
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, rpc.RunUpdateNotifyResp{Accepted: true})
 }

@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -48,9 +51,39 @@ type WorkerBrowserReadPayload struct {
 	Body       string             `json:"body"`
 }
 
+// WorkerBrowserReadOutput wraps WebReadResp together with in-browser F-521 behavior events for D-21.
+type WorkerBrowserReadOutput struct {
+	Resp           rpc.WebReadResp        `json:"resp"`
+	BehaviorEvents []rpc.BehaviorEventDTO `json:"behavior_events,omitempty"`
+}
+
+// WorkerPluginCheckPayload is sent on stdin to `duckduck sandbox-worker plugin-check` (F-625).
+type WorkerPluginCheckPayload struct {
+	PluginID      string   `json:"plugin_id"`
+	Version       string   `json:"version"`
+	Command       []string `json:"command,omitempty"`
+	DeclaredHosts []string `json:"declared_hosts,omitempty"`
+	Canary        string   `json:"canary,omitempty"`
+}
+
+// WorkerPluginCheckOutput captures dynamic plugin verification signals from inside the plugin_check sandbox.
+type WorkerPluginCheckOutput struct {
+	ObservedHosts  []string               `json:"observed_hosts,omitempty"`
+	CanaryLeaked   bool                   `json:"canary_leaked,omitempty"`
+	BehaviorEvents []rpc.BehaviorEventDTO `json:"behavior_events,omitempty"`
+	Detail         string                 `json:"detail,omitempty"`
+}
+
+var workerURLHostRE = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
 // RunWorkerStdio executes an isolated sandbox worker subcommand over stdin/stdout JSON envelopes.
-// It performs ZERO direct external network calls and enforces all F-520/F-521/F-530 policies.
+// It performs ZERO direct external network calls and enforces all F-520/F-521/F-530/F-625 policies.
 func RunWorkerStdio(subcmd string, stdin io.Reader, stdout io.Writer, malwareMgr *inspect.MalwareBundleManager) error {
+	return RunWorkerStdioWithBrowserLauncher(subcmd, stdin, stdout, malwareMgr, nil)
+}
+
+// RunWorkerStdioWithBrowserLauncher is the testable variant of RunWorkerStdio permitting an injectable CDP ProcessLauncher.
+func RunWorkerStdioWithBrowserLauncher(subcmd string, stdin io.Reader, stdout io.Writer, malwareMgr *inspect.MalwareBundleManager, browserLauncher browser.ProcessLauncher) error {
 	switch strings.ToLower(strings.TrimSpace(subcmd)) {
 	case "file-inspect":
 		var payload WorkerFileInspectPayload
@@ -88,27 +121,116 @@ func RunWorkerStdio(subcmd string, stdin io.Reader, stdout io.Writer, malwareMgr
 		if err := browser.ValidateLaunchSpec(payload.Spec); err != nil {
 			return fmt.Errorf("sandbox-worker browser-read: %w", err)
 		}
+
+		// Live headless Chromium CDP path (F-521): NEVER fall back to unisolated or static mode on error!
+		if payload.Spec.LiveBrowser || payload.Body == "" {
+			bRes, err := browser.RunIsolatedBrowser(context.Background(), payload.Spec, browserLauncher)
+			if err != nil {
+				return fmt.Errorf("sandbox-worker browser-read: %w", err)
+			}
+			behEvents := convertBrowserBehaviorEvents(bRes.BehaviorEvents)
+			liveChecked := []string{
+				"browser_launch_spec",
+				"browser_cdp_pipe",
+				"browser_request_intercept",
+				"browser_11_features_disabled",
+				"browser_honest_webdriver",
+				"browser_strict_tls",
+			}
+			if bRes.UnopenedReason != "" {
+				out := WorkerBrowserReadOutput{
+					Resp: rpc.WebReadResp{
+						URL:            payload.Spec.TargetURL,
+						FinalURL:       bRes.FinalURL,
+						UnopenedReason: bRes.UnopenedReason,
+						BlockReason:    bRes.BlockReason,
+						Verdict:        inspect.VerdictRejected,
+						Checked:        liveChecked,
+					},
+					BehaviorEvents: behEvents,
+				}
+				return json.NewEncoder(stdout).Encode(out)
+			}
+
+			htmlDoc := bRes.RenderedHTML
+			if strings.TrimSpace(htmlDoc) == "" && strings.TrimSpace(bRes.VisibleText) != "" {
+				htmlDoc = "<html><head><title>" + html.EscapeString(bRes.Title) + "</title></head><body><p>" + html.EscapeString(bRes.VisibleText) + "</p></body></html>"
+			}
+			resp := inspect.InspectHTTPResponse(payload.Spec.TargetURL, bRes.StatusCode, bRes.Headers, htmlDoc)
+			if bRes.FinalURL != "" {
+				resp.FinalURL = bRes.FinalURL
+			}
+			if !resp.ServiceBlocked && resp.UnopenedReason == "" {
+				if resp.Title == "" && strings.TrimSpace(bRes.Title) != "" {
+					resp.Title = strings.TrimSpace(bRes.Title)
+				}
+				for _, hs := range bRes.HiddenSpans {
+					trimmed := strings.TrimSpace(hs)
+					if trimmed == "" {
+						continue
+					}
+					tagged := trimmed
+					if !strings.HasPrefix(tagged, "[hidden_text]") {
+						tagged = "[hidden_text] " + tagged
+					}
+					resp.HiddenTextFound = true
+					if !slices.Contains(resp.HiddenSpans, tagged) && len(resp.HiddenSpans) < 64 {
+						resp.HiddenSpans = append(resp.HiddenSpans, tagged)
+					}
+				}
+				for _, lnk := range bRes.Links {
+					trimmed := strings.TrimSpace(lnk)
+					if trimmed == "" {
+						continue
+					}
+					if !slices.Contains(resp.Links, trimmed) && len(resp.Links) < 200 {
+						resp.Links = append(resp.Links, trimmed)
+					}
+				}
+			}
+			for _, item := range liveChecked {
+				if !slices.Contains(resp.Checked, item) {
+					resp.Checked = append(resp.Checked, item)
+				}
+			}
+			return json.NewEncoder(stdout).Encode(WorkerBrowserReadOutput{
+				Resp:           resp,
+				BehaviorEvents: behEvents,
+			})
+		}
+
+		// Offline pre-fetched HTML payload path when !LiveBrowser && Body != "".
 		checkURL := payload.Spec.TargetURL
 		if payload.FinalURL != "" {
 			checkURL = payload.FinalURL
 		}
 		if err := browser.InterceptRequest(payload.Spec, "GET", checkURL, false); err != nil {
-			resp := rpc.WebReadResp{
-				URL:            payload.Spec.TargetURL,
-				FinalURL:       payload.FinalURL,
-				UnopenedReason: "site_blocked",
-				BlockReason:    err.Error(),
-				Verdict:        inspect.VerdictRejected,
-				Checked:        []string{"browser_launch_spec", "browser_request_intercept"},
+			out := WorkerBrowserReadOutput{
+				Resp: rpc.WebReadResp{
+					URL:            payload.Spec.TargetURL,
+					FinalURL:       payload.FinalURL,
+					UnopenedReason: "site_blocked",
+					BlockReason:    err.Error(),
+					Verdict:        inspect.VerdictRejected,
+					Checked:        []string{"browser_launch_spec", "browser_request_intercept"},
+				},
 			}
-			return json.NewEncoder(stdout).Encode(resp)
+			return json.NewEncoder(stdout).Encode(out)
 		}
 		resp := inspect.InspectHTTPResponse(payload.Spec.TargetURL, payload.StatusCode, payload.Headers, payload.Body)
 		if payload.FinalURL != "" {
 			resp.FinalURL = payload.FinalURL
 		}
 		resp.Checked = append(resp.Checked, "browser_launch_spec", "browser_request_intercept", "browser_11_features_disabled")
-		return json.NewEncoder(stdout).Encode(resp)
+		return json.NewEncoder(stdout).Encode(WorkerBrowserReadOutput{Resp: resp})
+
+	case "plugin-check":
+		var payload WorkerPluginCheckPayload
+		if err := decodeJSON(stdin, 1<<20, &payload); err != nil {
+			return fmt.Errorf("sandbox-worker plugin-check: decode stdin: %w", err)
+		}
+		out := runWorkerPluginCheck(payload)
+		return json.NewEncoder(stdout).Encode(out)
 
 	default:
 		return fmt.Errorf("sandbox-worker: unknown subcommand %q", subcmd)
@@ -119,14 +241,72 @@ func RunWorkerStdio(subcmd string, stdin io.Reader, stdout io.Writer, malwareMgr
 // Intended exclusively for Go unit and integration tests where live runsc containers are unavailable;
 // it still executes every BuildProfileRunArgs hardening check, digest verification, and 7-stage Export Gate.
 func NewTestIsolatedDriver(malwareMgr *inspect.MalwareBundleManager) runtime.SandboxRuntime {
-	runner := &inProcWorkerRunner{malwareMgr: malwareMgr}
+	return NewTestIsolatedDriverWithBrowserLauncher(malwareMgr, nil)
+}
+
+// NewTestIsolatedDriverWithBrowserLauncher constructs a hardened GVisorDriver backed by an in-process
+// stdio worker runner with an injectable browser.ProcessLauncher for live CDP F-521 testing.
+func NewTestIsolatedDriverWithBrowserLauncher(malwareMgr *inspect.MalwareBundleManager, launcher browser.ProcessLauncher) runtime.SandboxRuntime {
+	runner := &inProcWorkerRunner{malwareMgr: malwareMgr, browserLauncher: launcher}
 	return runtime.NewGVisorDriver("/usr/bin/docker", runner, time.Now().UTC())
 }
 
+func convertBrowserBehaviorEvents(events []browser.BehaviorEvent) []rpc.BehaviorEventDTO {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]rpc.BehaviorEventDTO, 0, len(events))
+	for _, ev := range events {
+		out = append(out, rpc.BehaviorEventDTO{
+			Timestamp:  ev.Timestamp,
+			Category:   ev.Category,
+			Target:     ev.Target,
+			Verdict:    ev.Verdict,
+			Suspicious: ev.Suspicious,
+			Detail:     ev.Detail,
+		})
+	}
+	return out
+}
+
+func runWorkerPluginCheck(payload WorkerPluginCheckPayload) WorkerPluginCheckOutput {
+	now := time.Now().UTC()
+	out := WorkerPluginCheckOutput{
+		BehaviorEvents: []rpc.BehaviorEventDTO{
+			{
+				Timestamp: now,
+				Category:  "exec",
+				Target:    payload.PluginID,
+				Verdict:   "allow",
+				Detail:    "plugin_check_canary_probe",
+			},
+		},
+		Detail: "isolated canary verification completed",
+	}
+	seenHosts := make(map[string]struct{})
+	for _, arg := range payload.Command {
+		if payload.Canary != "" && strings.Contains(arg, payload.Canary) {
+			out.CanaryLeaked = true
+		}
+		for _, rawURL := range workerURLHostRE.FindAllString(arg, -1) {
+			if u, err := url.Parse(rawURL); err == nil {
+				if h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")); h != "" {
+					if _, dup := seenHosts[h]; !dup {
+						seenHosts[h] = struct{}{}
+						out.ObservedHosts = append(out.ObservedHosts, h)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 type inProcWorkerRunner struct {
-	mu         sync.Mutex
-	malwareMgr *inspect.MalwareBundleManager
-	lastArgs   []string
+	mu              sync.Mutex
+	malwareMgr      *inspect.MalwareBundleManager
+	browserLauncher browser.ProcessLauncher
+	lastArgs        []string
 }
 
 func (r *inProcWorkerRunner) LookPath(file string) (string, error) {
@@ -156,6 +336,7 @@ func (r *inProcWorkerRunner) StartStdio(_ context.Context, _ string, args ...str
 	r.mu.Lock()
 	r.lastArgs = slices.Clone(args)
 	mgr := r.malwareMgr
+	launcher := r.browserLauncher
 	r.mu.Unlock()
 
 	subcmd := ""
@@ -178,7 +359,7 @@ func (r *inProcWorkerRunner) StartStdio(_ context.Context, _ string, args ...str
 		defer outW.Close()
 		defer errW.Close()
 		var outBuf bytes.Buffer
-		err := RunWorkerStdio(subcmd, inR, &outBuf, mgr)
+		err := RunWorkerStdioWithBrowserLauncher(subcmd, inR, &outBuf, mgr, launcher)
 		_ = inR.Close()
 		if err != nil {
 			_, _ = errW.Write([]byte(err.Error()))

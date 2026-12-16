@@ -34,6 +34,7 @@ import (
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/assembler"
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/ctxpack"
 	"github.com/0xmhha/duckduck/internal/roles/engine/internal/pluginhost"
+	"github.com/0xmhha/duckduck/internal/roles/engine/internal/pluginstorage"
 	"github.com/0xmhha/duckduck/sdk/manifest"
 )
 
@@ -45,32 +46,40 @@ const (
 	RouteRunTest          = "/engine/v1/run/test"
 	RouteRunCompare       = "/engine/v1/run/compare"
 	RouteRunStatus        = "/engine/v1/run/status"
-	RouteAgentUnpause     = "/engine/v1/agent/unpause"
-	RoutePluginInvalidate = "/engine/v1/plugin/invalidate"
-	RouteHealthz          = "/healthz"
+	RouteAgentUnpause       = "/engine/v1/agent/unpause"
+	RoutePluginInvalidate   = "/engine/v1/plugin/invalidate"
+	RoutePluginStorageOp    = "/engine/v1/plugin/storage/op"
+	RoutePluginStoragePurge = "/engine/v1/plugin/storage/purge"
+	RouteIdentityRevoke     = "/engine/v1/identity/revoke"
+	RouteHealthz            = "/healthz"
 
-	PathGuardCheck     = "/guard/v1/check"
-	PathGuardRestore   = "/guard/v1/restore"
-	PathGuardRunEnd    = "/guard/v1/run-end"
-	PathEgressModel    = "/egress/v1/model/call"
-	PathSandboxCleanup = "/sandbox/v1/cleanup"
-	PathCoreAudit      = "/internal/v1/audit/append"
+	PathGuardCheck      = "/guard/v1/check"
+	PathGuardRestore    = "/guard/v1/restore"
+	PathGuardRunEnd     = "/guard/v1/run-end"
+	PathEgressModel     = "/egress/v1/model/call"
+	PathSandboxCleanup  = "/sandbox/v1/cleanup"
+	PathCoreAudit       = "/internal/v1/audit/append"
+	PathCoreUsageRecord = "/internal/v1/usage/record"
 
-	ActionRunTrigger       = "run.trigger"
-	ActionRunResume        = "run.resume"
-	ActionRunEmergencyStop = "run.emergency_stop"
-	ActionRunTest          = "run.test"
-	ActionRunCompare       = "run.compare"
-	ActionRunStatus        = "run.status"
-	ActionAgentUnpause     = "agent.unpause"
-	ActionPluginInvalidate = "plugin.invalidate"
+	ActionRunTrigger        = "run.trigger"
+	ActionRunResume         = "run.resume"
+	ActionRunEmergencyStop  = "run.emergency_stop"
+	ActionRunTest           = "run.test"
+	ActionRunCompare        = "run.compare"
+	ActionRunStatus         = "run.status"
+	ActionAgentUnpause      = "agent.unpause"
+	ActionPluginInvalidate  = "plugin.invalidate"
+	ActionPluginStorageOp   = "plugin.storage_op"
+	ActionPluginStoragePurge = "plugin.storage_purge"
+	ActionIdentityRevoke    = "identity.revoke"
 
-	ActionGuardCheck     = "guard.check"
-	ActionGuardRestore   = "guard.restore"
-	ActionGuardRunEnd    = "guard.run_end"
-	ActionEgressModel    = "model.call"
-	ActionSandboxCleanup = "sandbox.cleanup"
-	ActionCoreAudit      = "audit.append"
+	ActionGuardCheck      = "guard.check"
+	ActionGuardRestore    = "guard.restore"
+	ActionGuardRunEnd     = "guard.run_end"
+	ActionEgressModel     = "model.call"
+	ActionSandboxCleanup  = "sandbox.cleanup"
+	ActionCoreAudit       = "audit.append"
+	ActionCoreUsageRecord = "usage.record"
 
 	StatusQueued          = "queued"
 	StatusRunning         = "running"
@@ -235,7 +244,9 @@ type runState struct {
 	outputTokens            int
 	externalReadMark        bool
 	sensitiveReadMark       bool
+	maxDataClass            manifest.DataClass
 	memoryCandidates        []string
+	usedPluginIDs           []string
 	sandboxUsed             bool
 	runKeyCreated           bool
 	cleanedUp               bool
@@ -264,9 +275,10 @@ type Server struct {
 	db         *dal.DB
 	dataDir    string
 	instanceID string
-	localDEK   []byte
-	pluginHost *pluginhost.Host
-	grants     *approval.GrantStore
+	localDEK      []byte
+	pluginHost    *pluginhost.Host
+	pluginStorage *pluginstorage.Store
+	grants        *approval.GrantStore
 
 	maxIter                  int
 	maxConcurrentPerAgent    int
@@ -286,6 +298,8 @@ type Server struct {
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
+	usageSem chan struct{}
+	usageWG  sync.WaitGroup
 
 	mu                    sync.RWMutex
 	pausedAgents          map[string]string
@@ -396,6 +410,7 @@ func NewServer(cfg Config) (*Server, error) {
 		logger:                   logger,
 		bgCtx:                    bgCtx,
 		bgCancel:                 bgCancel,
+		usageSem:                 make(chan struct{}, 64),
 		pausedAgents:             make(map[string]string),
 		activeCancels:            make(map[string]*activeRunHandle),
 		runs:                     make(map[string]*runState),
@@ -407,6 +422,42 @@ func NewServer(cfg Config) (*Server, error) {
 		agentBlockHits:           make(map[string][]time.Time),
 		consecutiveFailedRuns:    make(map[string]int),
 	}
+
+	ps, err := pluginstorage.New(pluginstorage.Config{
+		KeysClient: cfg.KeysClient,
+		DB:         cfg.DB,
+		DataDir:    cfg.DataDir,
+		LocalKey:   localDEK,
+		GuardCheck: func(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error) {
+			if srv.guard == nil {
+				return nil, nil
+			}
+			return srv.callGuardCheck(ctx, req)
+		},
+		OnItemWithheld: func(ctx context.Context, wsID, pluginID, agentID, key string) {
+			refs := []string{"plugin:" + pluginID}
+			if agentID != "" {
+				refs = append(refs, "agent:"+agentID)
+			}
+			if key != "" {
+				refs = append(refs, "key:"+key)
+			}
+			srv.appendAuditBestEffort(ctx, rpc.AuditAppendReq{
+				WorkspaceID: wsID,
+				ChainScope:  "workspace",
+				EventKind:   "plugin_storage_item_withheld",
+				ActorKind:   "role",
+				TargetRefs:  refs,
+				Result:      "denied",
+			})
+		},
+		Now: nowFn,
+	})
+	if err != nil {
+		bgCancel()
+		return nil, fmt.Errorf("engine: init plugin storage: %w", err)
+	}
+	srv.pluginStorage = ps
 
 	if err := srv.loadEngineMeta(); err != nil {
 		bgCancel()
@@ -429,6 +480,12 @@ func (s *Server) Close() {
 	if s.bgCancel != nil {
 		s.bgCancel()
 	}
+	s.usageWG.Wait()
+}
+
+// PluginStorage returns the engine's D-71 isolated plugin storage store (F-615/F-652).
+func (s *Server) PluginStorage() *pluginstorage.Store {
+	return s.pluginStorage
 }
 
 // GrantStore returns the engine's approval grant store (site_until, this_run, approved_recipients).
@@ -465,6 +522,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(RouteRunStatus, serviceauth.RequireCaller(s.id, ActionRunStatus, http.HandlerFunc(s.handleStatus)))
 	mux.Handle(RouteAgentUnpause, serviceauth.RequireCaller(s.id, ActionAgentUnpause, http.HandlerFunc(s.handleAgentUnpause)))
 	mux.Handle(RoutePluginInvalidate, serviceauth.RequireCaller(s.id, ActionPluginInvalidate, http.HandlerFunc(s.handlePluginInvalidate)))
+	mux.Handle(RoutePluginStorageOp, serviceauth.RequireCaller(s.id, ActionPluginStorageOp, http.HandlerFunc(s.handlePluginStorageOp)))
+	mux.Handle(RoutePluginStoragePurge, serviceauth.RequireCaller(s.id, ActionPluginStoragePurge, http.HandlerFunc(s.handlePluginStoragePurge)))
+	mux.Handle(RouteIdentityRevoke, serviceauth.RequireCaller(s.id, ActionIdentityRevoke, http.HandlerFunc(s.handleIdentityRevoke)))
 	mux.HandleFunc(RouteHealthz, s.handleHealthz)
 	return mux
 }
@@ -659,6 +719,98 @@ func (s *Server) handlePluginInvalidate(w http.ResponseWriter, r *http.Request) 
 	}
 	s.InvalidatePluginCache(req.PluginID)
 	writeJSON(w, http.StatusOK, rpc.PluginInvalidateResp{Invalidated: true})
+}
+
+func (s *Server) handlePluginStorageOp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.PluginStorageOpReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.PluginStorageOp(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, pluginstorage.ErrInvalidRequest):
+			status = http.StatusBadRequest
+		case errors.Is(err, pluginstorage.ErrSecretStorageForbidden):
+			status = http.StatusForbidden
+		case errors.Is(err, pluginstorage.ErrQuotaExceeded):
+			status = http.StatusRequestEntityTooLarge
+		}
+		if resp != nil {
+			writeJSON(w, status, resp)
+			return
+		}
+		writeError(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePluginStoragePurge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.PluginStoragePurgeReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.PluginStoragePurge(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, pluginstorage.ErrInvalidRequest) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleIdentityRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.IdentityRevokeReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("%w: role is required", ErrInvalidRequest))
+		return
+	}
+	s.id.RevokeRole(serviceauth.Role(role))
+	writeJSON(w, http.StatusOK, rpc.IdentityRevokeResp{
+		Role:      role,
+		Revoked:   true,
+		RevokedAt: s.nowFn().UTC(),
+	})
+}
+
+// PluginStorageOp executes get|put|delete|list on the engine's isolated D-71 plugin store (F-615).
+func (s *Server) PluginStorageOp(ctx context.Context, req rpc.PluginStorageOpReq) (*rpc.PluginStorageOpResp, error) {
+	if s.pluginStorage == nil {
+		return &rpc.PluginStorageOpResp{OK: false, Error: "plugin storage unavailable"}, errors.New("engine: plugin storage unavailable")
+	}
+	return s.pluginStorage.Op(ctx, req)
+}
+
+// PluginStoragePurge executes 3-scope purge (plugin|agent|workspace) on D-71 plugin storage (F-652).
+func (s *Server) PluginStoragePurge(ctx context.Context, req rpc.PluginStoragePurgeReq) (*rpc.PluginStoragePurgeResp, error) {
+	if s.pluginStorage == nil {
+		return nil, errors.New("engine: plugin storage unavailable")
+	}
+	return s.pluginStorage.Purge(ctx, req)
 }
 
 // --- Core Engine Operations ---
@@ -938,6 +1090,7 @@ func (s *Server) TriggerRun(ctx context.Context, req rpc.TriggerRunReq) (*rpc.Tr
 		integrationHintedHosts: make(map[string]bool),
 		ownerSources:           ownerSources,
 		externalReadMark:       prov == manifest.ProvenanceExternal,
+		maxDataClass:           manifest.DataClassC0,
 		leaseGeneration:        1,
 	}
 
@@ -1138,6 +1291,9 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 	if gp1Resp.InjectionTaint {
 		st.externalReadMark = true
 	}
+	if gp1Resp.DataClass.Valid() {
+		st.maxDataClass = ctxpack.MaxDataClass(st.maxDataClass, gp1Resp.DataClass)
+	}
 	// OD-77: user's own prompt does NOT set SensitiveReadMark; only external trigger input with D-C2+ does.
 	if prov == manifest.ProvenanceExternal && ctxpack.IsSensitiveDataClass(gp1Resp.DataClass) {
 		st.sensitiveReadMark = true
@@ -1187,6 +1343,11 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 	}
 	if packed.SensitiveReadMark {
 		st.sensitiveReadMark = true
+	}
+	for _, sn := range packed.Snippets {
+		if sn.DataClass.Valid() {
+			st.maxDataClass = ctxpack.MaxDataClass(st.maxDataClass, sn.DataClass)
+		}
 	}
 	st.guardBlocks += packed.DroppedBlocked
 	st.appendStepWithIDLocked(ctxStepID, "context", "succeeded", fmt.Sprintf("packed %d snippets (%d chars)", len(packed.Snippets), packed.TotalChars), rpc.VerdictAllow, false, stage3Start, s.nowFn())
@@ -2045,6 +2206,8 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 		st.promptTokens += modelResp.PromptTokens
 		st.outputTokens += modelResp.OutputTokens
 		st.estimatedCostKRW += callCost
+		recordUsedPluginLocked(st, usedModel.PluginID)
+		isTestRun := st.isTestRun
 		if st.outputChunkCounts == nil {
 			st.outputChunkCounts = make(map[string]int)
 		}
@@ -2061,6 +2224,19 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 		// F-307 Checkpoint Point 2: persist immediately after Model call completes!
 		_ = s.persistCheckpointLocked(ctx, st)
 		st.mu.Unlock()
+
+		// F-822: Best-effort non-blocking numeric-only model token usage reporting.
+		if totalTokens := int64(modelResp.PromptTokens + modelResp.OutputTokens); totalTokens > 0 {
+			s.emitUsageBestEffort(rpc.UsageRecordReq{
+				WorkspaceID:   st.workspaceID,
+				AgentID:       st.agentID,
+				PluginID:      usedModel.PluginID,
+				PluginVersion: usedModel.PluginVersion,
+				Metric:        "model_token_count",
+				Delta:         totalTokens,
+				IsTestRun:     isTestRun,
+			})
+		}
 
 		// F-320 Rule 2: Repeated 50-char output chunk (>=10 occurrences) stops Run immediately!
 		if outputLooped {
@@ -2331,12 +2507,28 @@ func (s *Server) finishToolCallAfterGP4(
 
 	// OD-43 Test Run: simulate ALL write Actions without external side effects,
 	// while still executing reads through Guard & PluginHost!
+	// F-603: Tools declaring DryRunSupported route through executeSingleAction with DryRun=true
+	// so PluginHost returns its deterministic side-effect-free dry-run preview without calling egress/sandboxd.
 	if isTestRun && block.RiskTier != manifest.RiskTierRead {
+		if !block.DryRunSupported {
+			st.mu.Lock()
+			st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+
+			return s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
+		}
+		if gp4Resp.Proof == nil {
+			st.mu.Lock()
+			st.status = StatusFailed
+			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "missing GP-4 proof (fail-closed)", gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return false, fmt.Errorf("%w: missing GP-4 proof", ErrGuardUnavailable)
+		}
 		st.mu.Lock()
-		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run dry-run preview (F-603): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
 		st.mu.Unlock()
 
-		return s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
+		return s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof, remaining)
 	}
 
 	// Pause for interactive approval if CP-22 or GP-4 requires it (QA-06, QA-20, F-424, F-442).
@@ -2458,8 +2650,10 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	}
 
 	st.mu.Lock()
+	spec := st.spec
 	prov := st.provenance
 	extMark := st.externalReadMark
+	runGrade := st.maxDataClass
 	ownerSources := slices.Clone(st.ownerSources)
 	isTestRun := st.isTestRun
 	st.actionSeq++
@@ -2469,6 +2663,72 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	// --- Stage 6: Act (GP-5 + CP-27 PluginHost -> egress/sandboxd) ---
 	actStart := s.nowFn()
 	actStepID := st.nextStepID("act")
+
+	// F-321 / F-603: Compute deterministic platform Idempotency-Key and inject into declared
+	// IdempotencyKeyArg before GP-5 & PluginHost execution (refreshing GP-4 proof so RequestHash matches).
+	isWrite := block.RiskTier != manifest.RiskTierRead
+	var idemKey string
+	execArgs := tc.Arguments
+	if isWrite && !isTestRun {
+		idemKey = ComputeIdempotencyKey(st.runID, proofStepID, actSeq)
+		if argName := strings.TrimSpace(block.IdempotencyKeyArg); argName != "" && idemKey != "" {
+			execArgs = deepCopyMap(tc.Arguments)
+			if execArgs == nil {
+				execArgs = make(map[string]any, 1)
+			}
+			execArgs[argName] = idemKey
+			refreshedContent := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
+				WorkspaceID: st.workspaceID,
+				AgentID:     st.agentID,
+				RunID:       st.runID,
+				StepID:      proofStepID,
+				Block:       block,
+				ToolName:    tc.ToolName,
+				Destination: dest,
+				Arguments:   execArgs,
+			})
+			var actionGuardRules []rpc.ExtraGuardRule
+			if spec != nil {
+				actionGuardRules = pluginhost.CollectGuardRules(spec.Blocks, manifest.SlotActionGuard)
+			}
+			gp4Refresh, refreshErr := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+				GP:             rpc.GP4,
+				WorkspaceID:    st.workspaceID,
+				AgentID:        st.agentID,
+				RunID:          st.runID,
+				StepID:         proofStepID,
+				Provenance:     prov,
+				Destination:    dest,
+				ToolName:       tc.ToolName,
+				ActionKind:     block.ActionKind,
+				Approved:       true,
+				AllowedDomains: effectiveAllowedDomains(st),
+				OwnerSources:   ownerSources,
+				ExternalRead:   extMark,
+				DataGradeCap:   block.DataGradeCap,
+				Content:        refreshedContent,
+				ExtraRules:     actionGuardRules,
+			})
+			if refreshErr != nil {
+				st.mu.Lock()
+				st.terminationReason = ReasonFault
+				st.status = statusForError(refreshErr)
+				st.appendStepWithIDLocked(actStepID, "act", "failed", "guard GP-4 idempotency-arg refresh failed (fail-closed): "+refreshErr.Error(), "", false, actStart, s.nowFn())
+				st.mu.Unlock()
+				return false, refreshErr
+			}
+			if gp4Refresh.Verdict == rpc.VerdictBlock || gp4Refresh.Proof == nil {
+				st.mu.Lock()
+				st.terminationReason = ReasonFault
+				st.status = StatusFailed
+				st.appendStepWithIDLocked(actStepID, "act", "failed", "guard GP-4 idempotency-arg refresh denied or missing proof (fail-closed)", gp4Refresh.Verdict, false, actStart, s.nowFn())
+				st.mu.Unlock()
+				return false, fmt.Errorf("%w: GP-4 refresh failed after idempotency key injection", ErrGuardUnavailable)
+			}
+			gp4Proof = gp4Refresh.Proof
+		}
+	}
+
 	gp5Content := pluginhost.CanonicalActionContent(pluginhost.ToolExecRequest{
 		WorkspaceID: st.workspaceID,
 		AgentID:     st.agentID,
@@ -2477,7 +2737,7 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		Block:       block,
 		ToolName:    tc.ToolName,
 		Destination: dest,
-		Arguments:   tc.Arguments,
+		Arguments:   execArgs,
 	})
 
 	gp5Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
@@ -2570,11 +2830,8 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		return true, nil
 	}
 
-	// F-321: Deterministic platform Idempotency-Key & D-46 write-ahead persistence for every write Action!
-	isWrite := block.RiskTier != manifest.RiskTierRead
-	var idemKey string
+	// F-321: D-46 write-ahead persistence for every write Action (using computed idemKey).
 	if isWrite && !isTestRun {
-		idemKey = ComputeIdempotencyKey(st.runID, proofStepID, actSeq)
 		argsHash := approval.ArgsHash(tc.Arguments)
 		existing, idemErr := s.beginWriteIdempotency(st.workspaceID, st.runID, proofStepID, idemKey, argsHash, block.Idempotent)
 		if idemErr != nil {
@@ -2627,6 +2884,12 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	if !isWrite || block.Idempotent {
 		maxRetries = DefaultMaxToolRetries
 	}
+	var locale, timezone string
+	if spec != nil {
+		locale = spec.Locale
+		timezone = spec.Timezone
+	}
+	toolWallStart := time.Now()
 	var execRes *pluginhost.ToolExecResult
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
@@ -2657,16 +2920,53 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 			Block:          block,
 			ToolName:       tc.ToolName,
 			Destination:    dest,
-			Arguments:      tc.Arguments,
+			Arguments:      execArgs,
 			AllowedDomains: effectiveAllowedDomains(st),
 			GP4Proof:       gp4Proof,
 			IdempotencyKey: idemKey,
+			Locale:         locale,
+			Timezone:       timezone,
+			BrowserMode:    block.BrowserMode || boolArg(execArgs, "browser_mode"),
+			RunGrade:       runGrade,
+			DryRun:         isTestRun && block.DryRunSupported,
 		})
 		if err == nil || !isRetryableToolError(err) {
 			break
 		}
 	}
+	toolDurMs := time.Since(toolWallStart).Milliseconds()
+	if toolDurMs < 0 {
+		toolDurMs = 0
+	}
+	// F-822: Emit numeric-only tool usage metrics (best-effort non-blocking, zero content/PII).
+	s.emitUsageBestEffort(rpc.UsageRecordReq{
+		WorkspaceID:   st.workspaceID,
+		AgentID:       st.agentID,
+		PluginID:      block.PluginID,
+		PluginVersion: block.PluginVersion,
+		Metric:        "tool_call_count",
+		Delta:         1,
+		IsTestRun:     isTestRun,
+	})
+	s.emitUsageBestEffort(rpc.UsageRecordReq{
+		WorkspaceID:   st.workspaceID,
+		AgentID:       st.agentID,
+		PluginID:      block.PluginID,
+		PluginVersion: block.PluginVersion,
+		Metric:        "tool_call_duration_p50_ms",
+		Delta:         toolDurMs,
+		IsTestRun:     isTestRun,
+	})
 	if err != nil {
+		s.emitUsageBestEffort(rpc.UsageRecordReq{
+			WorkspaceID:   st.workspaceID,
+			AgentID:       st.agentID,
+			PluginID:      block.PluginID,
+			PluginVersion: block.PluginVersion,
+			Metric:        "tool_call_failure_count",
+			Delta:         1,
+			IsTestRun:     isTestRun,
+		})
 		// Keep hard fail-closed / security-boundary / cancellation errors returning real errors (QA-02, QA-20).
 		if isFailClosedToolError(err) {
 			if isWrite && idemKey != "" {
@@ -2767,6 +3067,7 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 
 	st.mu.Lock()
 	st.consecutiveToolFailures = 0
+	recordUsedPluginLocked(st, block.PluginID)
 	if isWrite {
 		if st.succeededWriteHashes == nil {
 			st.succeededWriteHashes = make(map[string]bool)
@@ -2853,6 +3154,9 @@ func (s *Server) executeResultStage(ctx context.Context, st *runState, tc rpc.Pl
 		st.externalReadMark = true
 	}
 	effClass := ctxpack.MaxDataClass(execRes.DataClass, gp6Resp.DataClass)
+	if effClass.Valid() {
+		st.maxDataClass = ctxpack.MaxDataClass(st.maxDataClass, effClass)
+	}
 	if !execRes.Simulated && ctxpack.IsSensitiveDataClass(effClass) {
 		st.sensitiveReadMark = true
 	}
@@ -3098,6 +3402,36 @@ func (s *Server) appendAuditBestEffort(ctx context.Context, req rpc.AuditAppendR
 	_ = s.core.PostJSON(auditCtx, PathCoreAudit, ActionCoreAudit, req, nil)
 }
 
+// emitUsageBestEffort sends a numeric-only F-822 usage event to core non-blockingly.
+// Never carries content, URLs, or PII.
+func (s *Server) emitUsageBestEffort(req rpc.UsageRecordReq) {
+	if s.core == nil || strings.TrimSpace(req.Metric) == "" {
+		return
+	}
+	if strings.TrimSpace(req.EventID) == "" {
+		req.EventID = "eusg-" + newUUID()
+	}
+	select {
+	case s.usageSem <- struct{}{}:
+		s.usageWG.Add(1)
+		go func() {
+			defer func() {
+				<-s.usageSem
+				s.usageWG.Done()
+			}()
+			base := s.bgCtx
+			if base == nil {
+				base = context.Background()
+			}
+			usageCtx, cancel := context.WithTimeout(base, 2*time.Second)
+			defer cancel()
+			_ = s.core.PostJSON(usageCtx, PathCoreUsageRecord, ActionCoreUsageRecord, req, nil)
+		}()
+	default:
+		// Drop rather than block execution if usage dispatch queue is saturated.
+	}
+}
+
 // --- Active Run Tracking & State Helpers ---
 
 func (s *Server) registerActiveRun(runID, wsID, agentID string, cancel context.CancelFunc) {
@@ -3268,6 +3602,7 @@ func (s *Server) snapshot(st *runState) *rpc.TriggerRunResp {
 		ExternalReadMark:    st.externalReadMark,
 		SensitiveReadMark:   st.sensitiveReadMark,
 		MemoryCandidates:    slices.Clone(st.memoryCandidates),
+		UsedPluginIDs:       slices.Clone(st.usedPluginIDs),
 	}
 }
 
@@ -3549,13 +3884,52 @@ func collectToolDefs(blocks []rpc.RuntimeBlock) []rpc.ToolDef {
 		if name == "" {
 			name = b.BlockID
 		}
+		// F-603 MUST NOT 2-3: Use verification-pinned description and input schema verbatim when present.
+		desc := b.PinnedDescription
+		if strings.TrimSpace(desc) == "" {
+			desc = fmt.Sprintf("tool %s (risk=%s, action_kind=%s)", name, b.RiskTier, b.ActionKind)
+		}
+		var params map[string]any
+		if len(b.PinnedInputSchema) > 0 {
+			params = deepCopyMap(b.PinnedInputSchema)
+		} else {
+			params = defaultToolParameters(name, b)
+		}
 		defs = append(defs, rpc.ToolDef{
 			Name:        name,
-			Description: fmt.Sprintf("tool %s (risk=%s, action_kind=%s)", name, b.RiskTier, b.ActionKind),
-			Parameters:  defaultToolParameters(name, b),
+			Description: desc,
+			Parameters:  params,
 		})
 	}
 	return defs
+}
+
+func recordUsedPluginLocked(st *runState, pluginID string) {
+	p := strings.TrimSpace(pluginID)
+	if pluginhost.IsPlatformPlugin(p) {
+		return
+	}
+	if !slices.Contains(st.usedPluginIDs, p) {
+		st.usedPluginIDs = append(st.usedPluginIDs, p)
+	}
+}
+
+func boolArg(args map[string]any, key string) bool {
+	if args == nil {
+		return false
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true") || strings.TrimSpace(x) == "1"
+	default:
+		return false
+	}
 }
 
 func defaultToolParameters(name string, b rpc.RuntimeBlock) map[string]any {

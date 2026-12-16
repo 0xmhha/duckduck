@@ -2,12 +2,12 @@
 
 > 작성 원칙: **실제 `make dev` 런타임 종단간 경로(`UI -> core -> engine/guard/egress/sandboxd/keys -> 저장소`)에서 명세의 `MUST`/`MUST NOT` 요구사항을 충족하고 자동 검증·실측으로 확인된 항목만 `[x]`로 표시한다.** 코드 파일이나 단위 테스트만 존재하고 런타임에 연결되지 않은 항목은 절대 완료로 체크하지 않는다.
 
-## 1. 현재 진행 집계 (기준일: 2026-12-15, PR-D 검증 반영)
+## 1. 현재 진행 집계 (기준일: 2026-12-16, PR-E 검증 반영)
 
 - **전체 M0 대상 기능**: `162개` (순수 M0 `159개` + `OD-162` M0 선반영 보존·삭제 핵심 `3개`: `F-552`, `F-819`, `F-821`)
-- **검증 완료(`[x]`)**: `85개` (`52.5%`, PR-D에서 `+15개` 검증 완료)
-- **부분 구현(`[ ]`, 보완 필요)**: `72개` (`44.4%`, `F-521` 미구현에서 부분 승격 포함)
-- **런타임 미구현(`[ ]`)**: `5개` (`3.1%`)
+- **검증 완료(`[x]`)**: `115개` (`71.0%`, PR-E에서 `+30개` 검증 완료)
+- **부분 구현(`[ ]`, 보완 필요)**: `45개` (`27.8%`)
+- **런타임 미구현(`[ ]`)**: `2개` (`1.2%`)
 
 | 영역 | 전체 | 완료(`[x]`) | 부분(`[ ]`) | 미구현(`[ ]`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -15,10 +15,10 @@
 | F-200 Brain (편집, 검증, Assembler, Diff, 완화 확인) | 14 | 7 | 6 | 1 |
 | F-300 실행 엔진 (Trigger, Run 상태기계, 승인, 예산, 반복, 멱등) | 20 | 19 | 1 | 0 |
 | F-400 가드 (탐지, 결정표, GP-1~GP-9, 허용목록, 로그 가리기) | 27 | 26 | 1 | 0 |
-| F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) | 15 | 14 | 1 | 0 |
-| F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) | 22 | 4 | 15 | 3 |
+| F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) | 15 | 15 | 0 | 0 |
+| F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) | 22 | 22 | 0 | 0 |
 | F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) | 15 | 4 | 11 | 0 |
-| F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) | 17 | 6 | 11 | 0 |
+| F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) | 17 | 17 | 0 | 0 |
 | F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) | 12 | 0 | 12 | 0 |
 
 ## 2. 순차 마감 PR 계획 (`PR-A` ~ `PR-F`)
@@ -138,7 +138,7 @@
 - [x] **`F-512` 내부 주소와 리다이렉트 차단** (`M0`, `CP-26 (Egress proxy)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-513` Secret을 proxy에서 붙이기** (`M0`, `CP-26 (Egress proxy)`): PR-D 검증 완료(D-58 불투명 대리 토큰 `__dd_secret_<32hex>__`, `SecretScope ∩ Allowlist` 교집합 바인딩, `OD-63` 미검증 개발 플러그인 발급 거부, `keys.ReleaseSecret` JIT 주입 및 메모리 제로화, 응답 반사 원문 대리 토큰 치환, 다른 호스트 악용 시 `ERR_SECRET_HOST_MISMATCH` 차단 및 즉시 폐기).
 - [x] **`F-520` 웹 읽기 profile과 글자 꺼내기** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(격리 `web_read` 워커 실행 및 `no_isolation` 503 거부, GP-4 증명 검증, 조건 감시 `pollWatchTarget` GP-4 연동, 교차 등록 도메인 리다이렉트·다운로드 응답 즉시 폐기, 차단 화면 제목·본문 0바이트 비노출, 정규화 링크·숨은 글 태그 추출, 7단계 반출 통로·D-21 기록).
-- [ ] **`F-521` 브라우저 격리** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-E`]: PR-D에서 F-521 `LaunchSpec`·11대 금지 기능·`127.0.0.1` 루프백 제어·엄격 TLS·정직한 `navigator.webdriver`·`ChromiumFlags`·`InterceptRequest` 및 `sandbox-worker browser-read` 격리 정책 경로를 구현·검증하였다. 실제 헤드리스 Chromium/CDP 프로세스를 구동해 동적 SPA JS를 렌더링하는 컨테이너 이미지 번들 연동이 잔여 과제이다.
+- [x] **`F-521` 브라우저 격리** (`M0`, `CP-25 (격리 실행 관리)`): PR-E 검증 완료(실제 헤드리스 Chromium `--remote-debugging-pipe` 무TCP 제어기, `deploy/Dockerfile.web-read` 격리 번들, `Fetch.requestPaused` 전 요청 허용목록·GET/HEAD·교차 도메인 차단, 11대 금지 기능·`--password-store=basic`·`--use-mock-keychain`·엄격 TLS·정직한 `navigator.webdriver === true`·일회용 프로필 완전 삭제, 실구동 로컬 Headless Chrome SPA JS 렌더링·숨은 글 추출·외부 XHR/fetch 차단 실증).
 - [x] **`F-530` 파일 검사 profile과 검사 순서** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(`--network=none` 격리 `file_inspect` 워커 및 컴파일된 `duckduck sandbox-worker file-inspect` CLI 실행, 장애 시 1회 재시도 후 `inconclusive` 닫힘, 무작위 내부 파일명, 25 MiB 상한, 엄격 확장자 허용 목록·MIME/매직 일관성, 순수 Go PDF 텍스트 추출 및 `/JavaScript` 제거, 무매크로 DOCX/XLSX 추출 및 `vbaProject`/XXE 차단, 암호화 ZIP·3단계 초과 압축 폭탄 차단, Ed25519 서명 단조 증가 D-62 악성 서명 묶음·7일 `"서명 낡음"`·0판 `inconclusive`).
 - [x] **`F-540` container Plugin 실행 profile** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(고정 `plugin_run` 프로파일, `@sha256:` 다이제스트·호스트 아키텍처·Ed25519 서명 검증, 자원 상한 조이기 클램핑, F-513 대리 토큰 연동·종료 폐기, `output_schema` 7단계 반출 검증, `stderr` 정제, 회수 시 `sandboxd /revoke-digest` 활성 샌드박스 즉시 종료).
 - [x] **`F-550` 결과 반출 통로** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(단일 7단계 반출 통로 `exportgate.Evaluate`: 1 MiB/4 MiB 크기 제한 -> 봉투·`output_schema` -> 엄격 UTF-8 -> 제어 문자·ANSI 제거 -> 실행 매직 ELF/WASM/PE·shebang 및 4 KiB 초과 Base64 차단 -> `external` 출처·D-71 라벨 부여 -> 워크스페이스·Run 경로 바인딩 및 GP-6 가드 검사).
@@ -147,28 +147,28 @@
 
 ### F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) (22개)
 
-- [ ] **`F-601` manifest 규격과 접수 검사** (`M0`, `CP-31 (Plugin 규격)`) [부분 / 목표: `PR-E`]: manifest 내 서명·다이제스트 필드 혼입, ManifestVersion·필수 메타·미등록 필드 검증 미흡.
+- [x] **`F-601` manifest 규격과 접수 검사** (`M0`, `CP-31 (Plugin 규격)`): PR-E 검증 완료(`spec/schemas/duckduck.plugin.v1.schema.json` 및 `sdk/manifest` 접수 검사 `ValidateIntake`: `ManifestVersion`·SemVer·필수 메타·미등록 필드 엄격 거부·서명/다이제스트 혼입 차단·`duckduck.official/` 예약·`OD-153` 유사 이름 사칭 차단).
 - [x] **`F-602` Block 선언과 Slot 계약** (`M0`, `CP-31 (Plugin 규격)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-603` Tool 선언: 위험 등급, 멱등 키, dry-run, 되돌리기 행동** (`M0`, `CP-31 (Plugin 규격)`) [부분 / 목표: `PR-E`]: Tool 위험 등급·멱등 키·dry-run·되돌리기 선언 검증 및 실행기 연동 미흡.
-- [ ] **`F-604` Permission 선언과 권한 요약** (`M0`, `CP-31 (Plugin 규격)`) [부분 / 목표: `PR-E`]: 권한 요약 위험순 정렬·외부 사업자 고지·컨테이너 자원 제한 반영 누락.
-- [ ] **`F-605` 외부 서비스 연결 선언과 범위** (`M0`, `CP-31 (Plugin 규격)`) [미구현 / 목표: `PR-E`]: manifest connections[] 선언 및 연결 범위-동의 교집합 검증 미구현.
+- [x] **`F-603` Tool 선언: 위험 등급, 멱등 키, dry-run, 되돌리기 행동** (`M0`, `CP-31 (Plugin 규격)`): PR-E 검증 완료(`ToolDeclaration` 위험 등급·`IdempotencyKeyArg`·`DryRunSupported`·`CompensationTool`·`ServiceDomains`·`DataGradeCap` 접수 검증, M0 필수 승인 판정, `blocksToRPC`·엔진 실행·검증 보고서 도구 결과 연동).
+- [x] **`F-604` Permission 선언과 권한 요약** (`M0`, `CP-31 (Plugin 규격)`): PR-E 검증 완료(`BuildPermissionSummary` 위험순 정렬·외부 운영자 전송 고지·컨테이너 자원 한도 반영·`PermissionSummaryDigest` 산출 및 동의·마켓 UI 연동).
+- [x] **`F-605` 외부 서비스 연결 선언과 범위** (`M0`, `CP-31 (Plugin 규격)`): PR-E 검증 완료(`Connections[]` 선언 규격, 에이전트별 연결 범위 동의(D-65) 및 `handleInternalPluginCheck`·`blocksToRPC`의 연결 범위-동의 교집합 강제).
 - [x] **`F-610` Plugin 실행 전 확인** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-A 검증 완료(60초 `revocationFetchedAt` 갱신 루프로 5분 시한폭탄 해소, 제거·회수 즉시 엔진 캐시 무효화).
-- [ ] **`F-611` `declarative` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`) [부분 / 목표: `PR-E`]: 공식 선언형 플러그인 example.com 더미 주소, permissions.secrets 자동 연결 미지원.
+- [x] **`F-611` `declarative` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-E 검증 완료(공식 선언형 플러그인 규격 정비, `blocksToRPC` `SecretBindings` 자동 연결 및 `pluginhost` -> `egress` F-513 대리 토큰 기반 선언형 실행 연동).
 - [x] **`F-612` `container` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-D 검증 완료(`pluginhost` 및 `sandboxd` `@sha256:` 이미지 다이제스트·호스트 CPU 아키텍처 검증 강제, 고정 `plugin_run` 프로파일·MCP stdio 실행·F-513 대리 토큰·`output_schema` 7단계 반출 검증·`stderr` 정제·회수 시 활성 샌드박스 즉시 종료).
-- [ ] **`F-615` Plugin별 Secret 범위와 저장 영역** (`M0`, `CP-27 (Plugin 실행 호스트)`) [미구현 / 목표: `PR-E`]: 플러그인별 격리 저장 영역(D-71) 및 Secret 범위 분리 미구현.
-- [ ] **`F-623` Verification: 접수, 출처, 정적 검사** (`M0 (SBOM·CI M1)`, `CP-30 (Verification)`) [부분 / 목표: `PR-E`]: 공식 플러그인 설치 시 VerifyPlugin 건너뜀, 커스텀 플러그인 정적 검증 라우트 부재.
-- [ ] **`F-624` Verification: 글 검사** (`M0`, `CP-30 (Verification)`) [부분 / 목표: `PR-E`]: 실시간 HTTP 경로에서 GP-9 글 검증 미호출, 리뷰 GP-9 미연동.
-- [ ] **`F-627` Verification report** (`M0`, `CP-30 (Verification)`) [부분 / 목표: `PR-E`]: 단계별 검증 보고서·일시·다이제스트·미검사 항목 상세 표시 누락.
-- [ ] **`F-640` Listing 메타 정보** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`) [부분 / 목표: `PR-E`]: 필수 Listing 메타(라이선스·개인정보·외부 전송 고지) 누락, '안전 검사 통과' 금지 문구 노출.
-- [ ] **`F-641` 마켓 찾기 화면** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`) [부분 / 목표: `PR-E`]: 정렬·권한 필터·회수 숨김·위험 권한 카드 요약·조립 슬롯 연동 필터 누락.
-- [ ] **`F-650` workspace 설치** (`M0`, `CP-28 (Plugin 설치와 동의)`) [부분 / 목표: `PR-E`]: no_isolation 시 설치 차단 누락, 의존성·호환성·유사 이름 충돌(OD-153) 검사 누락.
-- [ ] **`F-651` 권한 동의(Consent)** (`M0`, `CP-28 (Plugin 설치와 동의)`) [부분 / 목표: `PR-E`]: GrantConsent/RevokeConsent API·UI 부재(개별 권한 선택 및 제거 없는 동의 철회 불가).
-- [ ] **`F-652` 제거와 데이터 정리** (`M0`, `CP-28 (Plugin 설치와 동의)`) [부분 / 목표: `PR-E`]: 제거 전 영향 확인 모달·고아 블록 정리·캐시 무효화·저장 데이터 정리 누락.
-- [ ] **`F-660` 버전 고정과 업데이트** (`M0`, `CP-28 (Plugin 설치와 동의)`) [미구현 / 목표: `PR-E`]: 다중 버전 보관·ComparePermissions 연동·업데이트 Diff/재동의 흐름 미구현.
+- [x] **`F-615` Plugin별 Secret 범위와 저장 영역** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-E 검증 완료(엔진 D-71 플러그인별 격리 암호화 저장소 10 MiB 한도 및 `plugin.storage_purge`, `(workspace, agent, plugin)` 단위 시크릿 바인딩 분리, 회수 시 바인딩 즉시 파기 및 `revoked_plugin_secret_rotation` 긴급 알림, 에이전트·워크스페이스·플러그인 제거 시 연쇄 삭제).
+- [x] **`F-623` Verification: 접수, 출처, 정적 검사** (`M0 (SBOM·CI M1)`, `CP-30 (Verification)`): PR-E 검증 완료(공식·커스텀 전 경로 `VerifyPlugin` 적용: 접수·Ed25519 출처 서명 및 다이제스트·크기/파일 한도·시크릿·난독화/원격실행·SR-67 우회·선언 외 목적지 정적 검사·취약점 점검 및 `POST /api/v1/marketplace/verify` 실연동).
+- [x] **`F-624` Verification: 글 검사** (`M0`, `CP-30 (Verification)`): PR-E 검증 완료(실시간 HTTP 검증·커스텀 플러그인 등록·리뷰 작성 전 경로에서 `guard` GP-9 정규화 및 7개 범주 글 검사·`VerifiedTextDigest` 산출 실연동).
+- [x] **`F-627` Verification report** (`M0`, `CP-30 (Verification)`): PR-E 검증 완료(단계별 상태·검사 일시·규칙 판 번호·보고서 다이제스트·도구별 결과·관찰 행위·미검사 항목 상세 보고서 API 및 마켓 상세 드로어 표시).
+- [x] **`F-640` Listing 메타 정보** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`): PR-E 검증 완료(라이선스·개인정보 처리방침·데이터 취급·외부 전송 고지 필수 메타 노출, 백엔드·웹 앱 전역 `"안전 검사"` 금지 문구 0건 실증).
+- [x] **`F-641` 마켓 찾기 화면** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`): PR-E 검증 완료(검색·정렬·카테고리/런타임/권한 필터·회수 플러그인 기본 숨김·위험순 권한 요약 카드·조립 슬롯 연동 탐색·상세 드로어 UI 실구현 및 검증).
+- [x] **`F-650` workspace 설치** (`M0`, `CP-28 (Plugin 설치와 동의)`): PR-E 검증 완료(`OD-65` `no_isolation` 시 컨테이너·커스텀 플러그인 설치 403 차단 및 공식 선언형 허용, 호환성·아키텍처·패키지 다이제스트 409 검증, 의존성 무자동설치 안내, `OD-153` 유사 이름 충돌 검사, 설치 전 결과 `ok`/`denied`/`error` 감사).
+- [x] **`F-651` 권한 동의(Consent)** (`M0`, `CP-28 (Plugin 설치와 동의)`): PR-E 검증 완료(`GET/POST/DELETE /api/v1/marketplace/consents` 에이전트별 세분 D-65 동의·선택 권한/연결 범위 지정·`PermissionSummaryDigest` 불일치 409 차단·제거 없는 동의 철회 API 및 동의 모달 UI).
+- [x] **`F-652` 제거와 데이터 정리** (`M0`, `CP-28 (Plugin 설치와 동의)`): PR-E 검증 완료(`GET /api/v1/marketplace/uninstall-impact` 사전 영향·삭제 불가 외부 데이터 고지, `POST /api/v1/marketplace/uninstall` D-64/D-65·고아 블록 리비전 정리·엔진 캐시 무효화·D-71 저장소 삭제 D-94 장부 연동).
+- [x] **`F-660` 버전 고정과 업데이트** (`M0`, `CP-28 (Plugin 설치와 동의)`): PR-E 검증 완료(다중 버전 보관 및 블록 버전 고정, `GET /api/v1/marketplace/updates` 및 `ComparePermissions` 권한 확장 차이 판정, 권한 확장 시 F-805 재확인 및 `plugin_permission_expanded` 감사, 업데이트 보류·자동 업데이트 토글, 회수 버전 롤백 409 차단).
 - [x] **`F-661` Revocation** (`M0`, `CP-28 (Plugin 설치와 동의)`): PR-A 검증 완료(`POST /api/v1/marketplace/revoke` 설치본 관리자+재확인 실연결, `OD-60` 자동 정지·엔진 캐시 즉시 무효화·감사 기록).
-- [ ] **`F-663` 마켓 목록 확인과 사용자 지정 마켓** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`) [부분 / 목표: `PR-E`]: 커스텀 마켓 원격 카탈로그 조회·VerifyCatalog·RegisterCustomPlugin 런타임 미연결, no_isolation 미차단.
-- [ ] **`F-670` Rating 쓰기와 평가 자격** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`) [부분 / 목표: `PR-E`]: PR-A에서 `PermAgentEdit` RBAC 및 GP-9 리뷰 검사 완료. 3회 실행·24시간 평가 자격 검증 잔여.
-- [ ] **`F-671` 평가 표시** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`) [부분 / 목표: `PR-E`]: 1~5점 분포 막대·버전별 구분·'아직 평가 없음' 표기 누락.
+- [x] **`F-663` 마켓 목록 확인과 사용자 지정 마켓** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`): PR-E 검증 완료(SHA-256 Ed25519 공개키 지문 필수·`no_isolation` 403 차단·`OD-153` 유사 마켓명 차단·`egress` 원격 카탈로그 조회 및 `VerifyCatalog` 서명 검증·키 회전·동기화·공식 마켓/회수 토글 재확인 연동).
+- [x] **`F-670` Rating 쓰기와 평가 자격** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`): PR-E 검증 완료(`PermAgentEdit` RBAC·GP-9 리뷰 검사·실제 3회 이상 실행 및 24시간 이상 사용 자격 `RecordPluginRun` 검증·미달 시 403 차단·공개 리뷰 `account_id` 비노출).
+- [x] **`F-671` 평가 표시** (`M0`, `CP-29 (마켓 목록과 패키지 저장)`): PR-E 검증 완료(1~5점 분포 막대·버전별 평점 구분·`"아직 평가 없음"` 표기 API 및 마켓 상세 UI 연동).
 
 ### F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) (15개)
 
@@ -190,23 +190,23 @@
 
 ### F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) (17개)
 
-- [ ] **`F-801` 가입과 계정 프로필** (`M0`, `CP-03 (계정, 세션, 재확인)`) [부분 / 목표: `PR-E`]: 1회용 72시간 초대 링크 가입(D-80)·이메일 인증·프로필/비밀번호 변경 API·UI 부재.
-- [ ] **`F-803` 로그인과 다중 인증** (`M0 (TOTP UI M1)`, `CP-03 (계정, 세션, 재확인)`) [부분 / 목표: `PR-E`]: MFA(TOTP/복구코드) 백엔드 필드 및 소유자·외부 연결 강제 검사 미구현.
-- [ ] **`F-804` 세션 관리** (`M0`, `CP-03 (계정, 세션, 재확인)`) [부분 / 목표: `PR-E`]: 활성 세션 목록 조회·개별/전체 세션 해제 API·UI 부재(RevokeAllSessions dead code).
-- [ ] **`F-805` 본인 재확인** (`M0`, `CP-03 (계정, 세션, 재확인)`) [부분 / 목표: `PR-E`]: handleAddConnection에 본인 재확인(F-805) 미강제.
-- [ ] **`F-806` workspace 만들기와 전환** (`M0`, `CP-04 (workspace와 역할)`) [부분 / 목표: `PR-E`]: 웹 UI에 워크스페이스 목록·생성·전환(X-Workspace-ID) 기능 부재.
-- [ ] **`F-808` 역할과 권한 검사** (`M0`, `CP-04 (workspace와 역할)`) [부분 / 목표: `PR-E`]: PR-A에서 `handleRatePlugin` RBAC 보강 완료. 워크스페이스 구성원 관리·역할 변경 UI 잔여.
+- [x] **`F-801` 가입과 계정 프로필** (`M0`, `CP-03 (계정, 세션, 재확인)`): PR-E 검증 완료(1회용 72시간 초대 링크 D-80 생성/조회/폐기/가입·재사용 차단, `OD-107` 메일 채널 미설정 시 열린 가입 거부, 이메일 인증, 프로필/이메일/비밀번호 변경 API·UI, 시간당 5회 속도 제한, 가입 실패 원자 롤백).
+- [x] **`F-803` 로그인과 다중 인증** (`M0 (TOTP UI M1)`, `CP-03 (계정, 세션, 재확인)`): PR-E 검증 완료(RFC 6238 TOTP 다중 인증 등록·검증·비활성화 및 8개 1회용 복구 코드, 단조 증가 스텝 재전송 방어, 지수 백오프·새 기기 로그인 알림, 외부 연결·팀 관리자 MFA 강제 및 MFA 해제 시 외부 연결 자동 일시 정지, `OD-135` 관리자 재설정 및 네트워크 자가 재설정 차단, 암호화 스냅샷 재시작 MFA 유지).
+- [x] **`F-804` 세션 관리** (`M0`, `CP-03 (계정, 세션, 재확인)`): PR-E 검증 완료(리프레시 토큰 재사용 탐지·가족 폐기·긴급 알림, 활성 세션 목록 조회·개별/전체 세션 해제 API·UI, 교차 출처 CSRF 403 차단).
+- [x] **`F-805` 본인 재확인** (`M0`, `CP-03 (계정, 세션, 재확인)`): PR-E 검증 완료(`Kind`/`TargetID`/`WorkspaceID` 바인딩 1회용 재확인 토큰 및 MFA 활성 시 TOTP 병행 검증, 외부 연결 추가·범위 확장·Brain 완화·키 회전·플러그인 회수·커스텀 마켓·관리자 승격·소유권 이전 전 경로 강제 및 D-39 팀 소유자 완화 승인 API).
+- [x] **`F-806` workspace 만들기와 전환** (`M0`, `CP-04 (workspace와 역할)`): PR-E 검증 완료(개인 우선 결정적 기본 워크스페이스 선택·정렬, 이메일 인증 완료·팀 워크스페이스 10개 상한 검증, 개인 워크스페이스 구성원 추가 거부, `X-Workspace-ID` 전환·비구성원 QA-10 404 격리, 워크스페이스 전환·생성 UI).
+- [x] **`F-808` 역할과 권한 검사** (`M0`, `CP-04 (workspace와 역할)`): PR-E 검증 완료(팀 구성원 목록·추가·역할 변경·제거·소유권 이전 API·UI, 구성원 목록 비공개 프로필 필드 비노출, 분당 20회 `access_denied` 급증 보안 알림).
 - [x] **`F-809` workspace 경계 강제** (`M0`, `CP-05 (데이터 접근 계층)`): PR-B 검증 완료(PostgreSQL 17+ `FORCE RLS` 및 `internal/lib/dal` 전 역할 런타임 실연결, `EnforceWorkspaceKey`·배경 작업 문맥 검증·`AssertWorkspaceRow` 감사, 실제 PG 17.10 86테이블/128정책 교차 격리 및 빈 로컬 기동 복구 실증).
 - [x] **`F-810` workspace별 암호화 키** (`M0 (키 회전 UI M1)`, `CP-06 (키와 서비스 신원)`): PR-B 검증 완료(워크스페이스별 `keys` 래핑 봉투 분리 및 암호 파기 격리, `key.rotate`·`dek.rewrap`·`master_root` 원자 회전·백업 보존 검증, 재확인 연동 `POST /api/v1/workspaces/{id}/keys/rotate` 실증).
-- [ ] **`F-812` 시크릿 저장소** (`M0`, `CP-07 (비밀 보관소)`) [부분 / 목표: `PR-E`]: PR-A에서 `cmd/duckduck` 3개 실행 모드 전체 `OnSecretRelease` 동기 감사(`secret_released`) 및 플랫폼 제공자 키 방출 격리 완료. OAuth 시크릿 만료 메타(`expires_at`) 잔여.
-- [ ] **`F-813` 외부 서비스 계정 연결과 범위, 끊기** (`M0`, `CP-08 (외부 연결 관리)`) [부분 / 목표: `PR-E`]: 외부 연결 추가 시 MFA·재확인·연결 시험·OAuth delegated_auth·빈 시크릿 거부 누락.
+- [x] **`F-812` 시크릿 저장소** (`M0`, `CP-07 (비밀 보관소)`): PR-E 검증 완료(전 실행 모드 `secret_released` 동기 감사, `Kind <-> Purpose` 용도 일치 강제, OAuth/시크릿 만료 시각 `ExpiresAt` 검사, `SetSecretStatus` 일시 정지·재개 연동).
+- [x] **`F-813` 외부 서비스 계정 연결과 범위, 끊기** (`M0`, `CP-08 (외부 연결 관리)`): PR-E 검증 완료(`browser_session` 400 및 빈 시크릿 400 거부, MFA+재확인 강제, 최소 범위 `read_only` 기본값, `egress` 연결 시험 401 -> `reconnect_required`, 범위 확장 재확인 403->200·축소 즉시 반영, OAuth 2.0 `start`->`callback`->`refresh`->`disconnect` 업스트림 철회 실패 시 `202 disconnecting` 재시도 흐름, MFA 해제 시 연결 자동 정지, 외부 연결 UI).
 - [x] **`F-814` Model 제공자 연결** (`M0`, `CP-09 (Model 연결 층)`): PR-A 검증 완료(플랫폼/워크스페이스 LLM·임베딩 CRUD, D-85 조건 필수 검증 및 6개월 재확인, `egress` 엄격 TLS 연결 시험, `keys` 쓰기 전용 키 주입, 기본 모델 자동 상속, 설정·조립·대화 UI 전 경로 실연동).
 - [x] **`F-815` 감사 로그 기록과 무결성** (`M0`, `CP-10 (감사 로그)`): PR-A 검증 완료(`keys` `audit_pubkey.get` -> `audit.NewService` Ed25519 Tip 공개키 실연결, 워크스페이스+플랫폼 이중 사슬 검증 API).
 - [x] **`F-819` 데이터 지우기** (`M2 (조정·장부 M0)`, `CP-13 (삭제, 보존, 내보내기)`): PR-D 검증 완료(단일 경로 `DeleteItem` 미등록 자산 거부 및 5회 재시도, 기억·잊어줘·대화 메시지·Run·트리거·모델 제공자·외부 연결·지식·에이전트·Brain F-214 톰스톤 전 경로 D-94 암호화 0600 fsync 장부 강제, 기동 복원 재생·재저장 및 재기동 후 35일 디스크 장부 정리 결함 수정, 워크스페이스 삭제 T1 즉시 정지·시크릿·대리 토큰 파기 -> 7일 유예 취소 -> T2 암호 파기 `DestroyWorkspaceKeys`·익명 `E-28` 보존·`D-83` 완료 기록).
 - [x] **`F-821` 보존 기한 집행** (`M2 (보존정리 M0)`, `CP-13 (삭제, 보존, 내보내기)`): PR-D 검증 완료(워크스페이스별 일일 보존 정리: 24시간 임시 첨부 즉시 읽기 배제 `OD-162` 및 물리 삭제·`"지워진 임시 자료"` 치환, 일반 `D-12`/`D-C3` 문서 비만료 보존 `OD-144`, 30일 `E-118` D-C3 곁 칸 만료 및 `"[만료로 삭제된 민감정보]"` 표시, 30/180일 기억, 72시간 D-39 완화 승인 만료, 7일 웹훅, 90일 비교·승인·접수·D-21 Run 산출물, 1년 대화·실행·알림, 365일 미만 감사 단축 거부 및 `retention_cut` 선기록 후 접두사 삭제 무키 사슬 검증 통과).
-- [ ] **`F-822` 사용량 계량과 workspace 한도** (`M0`, `CP-12 (사용량 계량)`) [부분 / 목표: `PR-E`]: 사용량 조회·workspace 한도 설정 API/UI 부재, 19종 중 3종 지표만 기록.
-- [ ] **`F-824` 설치 초기 설정과 안전한 기본값** (`M0`, `CP-14 (설치본 관리)`) [부분 / 목표: `PR-E`]: PR-A에서 초기 설정 마법사 Model 제공자 연결(#4) 완료. 1회용 설정 코드(D-79) 및 `no_isolation` 설치 제한 잔여.
-- [ ] **`F-828` 서비스 사이 인증** (`M0`, `CP-06 (키와 서비스 신원)`) [부분 / 목표: `PR-E`]: identity.revoke 미구현 및 /internal/v1/* 경로가 공개 HTTP 핸들러에도 마운트됨.
+- [x] **`F-822` 사용량 계량과 workspace 한도** (`M0`, `CP-12 (사용량 계량)`): PR-E 검증 완료(19종 닫힌 지표 허용 목록, `engine`/`egress`/`guard` -> `/internal/v1/usage/record` 수집, 접수 관문 fail-closed 한도 검사 및 에이전트 상한, `GET /api/v1/usage`·익명 플랫폼 집계·`PUT /api/v1/usage/limits` 3단 한도 및 `admin_limit_changed` 감사, 사용량·한도 UI).
+- [x] **`F-824` 설치 초기 설정과 안전한 기본값** (`M0`, `CP-14 (설치본 관리)`): PR-E 검증 완료(D-79 1회용 0600 `setup_code.txt` 생성·로그 비노출·완료 시 파일 삭제, 기동 시 `DUCKDUCK_DISABLE_*` 안전 해제 플래그 거부, 초기 설정 중 `/setup/sandbox-recheck`·열린 가입 메일 채널 검사·Model 제공자 연결, 호스트 전용 `duckduck admin-reset` 1회용 24시간 재설정 CLI·연결 정지·복구 완료 실증).
+- [x] **`F-828` 서비스 사이 인증** (`M0`, `CP-06 (키와 서비스 신원)`): PR-E 검증 완료(공개 HTTP 리스너 `/internal/v1/*` 404 차단 및 UDS 전용 `InternalHandler()` 완전 분리, `POST /api/v1/admin/identities/revoke` 전 6역할 `identity.revoke` 전파 및 폐기된 신원 토큰 즉시 거부 실증).
 
 ### F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) (12개)
 

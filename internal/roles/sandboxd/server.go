@@ -25,7 +25,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -281,10 +283,12 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.Handle("/sandbox/v1/web-read", serviceauth.RequireCaller(cfg.Identity, "sandbox.web_read", http.HandlerFunc(s.handleWebRead)))
 	mux.Handle("/sandbox/v1/file-inspect", serviceauth.RequireCaller(cfg.Identity, "sandbox.file_inspect", http.HandlerFunc(s.handleFileInspect)))
 	mux.Handle("/sandbox/v1/mcp-exec", serviceauth.RequireCaller(cfg.Identity, "sandbox.mcp_exec", http.HandlerFunc(s.handleMCPExec)))
+	mux.Handle("/sandbox/v1/plugin-check", serviceauth.RequireCaller(cfg.Identity, "sandbox.plugin_check", http.HandlerFunc(s.handlePluginCheck)))
 	mux.Handle("/sandbox/v1/cleanup", serviceauth.RequireCaller(cfg.Identity, "sandbox.cleanup", http.HandlerFunc(s.handleCleanup)))
 	mux.Handle("/sandbox/v1/records", serviceauth.RequireCaller(cfg.Identity, "sandbox.records", http.HandlerFunc(s.handleRecords)))
 	mux.Handle("/sandbox/v1/revoke-digest", serviceauth.RequireCaller(cfg.Identity, "sandbox.revoke_digest", http.HandlerFunc(s.handleRevokeDigest)))
 	mux.Handle("/sandbox/v1/profile-limits", serviceauth.RequireCaller(cfg.Identity, "sandbox.profile_limits", http.HandlerFunc(s.handleProfileLimits)))
+	mux.Handle("/sandbox/v1/identity/revoke", serviceauth.RequireCaller(cfg.Identity, "identity.revoke", http.HandlerFunc(s.handleIdentityRevoke)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux = mux
 
@@ -701,6 +705,7 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var browserSpec browser.LaunchSpec
+	liveBrowser := false
 	if req.BrowserMode {
 		var bErr error
 		browserSpec, bErr = browser.BuildLaunchSpec(req.URL, req.Allowlist, s.proxyURL, req.Locale, req.Timezone, prof.Limits.OpTimeoutSec)
@@ -708,10 +713,16 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, bErr.Error(), http.StatusForbidden)
 			return
 		}
+		if s.proxyNetwork != "" && s.proxyURL != "" {
+			liveBrowser = true
+			browserSpec.LiveBrowser = true
+			browserSpec.InsideHardenedContainer = true
+		}
 	}
 
-	// Gate 3: Fetch strictly via isolated egress proxy (NEVER direct outbound network from sandboxd!).
-	if s.egress == nil {
+	// Gate 3: Fetch strictly via isolated egress proxy when not running live in-sandbox CDP browser
+	// (live browser connects exclusively through isolated ProxyNetwork + ProxyURL!).
+	if !liveBrowser && s.egress == nil {
 		http.Error(w, ErrEgressUnavailable.Error()+": egress proxy client not configured", http.StatusServiceUnavailable)
 		return
 	}
@@ -736,125 +747,148 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
 	}()
 
-	httpResp, err := s.egress.ProxyHTTP(r.Context(), rpc.EgressHTTPReq{
-		WorkspaceID:    req.WorkspaceID,
-		RunID:          req.RunID,
-		StepID:         req.StepID,
-		SandboxID:      sandboxID,
-		ProfileName:    prof.Name,
-		Method:         http.MethodGet,
-		URL:            req.URL,
-		Headers:        map[string]string{"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1", "User-Agent": "DuckDuck-SafeWebRead/1.0"},
-		Allowlist:      req.Allowlist,
-		AllowedMethods: prof.AllowedMethods,
-		Proof:          req.Proof,
-	})
-	if err != nil {
-		endReason = "egress_failed"
-		http.Error(w, "egress fetch failed: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
-		Timestamp: s.now().UTC(),
-		Category:  "connect",
-		Target:    req.URL,
-		Verdict:   "allow",
-		BytesSent: httpResp.BytesSent,
-		BytesRecv: httpResp.BytesReceived,
-	})
-
-	finalURL := httpResp.FinalURL
-	if finalURL == "" {
-		finalURL = req.URL
-	}
-
-	// Gate 3b (F-520): Reject cross-registrable-domain redirects & download responses BEFORE opening body!
-	if inspect.IsCrossRegistrableDomain(req.URL, finalURL) {
-		endReason = "cross_domain_redirect"
-		s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
-			Timestamp:  s.now().UTC(),
-			Category:   "block",
-			Target:     finalURL,
-			Verdict:    "block",
-			Suspicious: true,
-			Detail:     "cross_domain_redirect",
-		})
-		scan := s.d21.RecordScan(rpc.IsolationScanDTO{
-			WorkspaceID:   req.WorkspaceID,
-			SandboxID:     sandboxID,
-			RunOrCheckID:  req.RunID,
-			SourceKind:    d21.SourceRun,
-			Target:        req.URL,
-			Verdict:       d21.VerdictSuspicious,
-			PassedToAgent: false,
-			Checked:       []string{"redirect_domain_boundary"},
-			Unchecked:     []string{"html_sanitize"},
-			BlockedCount:  1,
-		}, false)
-		writeJSON(w, http.StatusOK, rpc.WebReadResp{
-			URL:            req.URL,
-			FinalURL:       finalURL,
-			UnopenedReason: "cross_domain_redirect",
+	var httpResp *rpc.EgressHTTPResp
+	finalURL := req.URL
+	if !liveBrowser {
+		var fetchErr error
+		httpResp, fetchErr = s.egress.ProxyHTTP(r.Context(), rpc.EgressHTTPReq{
+			WorkspaceID:    req.WorkspaceID,
+			RunID:          req.RunID,
+			StepID:         req.StepID,
 			SandboxID:      sandboxID,
-			ScanID:         scan.ScanID,
-			Verdict:        d21.VerdictSuspicious,
-			Checked:        scan.Checked,
-			Unchecked:      scan.Unchecked,
-			IsolationUsed:  s.driver.Mode(),
-		})
-		return
-	}
-
-	if inspect.IsDownloadResponse(httpResp.Headers) {
-		endReason = "download_attempt"
-		s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
-			Timestamp:  s.now().UTC(),
-			Category:   "download",
-			Target:     req.URL,
-			Verdict:    "block",
-			Suspicious: true,
-			Detail:     "download_attempt",
-		})
-		scan := s.d21.RecordScan(rpc.IsolationScanDTO{
-			WorkspaceID:   req.WorkspaceID,
-			SandboxID:     sandboxID,
-			RunOrCheckID:  req.RunID,
-			SourceKind:    d21.SourceRun,
-			Target:        req.URL,
-			Verdict:       d21.VerdictSuspicious,
-			PassedToAgent: false,
-			Checked:       []string{"download_header_check"},
-			Unchecked:     []string{"html_sanitize"},
-			BlockedCount:  1,
-		}, false)
-		writeJSON(w, http.StatusOK, rpc.WebReadResp{
+			ProfileName:    prof.Name,
+			Method:         http.MethodGet,
 			URL:            req.URL,
-			FinalURL:       finalURL,
-			UnopenedReason: "download_attempt",
-			SandboxID:      sandboxID,
-			ScanID:         scan.ScanID,
-			Verdict:        d21.VerdictSuspicious,
-			Checked:        scan.Checked,
-			Unchecked:      scan.Unchecked,
-			IsolationUsed:  s.driver.Mode(),
+			Headers:        map[string]string{"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1", "User-Agent": "DuckDuck-SafeWebRead/1.0"},
+			Allowlist:      req.Allowlist,
+			AllowedMethods: prof.AllowedMethods,
+			Proof:          req.Proof,
 		})
-		return
+		if fetchErr != nil {
+			endReason = "egress_failed"
+			http.Error(w, "egress fetch failed: "+fetchErr.Error(), http.StatusBadGateway)
+			return
+		}
+
+		s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+			Timestamp: s.now().UTC(),
+			Category:  "connect",
+			Target:    req.URL,
+			Verdict:   "allow",
+			BytesSent: httpResp.BytesSent,
+			BytesRecv: httpResp.BytesReceived,
+		})
+
+		if httpResp.FinalURL != "" {
+			finalURL = httpResp.FinalURL
+		}
+
+		// Gate 3b (F-520): Reject cross-registrable-domain redirects & download responses BEFORE opening body!
+		if inspect.IsCrossRegistrableDomain(req.URL, finalURL) {
+			endReason = "cross_domain_redirect"
+			s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+				Timestamp:  s.now().UTC(),
+				Category:   "block",
+				Target:     finalURL,
+				Verdict:    "block",
+				Suspicious: true,
+				Detail:     "cross_domain_redirect",
+			})
+			scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+				WorkspaceID:   req.WorkspaceID,
+				SandboxID:     sandboxID,
+				RunOrCheckID:  req.RunID,
+				SourceKind:    d21.SourceRun,
+				Target:        req.URL,
+				Verdict:       d21.VerdictSuspicious,
+				PassedToAgent: false,
+				Checked:       []string{"redirect_domain_boundary"},
+				Unchecked:     []string{"html_sanitize"},
+				BlockedCount:  1,
+			}, false)
+			writeJSON(w, http.StatusOK, rpc.WebReadResp{
+				URL:            req.URL,
+				FinalURL:       finalURL,
+				UnopenedReason: "cross_domain_redirect",
+				SandboxID:      sandboxID,
+				ScanID:         scan.ScanID,
+				Verdict:        d21.VerdictSuspicious,
+				Checked:        scan.Checked,
+				Unchecked:      scan.Unchecked,
+				IsolationUsed:  s.driver.Mode(),
+			})
+			return
+		}
+
+		if inspect.IsDownloadResponse(httpResp.Headers) {
+			endReason = "download_attempt"
+			s.d21.AppendBehaviorEvent(sandboxID, rpc.BehaviorEventDTO{
+				Timestamp:  s.now().UTC(),
+				Category:   "download",
+				Target:     req.URL,
+				Verdict:    "block",
+				Suspicious: true,
+				Detail:     "download_attempt",
+			})
+			scan := s.d21.RecordScan(rpc.IsolationScanDTO{
+				WorkspaceID:   req.WorkspaceID,
+				SandboxID:     sandboxID,
+				RunOrCheckID:  req.RunID,
+				SourceKind:    d21.SourceRun,
+				Target:        req.URL,
+				Verdict:       d21.VerdictSuspicious,
+				PassedToAgent: false,
+				Checked:       []string{"download_header_check"},
+				Unchecked:     []string{"html_sanitize"},
+				BlockedCount:  1,
+			}, false)
+			writeJSON(w, http.StatusOK, rpc.WebReadResp{
+				URL:            req.URL,
+				FinalURL:       finalURL,
+				UnopenedReason: "download_attempt",
+				SandboxID:      sandboxID,
+				ScanID:         scan.ScanID,
+				Verdict:        d21.VerdictSuspicious,
+				Checked:        scan.Checked,
+				Unchecked:      scan.Unchecked,
+				IsolationUsed:  s.driver.Mode(),
+			})
+			return
+		}
 	}
 
 	// Gate 4: Execute HTML / browser extraction inside isolated D-61 web_read sandbox container!
 	var workerStdin []byte
 	workerSubcmd := "web-read"
+	execProf := prof
+	execSpec := runtime.ProfileExecSpec{
+		SandboxID:   sandboxID,
+		WorkspaceID: req.WorkspaceID,
+		RunID:       req.RunID,
+		StepID:      req.StepID,
+		Limits:      prof.Limits,
+	}
 	if req.BrowserMode {
 		workerSubcmd = "browser-read"
-		workerStdin, _ = json.Marshal(WorkerBrowserReadPayload{
-			Spec:       browserSpec,
-			FinalURL:   finalURL,
-			StatusCode: httpResp.StatusCode,
-			Headers:    httpResp.Headers,
-			Body:       httpResp.Body,
-		})
+		if liveBrowser {
+			execProf.NetworkMode = profile.NetProxyOnly
+			execSpec.ProxyNetwork = s.proxyNetwork
+			execSpec.ProxyURL = s.proxyURL
+			workerStdin, _ = json.Marshal(WorkerBrowserReadPayload{
+				Spec: browserSpec,
+			})
+		} else {
+			execProf.NetworkMode = profile.NetNone
+			workerStdin, _ = json.Marshal(WorkerBrowserReadPayload{
+				Spec:       browserSpec,
+				FinalURL:   finalURL,
+				StatusCode: httpResp.StatusCode,
+				Headers:    httpResp.Headers,
+				Body:       httpResp.Body,
+			})
+		}
 	} else {
+		execProf.NetworkMode = profile.NetNone // Fetch already occurred via egress; extraction worker needs zero sockets!
 		workerStdin, _ = json.Marshal(WorkerWebReadPayload{
 			URL:        req.URL,
 			FinalURL:   finalURL,
@@ -863,20 +897,17 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 			Body:       httpResp.Body,
 		})
 	}
+	execSpec.Profile = execProf
+	execSpec.Command = []string{"duckduck", "sandbox-worker", workerSubcmd}
+	execSpec.Stdin = workerStdin
 
-	execProf := prof
-	execProf.NetworkMode = profile.NetNone // Fetch already occurred via egress; extraction worker needs zero sockets!
-	execRes, execErr := s.driver.ExecProfile(r.Context(), runtime.ProfileExecSpec{
-		SandboxID:   sandboxID,
-		WorkspaceID: req.WorkspaceID,
-		RunID:       req.RunID,
-		StepID:      req.StepID,
-		Profile:     execProf,
-		Limits:      prof.Limits,
-		Command:     []string{"duckduck", "sandbox-worker", workerSubcmd},
-		Stdin:       workerStdin,
-	})
+	execRes, execErr := s.driver.ExecProfile(r.Context(), execSpec)
 	if execErr != nil {
+		if errors.Is(execErr, browser.ErrBrowserCrashed) || strings.Contains(execErr.Error(), browser.ErrBrowserCrashed.Error()) {
+			endReason = "browser_crashed"
+			http.Error(w, browser.ErrBrowserCrashed.Error()+": "+execErr.Error(), http.StatusBadGateway)
+			return
+		}
 		endReason = "worker_failed"
 		if errors.Is(execErr, runtime.ErrIsolationUnavailable) {
 			http.Error(w, execErr.Error(), http.StatusServiceUnavailable)
@@ -893,12 +924,39 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox web-read worker failed: "+execErr.Error(), http.StatusBadGateway)
 		return
 	}
+	if execRes.ExitCode != 0 {
+		stderrMsg := strings.TrimSpace(string(execRes.Stderr))
+		if strings.Contains(stderrMsg, browser.ErrBrowserCrashed.Error()) {
+			endReason = "browser_crashed"
+			http.Error(w, browser.ErrBrowserCrashed.Error()+": "+stderrMsg, http.StatusBadGateway)
+			return
+		}
+		endReason = "worker_failed"
+		http.Error(w, "sandbox web-read worker failed: "+stderrMsg, http.StatusBadGateway)
+		return
+	}
 
 	var result rpc.WebReadResp
-	if err := json.Unmarshal(execRes.Stdout, &result); err != nil {
-		endReason = "worker_invalid_output"
-		http.Error(w, "sandbox web-read worker returned invalid envelope", http.StatusBadGateway)
-		return
+	var workerEvents []rpc.BehaviorEventDTO
+	if req.BrowserMode {
+		var wrapped WorkerBrowserReadOutput
+		if err := json.Unmarshal(execRes.Stdout, &wrapped); err == nil && (wrapped.Resp.URL != "" || wrapped.Resp.FinalURL != "" || wrapped.Resp.Verdict != "" || wrapped.Resp.UnopenedReason != "" || len(wrapped.BehaviorEvents) > 0) {
+			result = wrapped.Resp
+			workerEvents = wrapped.BehaviorEvents
+		} else if err := json.Unmarshal(execRes.Stdout, &result); err != nil {
+			endReason = "worker_invalid_output"
+			http.Error(w, "sandbox web-read worker returned invalid envelope", http.StatusBadGateway)
+			return
+		}
+	} else {
+		if err := json.Unmarshal(execRes.Stdout, &result); err != nil {
+			endReason = "worker_invalid_output"
+			http.Error(w, "sandbox web-read worker returned invalid envelope", http.StatusBadGateway)
+			return
+		}
+	}
+	for _, ev := range workerEvents {
+		s.d21.AppendBehaviorEvent(sandboxID, ev)
 	}
 	if result.FinalURL == "" {
 		result.FinalURL = finalURL
@@ -1582,6 +1640,265 @@ func (s *Server) handleProfileLimits(w http.ResponseWriter, r *http.Request) {
 			ImageDigest: updated.ImageDigest,
 		},
 		Limits: updated.Limits,
+	})
+}
+
+func (s *Server) handlePluginCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Gate 0 (OD-65 / F-625): Fail closed when no isolation runtime is available!
+	if s.driver.Mode() == rpc.IsolationNone {
+		http.Error(w, runtime.ErrIsolationUnavailable.Error()+": 격리 검사 환경이 없어 플러그인 동적 검증을 실행할 수 없어요", http.StatusServiceUnavailable)
+		return
+	}
+
+	var req rpc.SandboxPluginCheckReq
+	if err := decodeJSON(r.Body, 512<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	pluginID := strings.TrimSpace(req.PluginID)
+	if pluginID == "" {
+		http.Error(w, "plugin_id is required", http.StatusBadRequest)
+		return
+	}
+
+	// Gate 1 (F-501 / D-61): Resolve fixed plugin_check profile.
+	prof, err := s.profiles.ResolveForToolKind("plugin_check")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	imgRef := strings.TrimSpace(req.ContainerImage)
+	if imgRef != "" {
+		if err := profile.ValidateImageDigest(imgRef, "", s.imageVerifyPubKey); err != nil {
+			http.Error(w, runtime.ErrInvalidImage.Error()+": "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	} else {
+		imgRef = prof.ImageDigest
+	}
+
+	canary := strings.TrimSpace(req.Canary)
+	if canary == "" {
+		canary = "dd-canary-" + d21.NewID("chk")
+	}
+
+	declaredSet := make(map[string]struct{}, len(req.DeclaredHosts))
+	for _, h := range req.DeclaredHosts {
+		nh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if nh != "" && !strings.Contains(nh, "*") {
+			declaredSet[nh] = struct{}{}
+		}
+	}
+
+	sandboxID := d21.NewID("sbx")
+	now := s.now().UTC()
+	s.d21.RecordSandbox(rpc.SandboxRecordDTO{
+		SandboxID:       sandboxID,
+		WorkspaceID:     req.WorkspaceID,
+		ProfileName:     prof.Name,
+		ProfileEdition:  prof.Edition,
+		IsolationMode:   s.driver.Mode(),
+		PluginID:        pluginID,
+		PluginVersion:   req.Version,
+		ImageDigest:     profile.ExtractDigest(imgRef),
+		EffectiveLimits: prof.Limits,
+		CreatedAt:       now,
+		SourceKind:      d21.SourcePluginCheck,
+		TargetID:        pluginID,
+	})
+	endReason := "completed"
+	defer func() {
+		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
+	}()
+
+	payloadBytes, _ := json.Marshal(WorkerPluginCheckPayload{
+		PluginID:      pluginID,
+		Version:       req.Version,
+		Command:       req.Command,
+		DeclaredHosts: req.DeclaredHosts,
+		Canary:        canary,
+	})
+	execCmd := []string{"duckduck", "sandbox-worker", "plugin-check"}
+	if strings.TrimSpace(req.ContainerImage) != "" && len(req.Command) > 0 {
+		execCmd = req.Command
+	}
+
+	execRes, execErr := s.driver.ExecProfile(r.Context(), runtime.ProfileExecSpec{
+		SandboxID:    sandboxID,
+		WorkspaceID:  req.WorkspaceID,
+		PluginID:     pluginID,
+		Profile:      prof,
+		Limits:       prof.Limits,
+		Image:        imgRef,
+		Command:      execCmd,
+		Stdin:        payloadBytes,
+		Env:          map[string]string{"DD_CHECK_CANARY": canary},
+		ProxyNetwork: s.proxyNetwork,
+		ProxyURL:     s.proxyURL,
+	})
+	if execErr != nil {
+		endReason = "plugin_check_failed"
+		if errors.Is(execErr, runtime.ErrIsolationUnavailable) {
+			http.Error(w, execErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(execErr, runtime.ErrQuotaExceeded) {
+			http.Error(w, execErr.Error(), http.StatusTooManyRequests)
+			return
+		}
+		if errors.Is(execErr, runtime.ErrExecTimeout) {
+			http.Error(w, execErr.Error(), http.StatusGatewayTimeout)
+			return
+		}
+		http.Error(w, "plugin check execution failed: "+execErr.Error(), http.StatusBadGateway)
+		return
+	}
+
+	var workerOut WorkerPluginCheckOutput
+	parsedWorkerJSON := json.Unmarshal(execRes.Stdout, &workerOut) == nil && (len(workerOut.ObservedHosts) > 0 || len(workerOut.BehaviorEvents) > 0 || workerOut.CanaryLeaked || workerOut.Detail != "")
+
+	canaryLeaked := workerOut.CanaryLeaked
+	rawCombined := string(execRes.Stdout) + "\n" + string(execRes.Stderr)
+	if canary != "" && strings.Contains(rawCombined, canary) {
+		canaryLeaked = true
+	}
+
+	var observedHosts []string
+	seenHost := make(map[string]struct{})
+	addObserved := func(raw string) {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h == "" {
+			return
+		}
+		if _, dup := seenHost[h]; !dup {
+			seenHost[h] = struct{}{}
+			observedHosts = append(observedHosts, h)
+		}
+	}
+	for _, h := range workerOut.ObservedHosts {
+		addObserved(h)
+	}
+	for _, rawURL := range workerURLHostRE.FindAllString(rawCombined, -1) {
+		if u, uErr := url.Parse(rawURL); uErr == nil {
+			addObserved(u.Hostname())
+		}
+	}
+	slices.Sort(observedHosts)
+
+	var undeclaredHosts []string
+	for _, h := range observedHosts {
+		if _, declared := declaredSet[h]; !declared {
+			undeclaredHosts = append(undeclaredHosts, h)
+		}
+	}
+
+	behaviorEvents := append([]rpc.BehaviorEventDTO(nil), workerOut.BehaviorEvents...)
+	if !parsedWorkerJSON {
+		behaviorEvents = append(behaviorEvents, rpc.BehaviorEventDTO{
+			Timestamp: s.now().UTC(),
+			Category:  "exec",
+			Target:    pluginID,
+			Verdict:   "allow",
+			Detail:    "plugin_check_container_probe",
+		})
+	}
+	if canaryLeaked {
+		behaviorEvents = append(behaviorEvents, rpc.BehaviorEventDTO{
+			Timestamp:  s.now().UTC(),
+			Category:   "secret_mismatch",
+			Target:     pluginID,
+			Verdict:    "block",
+			Suspicious: true,
+			Detail:     "canary_leaked",
+		})
+	}
+	for _, uh := range undeclaredHosts {
+		behaviorEvents = append(behaviorEvents, rpc.BehaviorEventDTO{
+			Timestamp:  s.now().UTC(),
+			Category:   "block",
+			Target:     uh,
+			Verdict:    "block",
+			Suspicious: true,
+			Detail:     "undeclared_host",
+		})
+	}
+	for _, ev := range behaviorEvents {
+		s.d21.AppendBehaviorEvent(sandboxID, ev)
+	}
+
+	passed := !canaryLeaked && len(undeclaredHosts) == 0 && execRes.ExitCode == 0
+	verdict := d21.VerdictSafe
+	detail := "dynamic plugin check passed"
+	blockedCount := len(undeclaredHosts)
+	if canaryLeaked {
+		blockedCount++
+	}
+	if !passed {
+		verdict = d21.VerdictDangerous
+		endReason = "plugin_check_rejected"
+		var reasons []string
+		if canaryLeaked {
+			reasons = append(reasons, "canary_leaked")
+		}
+		if len(undeclaredHosts) > 0 {
+			reasons = append(reasons, "undeclared_hosts:"+strings.Join(undeclaredHosts, ","))
+		}
+		if execRes.ExitCode != 0 {
+			reasons = append(reasons, fmt.Sprintf("exit_code:%d", execRes.ExitCode))
+		}
+		detail = "plugin check failed: " + strings.Join(reasons, "; ")
+	}
+
+	// Record E-78 IsolationScan with SourceKind = SourcePluginCheck; publishedPlugin=passed preserves AC-552-3!
+	s.d21.RecordScan(rpc.IsolationScanDTO{
+		WorkspaceID:   req.WorkspaceID,
+		SandboxID:     sandboxID,
+		RunOrCheckID:  pluginID + "@" + req.Version,
+		SourceKind:    d21.SourcePluginCheck,
+		TargetID:      pluginID,
+		Target:        pluginID,
+		Verdict:       verdict,
+		PassedToAgent: false,
+		Checked:       []string{"plugin_check_profile", "canary_leak_scan", "declared_host_boundary"},
+		BlockedCount:  blockedCount,
+	}, passed)
+
+	writeJSON(w, http.StatusOK, rpc.SandboxPluginCheckResp{
+		Passed:          passed,
+		ObservedHosts:   observedHosts,
+		UndeclaredHosts: undeclaredHosts,
+		CanaryLeaked:    canaryLeaked,
+		BehaviorEvents:  behaviorEvents,
+		Detail:          detail,
+		IsolationUsed:   s.driver.Mode(),
+	})
+}
+
+func (s *Server) handleIdentityRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.IdentityRevokeReq
+	if err := decodeJSON(r.Body, 16<<10, &req); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	target := serviceauth.Role(strings.ToLower(strings.TrimSpace(req.Role)))
+	if target == "" || target == serviceauth.RoleCore {
+		http.Error(w, "invalid role to revoke: must be non-empty and cannot revoke core", http.StatusBadRequest)
+		return
+	}
+	s.id.RevokeRole(target)
+	writeJSON(w, http.StatusOK, rpc.IdentityRevokeResp{
+		Role:      string(target),
+		Revoked:   true,
+		RevokedAt: s.now().UTC(),
 	})
 }
 

@@ -261,22 +261,127 @@ func (c RevocationReasonCategory) Valid() bool {
 }
 
 // Manifest is the DuckDuck Plugin Manifest v1 document (F-601..F-605).
+// Note: Signature and DigestSHA256 are carried on signed catalog/package envelopes and
+// are rejected when present inside raw submitted manifest JSON (F-601 MUST NOT 1).
 type Manifest struct {
-	ManifestVersion string        `json:"manifest_version,omitempty"`
-	ID              string        `json:"id"`
-	Name            string        `json:"name"`
-	Version         string        `json:"version"`
-	Publisher       string        `json:"publisher"`
-	Description     string        `json:"description"`
-	Summary         string        `json:"summary,omitempty"`
-	License         string        `json:"license,omitempty"`
-	Source          string        `json:"source,omitempty"`
-	Market          string        `json:"market,omitempty"`
-	Runtime         PluginRuntime `json:"runtime"`
-	Blocks          []BlockSpec   `json:"blocks"`
-	Permissions     Permissions   `json:"permissions"`
-	Signature       string        `json:"signature,omitempty"`
-	DigestSHA256    string        `json:"digest_sha256,omitempty"`
+	ManifestVersion  string             `json:"manifest_version,omitempty"`
+	ID               string             `json:"id"`
+	Name             string             `json:"name"`
+	Version          string             `json:"version"`
+	Publisher        string             `json:"publisher"`
+	Description      string             `json:"description"`
+	Summary          string             `json:"summary,omitempty"`
+	License          string             `json:"license,omitempty"`
+	Source           string             `json:"source,omitempty"`
+	Market           string             `json:"market,omitempty"`
+	Icon             string             `json:"icon,omitempty"`
+	Changelog        string             `json:"changelog,omitempty"`
+	DataHandling     string             `json:"data_handling,omitempty"`
+	PrivacyPolicyURL string             `json:"privacy_policy_url,omitempty"`
+	Categories       []string           `json:"categories,omitempty"`
+	Keywords         []string           `json:"keywords,omitempty"`
+	Examples         []ExampleSpec      `json:"examples,omitempty"`
+	Compatibility    *CompatibilitySpec `json:"compatibility,omitempty"`
+	Artifact         *ArtifactSpec      `json:"artifact,omitempty"`
+	MCP              *MCPSpec           `json:"mcp,omitempty"`
+	Operator         *OperatorSpec      `json:"operator,omitempty"`
+	Content          []ContentFileSpec  `json:"content,omitempty"`
+	Dependencies     []DependencySpec   `json:"dependencies,omitempty"`
+	Connections      []ConnectionSpec   `json:"connections,omitempty"`
+	Skills           []any              `json:"skills,omitempty"`
+	Policies         []any              `json:"policies,omitempty"`
+	Runtime          PluginRuntime      `json:"runtime"`
+	Blocks           []BlockSpec        `json:"blocks"`
+	Permissions      Permissions        `json:"permissions"`
+	Signature        string             `json:"signature,omitempty"`
+	DigestSHA256     string             `json:"digest_sha256,omitempty"`
+}
+
+// ExampleSpec documents a usage example for a plugin (F-601).
+type ExampleSpec struct {
+	Input          string   `json:"input"`
+	ExpectedResult string   `json:"expected_result"`
+	Permissions    []string `json:"permissions,omitempty"`
+}
+
+// CompatibilitySpec declares platform and MCP protocol compatibility bounds (F-601, F-650).
+type CompatibilitySpec struct {
+	Platform    string `json:"platform,omitempty"`
+	MCPProtocol string `json:"mcp_protocol,omitempty"`
+}
+
+// ArtifactSpec pins container image digest and supported CPU architectures (F-601, F-612).
+type ArtifactSpec struct {
+	Image        string   `json:"image"`
+	DigestSHA256 string   `json:"digest_sha256,omitempty"`
+	Arch         []string `json:"arch,omitempty"`
+}
+
+// MCPSpec describes MCP protocol metadata for container/remote_mcp plugins (F-601).
+type MCPSpec struct {
+	Transport string `json:"transport,omitempty"` // stdio | http
+	Endpoint  string `json:"endpoint,omitempty"`
+}
+
+// OperatorSpec identifies the external operator for remote_mcp plugins (F-601, F-604).
+type OperatorSpec struct {
+	Name   string `json:"name"`
+	Region string `json:"region"`
+}
+
+// ContentFileSpec declares an embedded text/config file inside a plugin package (F-601, F-611).
+type ContentFileSpec struct {
+	Path         string `json:"path"`
+	DigestSHA256 string `json:"digest_sha256"`
+	Content      string `json:"content,omitempty"`
+}
+
+// DependencySpec declares another plugin required by this plugin (F-650: never auto-installed).
+type DependencySpec struct {
+	PluginID string `json:"plugin_id"`
+	Version  string `json:"version,omitempty"`
+	Optional bool   `json:"optional,omitempty"`
+}
+
+// ConnectionMethod identifies how a plugin connects to an external service (F-605, OD-112).
+type ConnectionMethod string
+
+const (
+	ConnectionMethodDelegatedAuth  ConnectionMethod = "delegated_auth"
+	ConnectionMethodAPIKey         ConnectionMethod = "api_key"
+	ConnectionMethodBrowserSession ConnectionMethod = "browser_session"
+)
+
+// Valid reports whether m is a recognized ConnectionMethod.
+func (m ConnectionMethod) Valid() bool {
+	switch m {
+	case ConnectionMethodDelegatedAuth, ConnectionMethodAPIKey, ConnectionMethodBrowserSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// ConnectionScopeSpec defines a selectable permission scope on an external service connection (F-605).
+type ConnectionScopeSpec struct {
+	ScopeID     string   `json:"scope_id"`
+	Label       string   `json:"label"`
+	Description string   `json:"description,omitempty"`
+	Tools       []string `json:"tools,omitempty"`
+	OAuthScopes []string `json:"oauth_scopes,omitempty"`
+	ReadOnly    bool     `json:"read_only,omitempty"`
+}
+
+// ConnectionSpec declares an external service account requirement & scope structure (F-605).
+type ConnectionSpec struct {
+	ConnectionID    string                `json:"connection_id"`
+	ServiceName     string                `json:"service_name"`
+	ServiceCategory string                `json:"service_category"` // shopping | reservation | messenger | public_service | mail | calendar | other
+	Domains         []string              `json:"domains"`
+	Method          ConnectionMethod      `json:"method"`
+	SecretRef       string                `json:"secret_ref"`
+	Scopes          []ConnectionScopeSpec `json:"scopes"`
+	UserInputSteps  []string              `json:"user_input_steps,omitempty"`
 }
 
 // BlockSpec describes a single composable Lego block provided by a plugin (F-602, F-603).
@@ -289,27 +394,56 @@ type BlockSpec struct {
 	RiskTier         RiskTier       `json:"risk_tier,omitempty"`
 	MaxAutonomyLevel AutonomyLevel  `json:"max_autonomy_level,omitempty"`
 	ActionKind       ActionKind     `json:"action_kind,omitempty"`
+	ActionCategories []ActionKind   `json:"action_categories,omitempty"`
 	HTTPEndpoint     string         `json:"http_endpoint,omitempty"`
 	HTTPMethod       string         `json:"http_method,omitempty"`
 	MCPCommand       []string       `json:"mcp_command,omitempty"`
 	Provides         []string       `json:"provides,omitempty"`
-	IdempotencyKey   string         `json:"idempotency_key,omitempty"`
-	DryRun           string         `json:"dry_run,omitempty"`
-	Compensation     string         `json:"compensation,omitempty"`
-	Relay            string         `json:"relay,omitempty"`
+	Uses             []string       `json:"uses,omitempty"` // optional permission IDs required by this block/tool (F-604)
+	ConnectionID     string         `json:"connection_id,omitempty"`
+	IdempotencyKey   string         `json:"idempotency_key,omitempty"` // supported:<arg> | unsupported | not_needed
+	DryRun           string         `json:"dry_run,omitempty"`         // supported | unsupported
+	Compensation     string         `json:"compensation,omitempty"`    // <same_plugin_tool_id> | none
+	Relay            string         `json:"relay,omitempty"`           // end_to_end | server_readable | none
 	ServiceDomains   []string       `json:"service_domains,omitempty"`
 	InputSchema      map[string]any `json:"input_schema,omitempty"`
 	OutputSchema     map[string]any `json:"output_schema,omitempty"`
 }
 
+// NetworkPermission describes a structured network destination with reason & optionality (F-604).
+type NetworkPermission struct {
+	ID       string `json:"id,omitempty"`
+	Host     string `json:"host"`
+	Port     int    `json:"port,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Optional bool   `json:"optional,omitempty"`
+}
+
+// SecretPermission describes a structured secret reference with host binding & placement (F-604, F-615).
+type SecretPermission struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name,omitempty"`
+	Purpose     string   `json:"purpose,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	TargetHosts []string `json:"target_hosts,omitempty"`
+	Placement   string   `json:"placement,omitempty"` // header | query | body
+	HeaderName  string   `json:"header_name,omitempty"`
+	QueryParam  string   `json:"query_param,omitempty"`
+	Optional    bool     `json:"optional,omitempty"`
+}
+
 // Permissions declares the least-privilege permission boundary of a plugin (F-604, SR-34).
 type Permissions struct {
-	NetworkDestinations []string    `json:"network_destinations,omitempty"`
-	DataClasses         []DataClass `json:"data_classes,omitempty"`
-	Secrets             []string    `json:"secrets,omitempty"`
-	StorageMB           int         `json:"storage_mb,omitempty"`
-	MemoryMB            int         `json:"memory_mb,omitempty"`
-	TimeoutSec          int         `json:"timeout_sec,omitempty"`
+	NetworkDestinations []string            `json:"network_destinations,omitempty"`
+	NetworkRules        []NetworkPermission `json:"network_rules,omitempty"`
+	DataClasses         []DataClass         `json:"data_classes,omitempty"`
+	DataReason          string              `json:"data_reason,omitempty"`
+	Secrets             []string            `json:"secrets,omitempty"`
+	SecretRules         []SecretPermission  `json:"secret_rules,omitempty"`
+	OptionalIDs         []string            `json:"optional_ids,omitempty"`
+	StorageMB           int                 `json:"storage_mb,omitempty"`
+	MemoryMB            int                 `json:"memory_mb,omitempty"`
+	TimeoutSec          int                 `json:"timeout_sec,omitempty"`
 }
 
 // SignedCatalog represents a signed official or custom marketplace catalog (F-663).

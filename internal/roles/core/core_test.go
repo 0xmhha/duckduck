@@ -99,6 +99,56 @@ func decodeBody(t *testing.T, rec *httptest.ResponseRecorder, out any) {
 	}
 }
 
+// enableMFAForClient enrolls and verifies TOTP MFA for the currently authenticated apiClient session.
+func enableMFAForClient(t *testing.T, cli *apiClient, now time.Time) string {
+	t.Helper()
+	rec := cli.do(http.MethodPost, "/api/v1/auth/mfa/enroll", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mfa enroll expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var enr struct {
+		Secret string `json:"secret"`
+	}
+	decodeBody(t, rec, &enr)
+	code, err := auth.GenerateTOTPCode(enr.Secret, now)
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	rec = cli.do(http.MethodPost, "/api/v1/auth/mfa/verify", map[string]any{"totp_code": code}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mfa verify expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	return enr.Secret
+}
+
+// issueBoundReauth obtains a bound F-805 reauth token (with TOTP when mfaSecret != "").
+func issueBoundReauth(t *testing.T, cli *apiClient, password, mfaSecret string, now time.Time, boundKind, targetID string) string {
+	t.Helper()
+	body := map[string]any{
+		"password":   password,
+		"bound_kind": boundKind,
+	}
+	if targetID != "" {
+		body["target_id"] = targetID
+	}
+	if mfaSecret != "" {
+		code, err := auth.GenerateTOTPCode(mfaSecret, now)
+		if err != nil {
+			t.Fatalf("GenerateTOTPCode: %v", err)
+		}
+		body["totp_code"] = code
+	}
+	rec := cli.do(http.MethodPost, "/api/v1/auth/reauth", body, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reauth(%s) expected 200, got %d: %s", boundKind, rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ReauthToken string `json:"reauth_token"`
+	}
+	decodeBody(t, rec, &resp)
+	return resp.ReauthToken
+}
+
 func newTestServer(t *testing.T, cfg core.Config) *core.Server {
 	t.Helper()
 	if cfg.DataDir == "" {
@@ -423,14 +473,18 @@ func TestFullAgentBrainAssemblyLifecycle(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("upload knowledge expected 201, got %d", rec.Code)
 	}
+	mfaSec := enableMFAForClient(t, cli, time.Now().UTC().Add(-30*time.Second))
+	connTok := issueBoundReauth(t, cli, "StrongPass!2026", mfaSec, time.Now().UTC(), "connection_add", "")
 	rec = cli.do(http.MethodPost, "/api/v1/connections", map[string]any{
 		"service_name": "Calendar",
 		"host":         "calendar.example.com",
 		"scope":        "calendar.readonly",
 		"secret_value": "oauth-secret-1234",
+		"preview_ack":  true,
+		"reauth_token": connTok,
 	}, nil)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("add connection expected 201, got %d", rec.Code)
+		t.Fatalf("add connection expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// F-103 Agent Delete
@@ -1074,13 +1128,30 @@ func TestCrossWorkspaceIsolationRBACAndRefreshReuse(t *testing.T) {
 	}
 	decodeBody(t, rec, &regViewer)
 
-	// Add Viewer to Alice's workspace with RoleViewer
+	// F-806 MUST NOT 3: Adding a member to Alice's personal workspace MUST be rejected (403)!
 	rec = adminCli.do(http.MethodPost, "/api/v1/workspaces/"+wsA+"/members", map[string]any{
 		"account_id": regViewer.User.ID,
 		"role":       "viewer",
 	}, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("F-806 personal workspace add member expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Create a team workspace for Alice and add Viewer with RoleViewer!
+	rec = adminCli.do(http.MethodPost, "/api/v1/workspaces", map[string]any{
+		"name": "Alice Team", "kind": "team",
+	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create team workspace expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var teamWS core.Workspace
+	decodeBody(t, rec, &teamWS)
+	rec = adminCli.do(http.MethodPost, "/api/v1/workspaces/"+teamWS.ID+"/members", map[string]any{
+		"account_id": regViewer.User.ID,
+		"role":       "viewer",
+	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("add viewer expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("add viewer to team workspace expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// Bob logs in
@@ -1122,8 +1193,8 @@ func TestCrossWorkspaceIsolationRBACAndRefreshReuse(t *testing.T) {
 		}
 	}
 
-	// CP-04 RBAC: Viewer in Workspace A can READ (200) but CANNOT mutate agents (403)!
-	viewerCli := &apiClient{t: t, handler: srv.Handler(), wsID: wsA}
+	// CP-04 RBAC: Viewer in Alice's Team Workspace can READ (200) but CANNOT mutate agents (403)!
+	viewerCli := &apiClient{t: t, handler: srv.Handler(), wsID: teamWS.ID}
 	viewerCli.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
 		"email": "viewer@duckduck.local", "password": "ViewerPass!3",
 	}, nil)
@@ -1186,12 +1257,21 @@ func TestInternalF828SSENotificationsAndUsageMeter(t *testing.T) {
 
 	srv := newTestServer(t, core.Config{Identity: coreID})
 
-	// F-828: Engine -> Core plugin.check allowed; Egress -> Core plugin.check FORBIDDEN!
+	// F-828 surface split: Public HTTP MUST return 404 on /internal/v1/* even with a valid service token!
 	engTok, _ := engineID.SignToken(serviceauth.RoleCore, "plugin.check", time.Now())
+	pubReq := httptest.NewRequest(http.MethodPost, "/internal/v1/plugin/check", strings.NewReader(`{"workspace_id":"ws-1","plugin_id":"duckduck.platform/default-model"}`))
+	pubReq.Header.Set(serviceauth.HeaderServiceToken, engTok)
+	pubRec := httptest.NewRecorder()
+	srv.ServeHTTP(pubRec, pubReq)
+	if pubRec.Code != http.StatusNotFound {
+		t.Fatalf("F-828 violated: public HTTP must return 404 on /internal/v1/plugin/check, got %d", pubRec.Code)
+	}
+
+	// F-828 internal UDS handler: Engine -> Core plugin.check allowed; Egress -> Core plugin.check FORBIDDEN!
 	req := httptest.NewRequest(http.MethodPost, "/internal/v1/plugin/check", strings.NewReader(`{"workspace_id":"ws-1","plugin_id":"duckduck.platform/default-model"}`))
 	req.Header.Set(serviceauth.HeaderServiceToken, engTok)
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	srv.InternalHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("engine->core plugin.check expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -1200,7 +1280,7 @@ func TestInternalF828SSENotificationsAndUsageMeter(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/internal/v1/plugin/check", strings.NewReader(`{"workspace_id":"ws-1","plugin_id":"duckduck.platform/default-model"}`))
 	req.Header.Set(serviceauth.HeaderServiceToken, egrTok)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	srv.InternalHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("F-828 violated: egress->core plugin.check must be 403 Forbidden, got %d", rec.Code)
 	}
@@ -1285,10 +1365,33 @@ func TestHTTPMarketplaceAuditConnectionsAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	curNow := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	getNow := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return curNow
+	}
+	adv := func(d time.Duration) {
+		clkMu.Lock()
+		curNow = curNow.Add(d)
+		clkMu.Unlock()
+	}
+
+	sbxRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonRPCResponse(http.StatusOK, rpc.SandboxStatusResp{
+			Mode:        rpc.IsolationGVisor,
+			RuntimeName: "gvisor",
+			CheckedAt:   getNow(),
+		}), nil
+	})
+	coreID := kb.IdentityFor(serviceauth.RoleCore)
 	srv := newTestServer(t, core.Config{
-		Identity:  kb.IdentityFor(serviceauth.RoleCore),
-		DataDir:   dataDir,
-		StaticDir: spaDir,
+		Identity:       coreID,
+		SandboxdClient: serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sbxRT, 5*time.Second),
+		DataDir:        dataDir,
+		StaticDir:      spaDir,
+		Clock:          getNow,
 	})
 	cli := &apiClient{t: t, handler: srv.Handler()}
 
@@ -1332,30 +1435,35 @@ func TestHTTPMarketplaceAuditConnectionsAndPersistence(t *testing.T) {
 		t.Fatalf("rollback revision expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Custom market HTTP requires re-auth
+	// Custom market HTTP requires F-805 bound re-auth AND F-663 mandatory fingerprint
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	pubHex := hex.EncodeToString(pub)
+	fpSum := sha256.Sum256(pub)
+	fpHex := hex.EncodeToString(fpSum[:])
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/custom", map[string]any{
-		"name": "team-market", "url": "https://market.team.example.com/catalog.json", "public_key_hex": pubHex,
+		"name": "team-market", "url": "https://market.team.example.com/catalog.json", "public_key_hex": pubHex, "fingerprint_hex": fpHex,
 	}, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("custom market without reauth expected 403, got %d", rec.Code)
 	}
-	rec = cli.do(http.MethodPost, "/api/v1/auth/reauth", map[string]any{"password": "StrongPass!2026"}, nil)
-	var reauthResp struct {
-		ReauthToken string `json:"reauth_token"`
-	}
-	decodeBody(t, rec, &reauthResp)
+	mktTok := issueBoundReauth(t, cli, "StrongPass!2026", "", getNow(), "custom_market_add", "team-market")
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/custom", map[string]any{
-		"name": "team-market", "url": "https://market.team.example.com/catalog.json", "public_key_hex": pubHex, "reauth_token": reauthResp.ReauthToken,
+		"name": "team-market", "url": "https://market.team.example.com/catalog.json", "public_key_hex": pubHex, "fingerprint_hex": fpHex, "reauth_token": mktTok,
 	}, nil); rec.Code != http.StatusCreated {
 		t.Fatalf("custom market WITH reauth expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Install, rate, and uninstall official plugin via HTTP
+	// Install, satisfy F-670 (>=3 runs + >=24h), rate, and uninstall official plugin via HTTP
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/install", map[string]any{
 		"plugin_id": "duckduck.official/calendar-tool", "agent_id": ag.ID, "consented": true,
 	}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("install plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for i := 0; i < 3; i++ {
+		srv.Usage().RecordPluginRun(wsID, boot.User.ID, "duckduck.official/calendar-tool", "1.0.0")
+	}
+	adv(25 * time.Hour)
+	if rec = cli.do(http.MethodPost, "/api/v1/auth/refresh", nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("refresh after 25h expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/rate", map[string]any{
 		"plugin_id": "duckduck.official/calendar-tool", "score": 5, "review": "일정 정리가 깔끔해요",
@@ -1365,13 +1473,20 @@ func TestHTTPMarketplaceAuditConnectionsAndPersistence(t *testing.T) {
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/uninstall", map[string]any{
 		"plugin_id": "duckduck.official/calendar-tool",
 	}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("uninstall plugin expected 200, got %d", rec.Code)
+		t.Fatalf("uninstall plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// External connection add + delete with delete_memories=true
+	// External connection add (F-813 MFA + F-805 reauth) + delete with delete_memories=true
+	mfaSec := enableMFAForClient(t, cli, getNow())
+	adv(35 * time.Second)
+	connTok := issueBoundReauth(t, cli, "StrongPass!2026", mfaSec, getNow(), "connection_add", "")
 	rec = cli.do(http.MethodPost, "/api/v1/connections", map[string]any{
 		"service_name": "Mail", "host": "mail.example.com", "scope": "mail.read", "secret_value": "secret-tok",
+		"preview_ack": true, "reauth_token": connTok,
 	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add connection expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
 	var conn core.Connection
 	decodeBody(t, rec, &conn)
 	_, _ = srv.Knowledge().AddMemory(context.Background(), wsID, ag.ID, ag.Name, "외부 메일에서 온 정보", manifest.ProvenanceExternal, "self", conn.ID)
@@ -1402,23 +1517,33 @@ func TestHTTPMarketplaceAuditConnectionsAndPersistence(t *testing.T) {
 		t.Fatalf("mark notifications read expected 200, got %d", rec.Code)
 	}
 
-	// Internal F-828 /internal/v1/audit/append from guard role
+	// Internal F-828 /internal/v1/audit/append from guard role: MUST return 404 on public listener and 200 on InternalHandler!
 	guardID := kb.IdentityFor(serviceauth.RoleGuard)
 	gTok, _ := guardID.SignToken(serviceauth.RoleCore, "audit.append", time.Now())
+	pubAudReq := httptest.NewRequest(http.MethodPost, "/internal/v1/audit/append",
+		strings.NewReader(fmt.Sprintf(`{"workspace_id":%q,"chain_scope":"workspace","event_kind":"guard_blocked","actor_kind":"role","result":"denied"}`, wsID)))
+	pubAudReq.Header.Set(serviceauth.HeaderServiceToken, gTok)
+	pubAudRec := httptest.NewRecorder()
+	srv.ServeHTTP(pubAudRec, pubAudReq)
+	if pubAudRec.Code != http.StatusNotFound {
+		t.Fatalf("public listener MUST return 404 on /internal/v1/audit/append (F-828), got %d", pubAudRec.Code)
+	}
 	audReq := httptest.NewRequest(http.MethodPost, "/internal/v1/audit/append",
 		strings.NewReader(fmt.Sprintf(`{"workspace_id":%q,"chain_scope":"workspace","event_kind":"guard_blocked","actor_kind":"role","result":"denied"}`, wsID)))
 	audReq.Header.Set(serviceauth.HeaderServiceToken, gTok)
 	audRec := httptest.NewRecorder()
-	srv.ServeHTTP(audRec, audReq)
+	srv.InternalHandler().ServeHTTP(audRec, audReq)
 	if audRec.Code != http.StatusOK {
 		t.Fatalf("guard->core audit.append expected 200, got %d: %s", audRec.Code, audRec.Body.String())
 	}
 
 	// Verify encrypted state snapshot reload across server restart!
 	_ = srv.Close(context.Background())
+	adv(35 * time.Second)
 	reloaded, err := core.NewServer(core.Config{
 		Identity: kb.IdentityFor(serviceauth.RoleCore),
 		DataDir:  dataDir,
+		Clock:    getNow,
 	})
 	if err != nil {
 		t.Fatalf("reloaded core.NewServer failed: %v", err)
@@ -1426,11 +1551,22 @@ func TestHTTPMarketplaceAuditConnectionsAndPersistence(t *testing.T) {
 	defer reloaded.Close(context.Background())
 
 	rCli := &apiClient{t: t, handler: reloaded.Handler()}
+	// MFA persisted across restart -> password-only login MUST be rejected with 401 mfa_required.
 	rec = rCli.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
 		"email": "ops@duckduck.local", "password": "StrongPass!2026",
 	}, nil)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "mfa_required") {
+		t.Fatalf("password-only login after MFA persistence expected 401 mfa_required, got %d: %s", rec.Code, rec.Body.String())
+	}
+	totpCode, err := auth.GenerateTOTPCode(mfaSec, getNow())
+	if err != nil {
+		t.Fatalf("GenerateTOTPCode: %v", err)
+	}
+	rec = rCli.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"email": "ops@duckduck.local", "password": "StrongPass!2026", "totp_code": totpCode,
+	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("login after encrypted snapshot reload expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("MFA login after encrypted snapshot reload expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	rec = rCli.do(http.MethodGet, "/api/v1/agents/"+ag.ID, nil, nil)
 	if rec.Code != http.StatusOK {
@@ -1566,14 +1702,25 @@ func TestRestartPersistenceAndExpiredLogout(t *testing.T) {
 	}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("install plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+	for i := 0; i < 3; i++ {
+		srv1.Usage().RecordPluginRun(wsID, boot.User.ID, "duckduck.official/calendar-tool", "1.0.0")
+	}
+	advance(25 * time.Hour)
+	if rec = cli.do(http.MethodPost, "/api/v1/auth/refresh", nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("refresh after 25h expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
 	if rec = cli.do(http.MethodPost, "/api/v1/marketplace/rate", map[string]any{
 		"plugin_id": "duckduck.official/calendar-tool", "score": 5, "review": "아주 좋아요",
 	}, nil); rec.Code != http.StatusOK {
-		t.Fatalf("rate plugin expected 200, got %d", rec.Code)
+		t.Fatalf("rate plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
+	mfaSec := enableMFAForClient(t, cli, clk())
+	advance(35 * time.Second)
+	connTok := issueBoundReauth(t, cli, "StrongPass!2026", mfaSec, clk(), "connection_add", "")
 	rec = cli.do(http.MethodPost, "/api/v1/connections", map[string]any{
 		"service_name": "OpenAI", "host": "api.openai.com", "scope": "models", "secret_value": "sk-test-openai",
+		"preview_ack": true, "reauth_token": connTok,
 	}, nil)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("add connection expected 201, got %d: %s", rec.Code, rec.Body.String())
@@ -1619,12 +1766,17 @@ func TestRestartPersistenceAndExpiredLogout(t *testing.T) {
 	srv1.Notifications().Route(core.NotifyInput{WorkspaceID: wsID, EventKind: "agent_notice", Title: "재시작 전 알림", TargetRef: "n-pre"})
 	srv1.Usage().SetWorkspaceRunCap(wsID, 500)
 	_, _ = srv1.Usage().Record(wsID, "run_count", 3)
-	// Trigger a login so cookies & snapshot are freshly saved
+	// Trigger a login with TOTP (MFA enabled above) so cookies & snapshot are freshly saved!
+	advance(35 * time.Second)
+	loginTOTP, err := auth.GenerateTOTPCode(mfaSec, clk())
+	if err != nil {
+		t.Fatal(err)
+	}
 	rec = cli.do(http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"email": "persist@duckduck.local", "password": "StrongPass!2026",
+		"email": "persist@duckduck.local", "password": "StrongPass!2026", "totp_code": loginTOTP,
 	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("login expected 200, got %d", rec.Code)
+		t.Fatalf("login with MFA expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// Close srv1 and reload srv2 from the same DataDir!

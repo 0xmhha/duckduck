@@ -5,6 +5,8 @@ package guard
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,13 @@ const (
 	maxCustomRuleCache = 512
 	maxRPCBodyBytes    = 8 << 20
 	keyRefreshWindow   = 5 * time.Minute
+
+	RouteIdentityRevoke   = "/guard/v1/identity/revoke"
+	RouteFalsePositive    = "/guard/v1/false-positive"
+	PathCoreUsageRecord   = "/internal/v1/usage/record"
+	ActionIdentityRevoke  = "identity.revoke"
+	ActionFalsePositive   = "guard.false_positive"
+	ActionCoreUsageRecord = "usage.record"
 )
 
 var (
@@ -56,8 +65,9 @@ var _ KeysClient = (*keysguard.Client)(nil)
 // Config configures an isolated guard Server (CP-23 / CP-24).
 type Config struct {
 	Identity       *serviceauth.Identity
-	KeysClient     KeysClient         // Optional in unit tests; used in production for Run DEKs & signing keys
-	DB             *dal.DB            // Optional dedicated Guard PostgreSQL DB (001_guard.sql, F-405)
+	KeysClient     KeysClient             // Optional in unit tests; used in production for Run DEKs & signing keys
+	CoreClient     *serviceauth.UDSClient // Optional core UDS client for F-822 numeric-only usage reporting
+	DB             *dal.DB                // Optional dedicated Guard PostgreSQL DB (001_guard.sql, F-405)
 	DataDir        string             // Optional isolated local Guard persistence directory (F-405)
 	SigningKeyID   string             // Optional static signing key ID (unit tests)
 	SigningPrivKey ed25519.PrivateKey // Optional static signing key (unit tests)
@@ -71,11 +81,16 @@ type Config struct {
 type Server struct {
 	identity   *serviceauth.Identity
 	keysClient KeysClient
+	coreClient *serviceauth.UDSClient
 	db         *dal.DB
 	store      *pseudonym.Store
 	clock      func() time.Time
 	logger     *obs.Logger
 	eventsPath string
+
+	usageSem chan struct{}
+	usageSeq atomic.Uint64
+	usageWG  sync.WaitGroup
 
 	keyMu       sync.RWMutex
 	signingID   string
@@ -132,11 +147,13 @@ func NewServer(cfg Config) (*Server, error) {
 	s := &Server{
 		identity:    cfg.Identity,
 		keysClient:  cfg.KeysClient,
+		coreClient:  cfg.CoreClient,
 		db:          cfg.DB,
 		store:       pseudonym.NewStoreWithBacking(runKeyClient, backing),
 		clock:       clock,
 		logger:      logger,
 		eventsPath:  eventsPath,
+		usageSem:    make(chan struct{}, 64),
 		regexCache:  make(map[string]*regexp.Regexp),
 		events:      make([]rpc.GuardEventSummary, 0, min(maxEvents, 64)),
 		blockCounts: make(map[string]int),
@@ -175,6 +192,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/guard/v1/restore", s.wrapAuth("guard.restore", http.HandlerFunc(s.handleRestore)))
 	mux.Handle("/guard/v1/run-end", s.wrapAuth("guard.run_end", http.HandlerFunc(s.handleRunEnd)))
 	mux.Handle("/guard/v1/events", s.wrapAuth("guard.events", http.HandlerFunc(s.handleEvents)))
+	mux.Handle(RouteFalsePositive, s.wrapAuth(ActionFalsePositive, http.HandlerFunc(s.handleFalsePositive)))
+	mux.Handle(RouteIdentityRevoke, s.wrapAuth(ActionIdentityRevoke, http.HandlerFunc(s.handleIdentityRevoke)))
 	return mux
 }
 
@@ -297,6 +316,108 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleFalsePositive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		AgentID     string `json:"agent_id,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.WorkspaceID) == "" {
+		http.Error(w, "workspace_id is required", http.StatusBadRequest)
+		return
+	}
+	s.ReportFalsePositive(strings.TrimSpace(req.WorkspaceID), strings.TrimSpace(req.AgentID))
+	writeJSON(w, http.StatusOK, map[string]bool{"recorded": true})
+}
+
+func (s *Server) handleIdentityRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.IdentityRevokeReq
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		http.Error(w, "role is required", http.StatusBadRequest)
+		return
+	}
+	s.identity.RevokeRole(serviceauth.Role(role))
+	writeJSON(w, http.StatusOK, rpc.IdentityRevokeResp{
+		Role:      role,
+		Revoked:   true,
+		RevokedAt: s.clock().UTC(),
+	})
+}
+
+// ReportFalsePositive emits a numeric-only false_positive_report_count usage event to core (F-822).
+// Never includes payload content, URLs, or PII.
+func (s *Server) ReportFalsePositive(workspaceID, agentID string) {
+	s.emitUsageBestEffort(workspaceID, agentID, "false_positive_report_count", 1)
+}
+
+// RecordGuardRelease emits a numeric-only guard_release_count usage event to core (F-822).
+func (s *Server) RecordGuardRelease(workspaceID, agentID string) {
+	s.emitUsageBestEffort(workspaceID, agentID, "guard_release_count", 1)
+}
+
+// WaitUsage waits for all in-flight best-effort usage dispatches to finish.
+func (s *Server) WaitUsage() {
+	s.usageWG.Wait()
+}
+
+func (s *Server) emitUsageBestEffort(workspaceID, agentID, metric string, delta int64) {
+	if s.coreClient == nil || strings.TrimSpace(metric) == "" {
+		return
+	}
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	payload := rpc.UsageRecordReq{
+		EventID:     "gusg-" + strconv.FormatUint(s.usageSeq.Add(1), 10) + "-" + hex.EncodeToString(rnd[:]),
+		WorkspaceID: workspaceID,
+		AgentID:     agentID,
+		Metric:      metric,
+		Delta:       delta,
+	}
+	select {
+	case s.usageSem <- struct{}{}:
+		s.usageWG.Add(1)
+		go func() {
+			defer func() {
+				<-s.usageSem
+				s.usageWG.Done()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = s.coreClient.PostJSON(ctx, PathCoreUsageRecord, ActionCoreUsageRecord, payload, nil)
+		}()
+	default:
+	}
+}
+
+func hasGuardInternalFailure(findings []rpc.GuardFinding) bool {
+	for _, f := range findings {
+		switch f.RuleID {
+		case "guard.signing_key.unavailable",
+			"guard.d53.pseudonym_failed",
+			"guard.d55.state_failed",
+			"guard.f422.redact_residual":
+			return true
+		}
+	}
+	return false
+}
+
 // Check evaluates a payload against GP-1..GP-9 platform detectors, OD-131 placeholder
 // neutralization, D-53 pseudonymization, D-55 cumulative exfiltration limits, tighten-only
 // custom ExtraRules (OD-03/OD-04), and Ed25519 VerdictProof issuance for GP-3/GP-4.
@@ -308,6 +429,18 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			if resp.Findings == nil {
 				resp.Findings = []rpc.GuardFinding{}
 			}
+			// F-822: Emit strictly numeric-only usage counters to core (ZERO content/URLs/PII).
+			s.emitUsageBestEffort(req.WorkspaceID, req.AgentID, "guard_verdict_count", 1)
+			if resp.Verdict == rpc.VerdictBlock {
+				s.emitUsageBestEffort(req.WorkspaceID, req.AgentID, "guard_block_count", 1)
+			} else if req.Approved {
+				s.emitUsageBestEffort(req.WorkspaceID, req.AgentID, "guard_release_count", 1)
+			}
+			if err != nil || hasGuardInternalFailure(resp.Findings) {
+				s.emitUsageBestEffort(req.WorkspaceID, req.AgentID, "guard_failure_count", 1)
+			}
+		} else if err != nil {
+			s.emitUsageBestEffort(req.WorkspaceID, req.AgentID, "guard_failure_count", 1)
 		}
 		return resp, err
 	}
@@ -963,6 +1096,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 func (s *Server) Restore(ctx context.Context, req rpc.RestorePseudonymsReq) (*rpc.RestorePseudonymsResp, error) {
 	if isExternalChannel(req.ChannelKind) {
 		if req.RunID != "" && s.store.IsRunEnded(req.WorkspaceID, req.RunID) {
+			s.emitUsageBestEffort(req.WorkspaceID, "", "guard_failure_count", 1)
 			return nil, ErrRunEnded
 		}
 		return &rpc.RestorePseudonymsResp{Text: pseudonym.StripPlaceholders(req.Text)}, nil
@@ -970,6 +1104,7 @@ func (s *Server) Restore(ctx context.Context, req rpc.RestorePseudonymsReq) (*rp
 	maskCardLast4 := req.ForOwner && !req.ForExecutor
 	restored, err := s.store.RestoreWithOptions(ctx, req.WorkspaceID, req.RunID, req.Text, maskCardLast4)
 	if err != nil {
+		s.emitUsageBestEffort(req.WorkspaceID, "", "guard_failure_count", 1)
 		return nil, err
 	}
 	return &rpc.RestorePseudonymsResp{Text: restored}, nil

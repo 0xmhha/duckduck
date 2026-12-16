@@ -19,8 +19,8 @@
     "manifest_version": {
       "type": "string",
       "description": "Manifest schema version identifier.",
-      "enum": ["1", "1.0", "v1"],
-      "default": "1.0"
+      "enum": ["duckduck.plugin.v1", "1", "1.0", "v1"],
+      "default": "duckduck.plugin.v1"
     },
     "id": {
       "type": "string",
@@ -101,22 +101,86 @@
         "$ref": "#/$defs/ConnectionSpec"
       }
     },
-    "signature": {
+    "icon": {
       "type": "string",
-      "description": "Ed25519 signature over canonical manifest payload encoded as 128-char hex or base64 (64 raw bytes).",
-      "oneOf": [
-        {
-          "pattern": "^[0-9a-fA-F]{128}$"
-        },
-        {
-          "pattern": "^[A-Za-z0-9+/_-]{86}={0,2}$"
-        }
-      ]
+      "description": "Package-local icon asset path (external URLs forbidden per F-640).",
+      "maxLength": 256
     },
-    "digest_sha256": {
+    "changelog": {
       "type": "string",
-      "description": "SHA-256 content digest of the plugin package (64 lowercase hex characters, optional sha256: prefix).",
-      "pattern": "^(sha256:)?[0-9a-f]{64}$"
+      "description": "Plain-text publisher changelog for this version.",
+      "maxLength": 4000
+    },
+    "examples": {
+      "type": "array",
+      "description": "Usage examples with input, expected result, and required permissions (F-601).",
+      "items": {
+        "type": "object",
+        "required": ["input", "expected_result"],
+        "properties": {
+          "input": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "expected_result": { "type": "string", "minLength": 1, "maxLength": 2000 },
+          "permissions": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "description": "Container image digest and CPU architecture metadata (F-601/F-612).",
+      "properties": {
+        "image": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "digest_sha256": { "type": "string", "pattern": "^(sha256:)?[0-9a-f]{64}$" },
+        "arch": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "mcp": {
+      "type": "object",
+      "description": "MCP transport metadata (F-601).",
+      "properties": {
+        "transport": { "type": "string", "enum": ["stdio", "http"] },
+        "endpoint": { "type": "string", "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "operator": {
+      "type": "object",
+      "description": "External operator identity for remote_mcp runtime (F-601/F-604).",
+      "required": ["name", "region"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": false
+    },
+    "content": {
+      "type": "array",
+      "description": "Embedded text/config files with SHA-256 digests (F-601/F-611).",
+      "items": {
+        "type": "object",
+        "required": ["path", "digest_sha256"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "digest_sha256": { "type": "string", "pattern": "^(sha256:)?[0-9a-f]{64}$" },
+          "content": { "type": "string", "maxLength": 65536 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "description": "Other plugins required by this plugin (displayed as list, never auto-installed, F-650).",
+      "items": {
+        "type": "object",
+        "required": ["plugin_id"],
+        "properties": {
+          "plugin_id": { "type": "string", "minLength": 5, "maxLength": 128 },
+          "version": { "type": "string", "maxLength": 64 },
+          "optional": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
     },
     "compatibility": {
       "$ref": "#/$defs/Compatibility"

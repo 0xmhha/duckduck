@@ -47,7 +47,34 @@ func (s *Server) handleInternalPluginCheck(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	resp := s.marketSvc.CheckPluginExecution(req)
+	// Collect active workspace connection scopes for F-605 scope intersection!
+	connScopes := make(map[string][]string)
+	if req.WorkspaceID != "" {
+		s.mu.RLock()
+		for _, c := range s.connections {
+			if c == nil || c.WorkspaceID != req.WorkspaceID || c.Status != "connected" {
+				continue
+			}
+			scopes := c.GrantedScopes
+			if len(scopes) == 0 {
+				scopes = c.SelectedScopes
+			}
+			if len(scopes) == 0 && c.Scope != "" {
+				scopes = normalizeConnectionScopes(c.Scope, nil)
+			}
+			if c.ID != "" {
+				connScopes[c.ID] = scopes
+			}
+			if c.ConnectionRef != "" {
+				connScopes[c.ConnectionRef] = scopes
+			}
+			if c.ServiceName != "" {
+				connScopes[strings.ToLower(c.ServiceName)] = scopes
+			}
+		}
+		s.mu.RUnlock()
+	}
+	resp := s.marketSvc.CheckPluginExecutionDetailed(req, connScopes)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -108,6 +135,21 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case path == "/setup" && r.Method == http.MethodPost:
 		s.handleSetup(w, r)
 		return
+	case path == "/setup/sandbox-recheck" && r.Method == http.MethodPost:
+		s.handleSetupSandboxRecheck(w, r)
+		return
+	case strings.HasPrefix(path, "/auth/invites/") && r.Method == http.MethodGet:
+		s.handleInspectInvite(w, r, strings.TrimPrefix(path, "/auth/invites/"))
+		return
+	case path == "/auth/signup" && r.Method == http.MethodPost:
+		s.handlePublicSignup(w, r)
+		return
+	case path == "/auth/verify-email" && r.Method == http.MethodPost:
+		s.handleVerifyEmail(w, r)
+		return
+	case path == "/auth/reset-complete" && r.Method == http.MethodPost:
+		s.handleRedeemAdminReset(w, r)
+		return
 	case path == "/auth/login" && r.Method == http.MethodPost:
 		s.handleLogin(w, r)
 		return
@@ -135,18 +177,108 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case path == "/auth/register" && r.Method == http.MethodPost:
 		s.handleRegisterUser(w, r, ra)
 		return
+	case path == "/auth/preview-ack" && r.Method == http.MethodPost:
+		s.handlePreviewAck(w, r, ra)
+		return
 
-	// Workspaces & Members (CP-04, F-810)
+	// Self-Service Account Profile, Email, Password, MFA & Sessions (F-801, F-803, F-804)
+	case path == "/account/profile" && r.Method == http.MethodGet:
+		s.handleGetProfile(w, r, ra)
+		return
+	case path == "/account/profile" && r.Method == http.MethodPatch:
+		s.handleUpdateProfile(w, r, ra)
+		return
+	case path == "/account/email" && r.Method == http.MethodPost:
+		s.handleChangeEmail(w, r, ra)
+		return
+	case path == "/account/password" && r.Method == http.MethodPost:
+		s.handleChangePassword(w, r, ra)
+		return
+	case path == "/auth/mfa/enroll" && r.Method == http.MethodPost:
+		s.handleMFAEnroll(w, r, ra)
+		return
+	case path == "/auth/mfa/verify" && r.Method == http.MethodPost:
+		s.handleMFAVerify(w, r, ra)
+		return
+	case path == "/auth/mfa/disable" && r.Method == http.MethodPost:
+		s.handleMFADisable(w, r, ra)
+		return
+	case path == "/auth/mfa/recovery-codes" && r.Method == http.MethodPost:
+		s.handleRegenRecoveryCodes(w, r, ra)
+		return
+	case path == "/auth/sessions" && r.Method == http.MethodGet:
+		s.handleListSessions(w, r, ra)
+		return
+	case path == "/auth/sessions/revoke-all" && r.Method == http.MethodPost:
+		s.handleRevokeAllSessions(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/auth/sessions/") && r.Method == http.MethodDelete:
+		s.handleRevokeSession(w, r, ra, strings.TrimPrefix(path, "/auth/sessions/"))
+		return
+
+	// Installation Admin Ops: Invites (D-80), User Reset (OD-135), Identity Revoke (F-828)
+	case path == "/admin/invites" && r.Method == http.MethodGet:
+		s.handleListInvites(w, r, ra)
+		return
+	case path == "/admin/invites" && r.Method == http.MethodPost:
+		s.handleCreateInvite(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/admin/invites/") && r.Method == http.MethodDelete:
+		s.handleRevokeInvite(w, r, ra, strings.TrimPrefix(path, "/admin/invites/"))
+		return
+	case strings.HasPrefix(path, "/admin/users/") && strings.HasSuffix(path, "/reset") && r.Method == http.MethodPost:
+		targetID := strings.TrimSuffix(strings.TrimPrefix(path, "/admin/users/"), "/reset")
+		s.handleAdminResetUser(w, r, ra, targetID)
+		return
+	case path == "/admin/identities/revoke" && r.Method == http.MethodPost:
+		s.handleAdminRevokeIdentity(w, r, ra)
+		return
+
+	// Usage Metering & Limits (F-822)
+	case path == "/usage" && r.Method == http.MethodGet:
+		s.handleGetUsage(w, r, ra)
+		return
+	case path == "/usage/limits" && r.Method == http.MethodPut:
+		s.handleUpdateUsageLimits(w, r, ra)
+		return
+
+	// Workspaces, Members, Ownership Transfer & D-39 Owner Approvals (CP-04, F-805, F-806, F-808, F-810)
 	case path == "/workspaces" && r.Method == http.MethodGet:
 		s.handleListWorkspaces(w, r, ra)
 		return
 	case path == "/workspaces" && r.Method == http.MethodPost:
 		s.handleCreateWorkspace(w, r, ra)
 		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/members") && r.Method == http.MethodGet:
+		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/members")
+		s.handleListWorkspaceMembers(w, r, ra, wsID)
+		return
 	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/members") && r.Method == http.MethodPost:
 		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/members")
 		s.handleAddWorkspaceMember(w, r, ra, wsID)
 		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.Contains(path, "/members/") && r.Method == http.MethodDelete:
+		rest := strings.TrimPrefix(path, "/workspaces/")
+		wsID, targetAcct, okCut := strings.Cut(rest, "/members/")
+		if okCut && wsID != "" && targetAcct != "" {
+			s.handleRemoveWorkspaceMember(w, r, ra, wsID, targetAcct)
+			return
+		}
+	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/transfer-ownership") && r.Method == http.MethodPost:
+		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/transfer-ownership")
+		s.handleTransferOwnership(w, r, ra, wsID)
+		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/owner-approvals") && r.Method == http.MethodGet:
+		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/owner-approvals")
+		s.handleListOwnerApprovals(w, r, ra, wsID)
+		return
+	case strings.HasPrefix(path, "/workspaces/") && strings.Contains(path, "/owner-approvals/") && strings.HasSuffix(path, "/decide") && r.Method == http.MethodPost:
+		rest := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/decide")
+		wsID, reqID, okCut := strings.Cut(rest, "/owner-approvals/")
+		if okCut && wsID != "" && reqID != "" {
+			s.handleDecideOwnerApproval(w, r, ra, wsID, reqID)
+			return
+		}
 	case strings.HasPrefix(path, "/workspaces/") && strings.HasSuffix(path, "/keys/rotate") && r.Method == http.MethodPost:
 		wsID := strings.TrimSuffix(strings.TrimPrefix(path, "/workspaces/"), "/keys/rotate")
 		s.handleRotateWorkspaceKeys(w, r, ra, wsID)
@@ -201,24 +333,75 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleDecideApproval(w, r, ra, apprID)
 		return
 
-	// Marketplace (CP-28..CP-30)
+	// Marketplace (CP-28..CP-30, F-601..F-671)
 	case path == "/marketplace" && r.Method == http.MethodGet:
-		s.handleGetMarketplace(w, r, ra)
+		s.handleGetMarketplaceV2(w, r, ra)
+		return
+	case path == "/marketplace/verify" && r.Method == http.MethodPost:
+		s.handleVerifyPlugin(w, r, ra)
+		return
+	case path == "/marketplace/uninstall-impact" && r.Method == http.MethodGet:
+		s.handleUninstallImpact(w, r, ra)
+		return
+	case path == "/marketplace/consents" && r.Method == http.MethodGet:
+		s.handleListConsents(w, r, ra)
+		return
+	case path == "/marketplace/consents" && r.Method == http.MethodPost:
+		s.handleGrantOrUpdateConsent(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/marketplace/consents/") && r.Method == http.MethodDelete:
+		rest := strings.TrimPrefix(path, "/marketplace/consents/")
+		agentID, pluginID, okCut := strings.Cut(rest, "/")
+		if okCut && agentID != "" && pluginID != "" {
+			s.handleRevokeConsent(w, r, ra, agentID, pluginID)
+			return
+		}
+	case path == "/marketplace/updates" && r.Method == http.MethodGet:
+		s.handleListUpdates(w, r, ra)
+		return
+	case path == "/marketplace/update" && r.Method == http.MethodPost:
+		s.handleUpdatePlugin(w, r, ra)
+		return
+	case path == "/marketplace/auto-update" && r.Method == http.MethodPatch:
+		s.handleSetAutoUpdate(w, r, ra)
+		return
+	case path == "/marketplace/secret-bindings" && r.Method == http.MethodPost:
+		s.handleBindPluginSecret(w, r, ra)
+		return
+	case path == "/marketplace/settings" && r.Method == http.MethodGet:
+		s.handleGetMarketSettings(w, r, ra)
+		return
+	case path == "/marketplace/settings" && r.Method == http.MethodPatch:
+		s.handleUpdateMarketSettings(w, r, ra)
 		return
 	case path == "/marketplace/custom" && r.Method == http.MethodPost:
-		s.handleAddCustomMarket(w, r, ra)
+		s.handleAddCustomMarketV2(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/marketplace/custom/") && strings.HasSuffix(path, "/sync") && r.Method == http.MethodPost:
+		mktName := strings.TrimSuffix(strings.TrimPrefix(path, "/marketplace/custom/"), "/sync")
+		s.handleSyncCustomMarket(w, r, ra, mktName)
+		return
+	case strings.HasPrefix(path, "/marketplace/custom/") && strings.HasSuffix(path, "/confirm-key") && r.Method == http.MethodPost:
+		mktName := strings.TrimSuffix(strings.TrimPrefix(path, "/marketplace/custom/"), "/confirm-key")
+		s.handleConfirmMarketKey(w, r, ra, mktName)
 		return
 	case strings.HasPrefix(path, "/marketplace/custom/") && r.Method == http.MethodDelete:
-		s.handleRemoveCustomMarket(w, r, ra, strings.TrimPrefix(path, "/marketplace/custom/"))
+		s.handleRemoveCustomMarketV2(w, r, ra, strings.TrimPrefix(path, "/marketplace/custom/"))
 		return
 	case path == "/marketplace/install" && r.Method == http.MethodPost:
-		s.handleInstallPlugin(w, r, ra)
+		s.handleInstallPluginV2(w, r, ra)
 		return
 	case path == "/marketplace/uninstall" && r.Method == http.MethodPost:
-		s.handleUninstallPlugin(w, r, ra)
+		s.handleUninstallPluginV2(w, r, ra)
+		return
+	case path == "/marketplace/rate/eligibility" && r.Method == http.MethodGet:
+		s.handleRatingEligibility(w, r, ra)
 		return
 	case path == "/marketplace/rate" && r.Method == http.MethodPost:
-		s.handleRatePlugin(w, r, ra)
+		s.handleRatePluginV2(w, r, ra)
+		return
+	case path == "/marketplace/rate" && r.Method == http.MethodDelete:
+		s.handleDeleteRating(w, r, ra)
 		return
 	case path == "/marketplace/revoke" && r.Method == http.MethodPost:
 		s.handleRevokePlugin(w, r, ra)
@@ -256,15 +439,32 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleSandboxRecords(w, r, ra)
 		return
 
-	// Connections (CP-08)
+	// Connections (CP-08, F-813)
 	case path == "/connections" && r.Method == http.MethodGet:
 		s.handleListConnections(w, r, ra)
 		return
 	case path == "/connections" && r.Method == http.MethodPost:
-		s.handleAddConnection(w, r, ra)
+		s.handleAddConnectionV2(w, r, ra)
+		return
+	case path == "/connections/oauth/start" && r.Method == http.MethodPost:
+		s.handleOAuthStart(w, r, ra)
+		return
+	case path == "/connections/oauth/callback" && r.Method == http.MethodPost:
+		s.handleOAuthCallback(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/connections/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost:
+		connID := strings.TrimSuffix(strings.TrimPrefix(path, "/connections/"), "/test")
+		s.handleTestConnection(w, r, ra, connID)
+		return
+	case strings.HasPrefix(path, "/connections/") && strings.HasSuffix(path, "/refresh") && r.Method == http.MethodPost:
+		connID := strings.TrimSuffix(strings.TrimPrefix(path, "/connections/"), "/refresh")
+		s.handleRefreshConnection(w, r, ra, connID)
+		return
+	case strings.HasPrefix(path, "/connections/") && r.Method == http.MethodPatch:
+		s.handleUpdateConnection(w, r, ra, strings.TrimPrefix(path, "/connections/"))
 		return
 	case strings.HasPrefix(path, "/connections/") && r.Method == http.MethodDelete:
-		s.handleDeleteConnection(w, r, ra, strings.TrimPrefix(path, "/connections/"))
+		s.handleDeleteConnectionV2(w, r, ra, strings.TrimPrefix(path, "/connections/"))
 		return
 
 	// Knowledge & Memory (CP-34, CP-35)
@@ -417,10 +617,45 @@ func (s *Server) resolveMembership(accountID, requestedWS string) (string, Role,
 		}
 		return "", "", false
 	}
+	var best Membership
+	var hasBest bool
+	var bestWS *Workspace
 	for _, m := range s.memberships {
-		if m.AccountID == accountID {
-			return m.WorkspaceID, m.Role, true
+		if m.AccountID != accountID {
+			continue
 		}
+		ws := s.workspaces[m.WorkspaceID]
+		if !hasBest {
+			best, hasBest, bestWS = m, true, ws
+			continue
+		}
+		mPersonal := ws != nil && ws.Kind == "personal"
+		bPersonal := bestWS != nil && bestWS.Kind == "personal"
+		if mPersonal != bPersonal {
+			if mPersonal {
+				best, bestWS = m, ws
+			}
+			continue
+		}
+		var mCreated, bCreated time.Time
+		if ws != nil {
+			mCreated = ws.CreatedAt
+		}
+		if bestWS != nil {
+			bCreated = bestWS.CreatedAt
+		}
+		if !mCreated.Equal(bCreated) {
+			if mCreated.Before(bCreated) {
+				best, bestWS = m, ws
+			}
+			continue
+		}
+		if m.WorkspaceID < best.WorkspaceID {
+			best, bestWS = m, ws
+		}
+	}
+	if hasBest {
+		return best.WorkspaceID, best.Role, true
 	}
 	return "", "", false
 }
@@ -429,14 +664,7 @@ func (s *Server) checkPermission(w http.ResponseWriter, r *http.Request, ra reqA
 	if Authorize(ra.role, perm) {
 		return true
 	}
-	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
-		EventKind:      "access_denied",
-		WorkspaceID:    ra.wsID,
-		ActorKind:      "person",
-		ActorAccountID: ra.principal.AccountID,
-		TargetRefs:     []string{"perm:" + string(perm)},
-		Result:         "denied",
-	})
+	s.recordAccessDenied(r.Context(), ra.wsID, ra.principal.AccountID, "perm:"+string(perm))
 	writeError(w, http.StatusForbidden, "forbidden", "이 작업을 수행할 권한이 없어요.")
 	return false
 }
@@ -452,21 +680,22 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 	if !initDone {
 		writeJSON(w, http.StatusOK, BootstrapResponse{
-			Initialized:      false,
-			Authenticated:    false,
-			PreviewMode:      s.previewMode,
-			SandboxStatus:    sandboxStatus,
-			Agents:           []*Agent{},
-			Notifications:    []*Notification{},
-			PendingApprovals: []*Approval{},
-			Marketplace:      []MarketPluginDTO{},
-			CustomMarkets:    []CustomMarketDTO{},
-			GuardEvents:      []GuardEventDTO{},
-			Connections:      []*Connection{},
-			ModelProviders:   []*ModelProvider{},
-			Knowledge:        []KnowledgeDocDTO{},
-			Memories:         []MemoryItemDTO{},
-			AuditStatus:      AuditStatusDTO{Valid: true, TotalEntries: 0},
+			Initialized:       false,
+			Authenticated:     false,
+			PreviewMode:       s.previewMode,
+			SetupCodeRequired: s.isSetupCodeRequired(),
+			SandboxStatus:     sandboxStatus,
+			Agents:            []*Agent{},
+			Notifications:     []*Notification{},
+			PendingApprovals:  []*Approval{},
+			Marketplace:       []MarketPluginDTO{},
+			CustomMarkets:     []CustomMarketDTO{},
+			GuardEvents:       []GuardEventDTO{},
+			Connections:       []*Connection{},
+			ModelProviders:    []*ModelProvider{},
+			Knowledge:         []KnowledgeDocDTO{},
+			Memories:          []MemoryItemDTO{},
+			AuditStatus:       AuditStatusDTO{Valid: true, TotalEntries: 0},
 		})
 		return
 	}
@@ -507,12 +736,16 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Email         string                    `json:"email"`
-		Password      string                    `json:"password"`
-		DisplayName   string                    `json:"display_name"`
-		WorkspaceName string                    `json:"workspace_name"`
-		PreviewAck    bool                      `json:"preview_ack"`
-		ModelProvider *createModelProviderInput `json:"model_provider,omitempty"`
+		SetupCode             string                    `json:"setup_code"`
+		Email                 string                    `json:"email"`
+		Password              string                    `json:"password"`
+		DisplayName           string                    `json:"display_name"`
+		WorkspaceName         string                    `json:"workspace_name"`
+		PreviewAck            bool                      `json:"preview_ack"`
+		OfficialMarketEnabled *bool                     `json:"official_market_enabled,omitempty"`
+		OfficialMirrorURL     string                    `json:"official_mirror_url,omitempty"`
+		SignupMode            string                    `json:"signup_mode,omitempty"`
+		ModelProvider         *createModelProviderInput `json:"model_provider,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -529,6 +762,30 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if alreadyInit {
 		writeError(w, http.StatusConflict, "already_initialized", "이미 초기 설정이 완료되었어요.")
 		return
+	}
+
+	// F-824 D-79: Verify 1-time 0600 setup_code.txt when required.
+	if err := s.verifySetupCode(req.SetupCode); err != nil {
+		writeError(w, http.StatusForbidden, "invalid_setup_code", err.Error())
+		return
+	}
+
+	// F-824 #7 / OD-107 / TC-824-10: Reject open signup without a configured mail channel.
+	if strings.EqualFold(strings.TrimSpace(req.SignupMode), "open") && !s.mailChannelConfigured {
+		writeError(w, http.StatusBadRequest, "open_signup_disabled", "메일 채널이 설정되지 않아 열린 가입을 켤 수 없어요. 초대 링크 모드를 사용해 주세요.")
+		return
+	}
+
+	// Pre-validate optional official market mirror URL (never disabling official_recall_enabled during setup per OD-142/145).
+	if req.OfficialMarketEnabled != nil || strings.TrimSpace(req.OfficialMirrorURL) != "" {
+		enabled := true
+		if req.OfficialMarketEnabled != nil {
+			enabled = *req.OfficialMarketEnabled
+		}
+		if _, err := s.marketSvc.UpdateMarketSettings(enabled, strings.TrimSpace(req.OfficialMirrorURL)); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_market_settings", err.Error())
+			return
+		}
 	}
 
 	// Pre-validate optional F-824 #4 model provider config before committing installation setup.
@@ -567,7 +824,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 	acct, err := s.authSvc.CreateAccount(req.Email, req.Password, req.DisplayName, true)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_setup", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_setup", mapAuthError(err))
 		return
 	}
 
@@ -589,17 +846,29 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	// Provision dedicated keys if keys service is attached (DP-01 / TC-806-2).
 	if s.keysClient != nil {
 		if _, err := s.keysClient.CreateAccountKey(r.Context(), acct.ID); err != nil {
+			s.authSvc.DeleteAccountRollback(acct.ID)
 			writeError(w, http.StatusServiceUnavailable, "keys_unavailable", "계정 키 생성에 실패했어요.")
 			return
 		}
 		if _, err := s.keysClient.CreateWorkspaceKeys(r.Context(), wsID); err != nil {
+			_, _ = s.keysClient.DestroyAccountKey(r.Context(), acct.ID)
+			s.authSvc.DeleteAccountRollback(acct.ID)
 			writeError(w, http.StatusServiceUnavailable, "keys_unavailable", "워크스페이스 키 생성에 실패했어요.")
 			return
 		}
 	}
 
+	// F-824 MUST 10 / AC-824-7 / TC-824-8: Delete 0600 setup_code.txt fail-closed before marking initialized!
+	if err := s.destroySetupCodeFile(); err != nil {
+		s.rollbackProvisionedAccount(r.Context(), acct.ID, wsID)
+		writeError(w, http.StatusInternalServerError, "setup_code_cleanup_failed", err.Error())
+		return
+	}
+
+	_ = s.authSvc.AcknowledgePreview(acct.ID)
 	tokens, err := s.authSvc.CreateSession(acct.ID, "setup-wizard")
 	if err != nil {
+		s.rollbackProvisionedAccount(r.Context(), acct.ID, wsID)
 		writeError(w, http.StatusInternalServerError, "session_failed", err.Error())
 		return
 	}
@@ -609,8 +878,16 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	s.workspaces[wsID] = ws
 	s.memberships = append(s.memberships, Membership{WorkspaceID: wsID, AccountID: acct.ID, Role: RoleOwner})
 	s.settingsByAcct[acct.ID] = DefaultUserSettings()
-	_ = s.saveSnapshotLocked()
+	saveErr := s.saveSnapshotLocked()
 	s.mu.Unlock()
+	if saveErr != nil {
+		s.mu.Lock()
+		s.initialized = false
+		s.mu.Unlock()
+		s.rollbackProvisionedAccount(r.Context(), acct.ID, wsID)
+		writeError(w, http.StatusInternalServerError, "setup_save_failed", "초기 설정 저장에 실패했어요.")
+		return
+	}
 	if s.db != nil {
 		_ = s.syncAccountToPG(r.Context(), acct.ID, acct.Email, acct.Public())
 	}
@@ -722,10 +999,14 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 		}
 	}
 	sort.Slice(conns, func(i, j int) bool { return conns[i].CreatedAt > conns[j].CreatedAt })
+
+	workspacesList := s.listSortedUserWorkspacesLocked(ra.principal.AccountID)
 	s.mu.RUnlock()
 
 	marketPlugins := s.listMarketplaceDTOs(ra.wsID)
+	installedMarket := s.listInstalledMarketplaceDTOs(ra.wsID)
 	customMarkets := s.listCustomMarketDTOs()
+	mktSettings := s.marketSvc.GetMarketSettings()
 	docs := s.knowledgeSvc.ListDocuments(ra.wsID)
 	docDTOs := make([]KnowledgeDocDTO, 0, len(docs))
 	for _, d := range docs {
@@ -738,58 +1019,106 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 	}
 
 	auditStatus, _ := s.buildAuditStatusDTO(ra.wsID)
-
-	return BootstrapResponse{
-		Initialized:   true,
-		Authenticated: true,
-		PreviewMode:   s.previewMode,
-		User: &UserDTO{
+	var userDTO UserDTO
+	if acct, ok := s.authSvc.GetAccount(ra.principal.AccountID); ok && acct != nil {
+		userDTO = s.buildUserDTO(acct, ra.role)
+	} else {
+		userDTO = UserDTO{
 			ID:          ra.principal.AccountID,
 			Email:       ra.principal.Email,
 			DisplayName: ra.principal.DisplayName,
 			Role:        string(ra.role),
-		},
-		Workspace:        wsCopy,
-		SandboxStatus:    sandboxStatus,
-		Agents:           agents,
-		Notifications:    s.notifyRouter.List(ra.wsID),
-		PendingApprovals: approvals,
-		Marketplace:      marketPlugins,
-		CustomMarkets:    customMarkets,
-		GuardEvents:      s.fetchGuardEvents(ctx, ra.wsID, 50),
-		Connections:      conns,
-		ModelProviders:   s.listModelProvidersForWorkspace(ra.wsID),
-		Knowledge:        docDTOs,
-		Memories:         memDTOs,
-		AuditStatus:      auditStatus,
-		Settings:         &settings,
-		Runs:             runs,
+			IsInstAdmin: ra.principal.IsInstAdmin,
+		}
+	}
+
+	return BootstrapResponse{
+		Initialized:          true,
+		Authenticated:        true,
+		PreviewMode:          s.previewMode,
+		User:                 &userDTO,
+		Workspace:            wsCopy,
+		Workspaces:           workspacesList,
+		Usage:                s.buildUsagePayload(ra.wsID, ra.principal.IsInstAdmin),
+		MarketSettings:       &mktSettings,
+		SandboxStatus:        sandboxStatus,
+		Agents:               agents,
+		Notifications:        s.notifyRouter.List(ra.wsID),
+		PendingApprovals:     approvals,
+		Marketplace:          marketPlugins,
+		InstalledMarketplace: installedMarket,
+		CustomMarkets:        customMarkets,
+		GuardEvents:          s.fetchGuardEvents(ctx, ra.wsID, 50),
+		Connections:          conns,
+		ModelProviders:       s.listModelProvidersForWorkspace(ra.wsID),
+		Knowledge:            docDTOs,
+		Memories:             memDTOs,
+		AuditStatus:          auditStatus,
+		Settings:             &settings,
+		Runs:                 runs,
 	}
 }
 
-// --- Auth Handlers (CP-03) ---
+// --- Auth Handlers (CP-03, F-803, F-804, F-805) ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Email       string `json:"email"`
-		Password    string `json:"password"`
-		DeviceLabel string `json:"device_label"`
+		Email        string `json:"email"`
+		Password     string `json:"password"`
+		TOTPCode     string `json:"totp_code,omitempty"`
+		RecoveryCode string `json:"recovery_code,omitempty"`
+		DeviceLabel  string `json:"device_label"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	acct, tokens, err := s.authSvc.SignIn(req.Email, req.Password, req.DeviceLabel)
+	acct, tokens, meta, err := s.authSvc.SignInWithMFA(req.Email, req.Password, req.TOTPCode, req.RecoveryCode, req.DeviceLabel)
 	if err != nil {
+		if errors.Is(err, auth.ErrMFARequired) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"code":         "mfa_required",
+				"error":        "mfa_required",
+				"mfa_required": true,
+				"message":      "다중 인증(TOTP) 6자리 코드 또는 복구 코드를 입력해 주세요.",
+			})
+			return
+		}
 		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 			EventKind: "sign_in",
 			ActorKind: "system",
 			Result:    "denied",
 		})
-		writeError(w, http.StatusUnauthorized, "invalid_credentials", "이메일 또는 비밀번호가 맞지 않아요.")
+		if meta.FailedAttempts >= 3 {
+			if targetAcct, ok := s.authSvc.GetAccountByEmail(req.Email); ok && targetAcct != nil {
+				if wsID, _, okWS := s.resolveMembership(targetAcct.ID, ""); okWS {
+					s.routeSecurityNotice(wsID, "로그인 시도가 여러 번 실패했어요", "계정에 연속 로그인 실패가 감지되었어요. 본인이 아니라면 비밀번호와 다중 인증 설정을 확인해 주세요.")
+				}
+			}
+		}
+		if errors.Is(err, auth.ErrLoginBackoff) {
+			writeError(w, http.StatusTooManyRequests, "login_backoff", mapAuthError(err))
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "invalid_credentials", mapAuthError(err))
 		return
 	}
 
+	wsID, role, _ := s.resolveMembership(acct.ID, "")
+	if meta.NewDevice {
+		s.routeSecurityNotice(wsID, "새 기기에서 로그인했어요", "처음 보는 기기에서 로그인되었어요. 본인이 아니라면 설정에서 다른 세션을 바로 끊어 주세요.")
+	}
+	if meta.UsedRecoveryCode {
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "mfa_changed",
+			WorkspaceID:    wsID,
+			ActorKind:      "person",
+			ActorAccountID: acct.ID,
+			TargetRefs:     []string{"action:recovery_code_used"},
+			Result:         "ok",
+		})
+		s.routeSecurityNotice(wsID, "복구 코드로 로그인했어요", "복구 코드를 사용해 기존 세션을 모두 끊고 24시간 보호 기간을 적용했어요.")
+	}
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "sign_in",
 		ActorKind:      "person",
@@ -798,15 +1127,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 	s.persistState()
 
-	wsID, role, _ := s.resolveMembership(acct.ID, "")
 	auth.SetSessionCookies(w, tokens, s.secureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user": UserDTO{
-			ID:          acct.ID,
-			Email:       acct.Email,
-			DisplayName: acct.DisplayName,
-			Role:        string(role),
-		},
+		"user":          s.buildUserDTO(acct, role),
 		"workspace_id":  wsID,
 		"access_token":  tokens.AccessToken,
 		"refresh_token": tokens.RefreshToken,
@@ -834,6 +1157,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 				ActorAccountID: acctID,
 				Result:         "denied",
 			})
+			if wsID, _, ok := s.resolveMembership(acctID, ""); ok {
+				s.routeSecurityNotice(wsID, "세션 탈취 의심으로 모든 로그인을 끊었어요", "이미 사용된 갱신 토큰이 다시 접수되어 계정 보호를 위해 모든 기기의 세션을 즉시 종료했어요.")
+			}
 			s.persistState()
 			writeError(w, http.StatusUnauthorized, "refresh_token_reused", "이미 쓴 갱신 토큰이 다시 와 모든 세션을 안전하게 끊었어요.")
 			return
@@ -897,6 +1223,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request, ra reqAuth) {
 	var req struct {
 		Password     string `json:"password"`
+		TOTPCode     string `json:"totp_code,omitempty"`
 		BoundKind    string `json:"bound_kind,omitempty"`
 		TargetID     string `json:"target_id,omitempty"`
 		ParamsDigest string `json:"params_digest,omitempty"`
@@ -909,12 +1236,21 @@ func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request, ra reqAuth
 	if req.BoundKind != "" || req.TargetID != "" || req.ParamsDigest != "" {
 		bound = &auth.BoundChange{
 			Kind:         req.BoundKind,
+			WorkspaceID:  ra.wsID,
 			TargetID:     req.TargetID,
 			ParamsDigest: req.ParamsDigest,
 		}
 	}
-	rawTok, exp, err := s.authSvc.IssueReauthToken(ra.principal.AccountID, ra.principal.SessionID, req.Password, bound)
+	rawTok, exp, err := s.authSvc.IssueReauthTokenWithMFA(ra.principal.AccountID, ra.principal.SessionID, req.Password, req.TOTPCode, bound)
 	if err != nil {
+		if errors.Is(err, auth.ErrReauthBackoff) {
+			writeError(w, http.StatusTooManyRequests, "reauth_backoff", "본인 재확인 시도가 너무 많아요. 잠시 후 다시 시도해 주세요.")
+			return
+		}
+		if errors.Is(err, auth.ErrInvalidTOTP) {
+			writeError(w, http.StatusUnauthorized, "invalid_totp", "다중 인증(TOTP) 6자리 코드가 맞지 않아요.")
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "비밀번호가 맞지 않아요.")
 		return
 	}
@@ -933,6 +1269,7 @@ func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request, ra reqAuth
 
 func (s *Server) handleRegisterUser(w http.ResponseWriter, r *http.Request, ra reqAuth) {
 	if !ra.principal.IsInstAdmin {
+		s.recordAccessDenied(r.Context(), ra.wsID, ra.principal.AccountID, "admin:register_user")
 		writeError(w, http.StatusForbidden, "admin_required", "설치본 관리자만 새 계정을 만들 수 있어요.")
 		return
 	}
@@ -948,35 +1285,14 @@ func (s *Server) handleRegisterUser(w http.ResponseWriter, r *http.Request, ra r
 	}
 	acct, err := s.authSvc.CreateAccount(req.Email, req.Password, req.DisplayName, false)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "register_failed", err.Error())
+		writeError(w, http.StatusBadRequest, "register_failed", mapAuthError(err))
 		return
 	}
-	wsID := newCoreID("ws")
-	wsName := strings.TrimSpace(req.WorkspaceName)
-	if wsName == "" {
-		wsName = acct.DisplayName + "의 작업 공간"
-	}
-	ws := &Workspace{
-		ID:          wsID,
-		Name:        wsName,
-		Kind:        "personal",
-		AutonomyCap: manifest.AutonomyL2,
-		OwnerID:     acct.ID,
-		Status:      "active",
-		CreatedAt:   s.clock().UTC(),
-	}
-	if s.keysClient != nil {
-		_, _ = s.keysClient.CreateAccountKey(r.Context(), acct.ID)
-		_, _ = s.keysClient.CreateWorkspaceKeys(r.Context(), wsID)
-	}
-	s.mu.Lock()
-	s.workspaces[wsID] = ws
-	s.memberships = append(s.memberships, Membership{WorkspaceID: wsID, AccountID: acct.ID, Role: RoleOwner})
-	s.settingsByAcct[acct.ID] = DefaultUserSettings()
-	_ = s.saveSnapshotLocked()
-	s.mu.Unlock()
-	if s.db != nil {
-		_ = s.syncAccountToPG(r.Context(), acct.ID, acct.Email, acct.Public())
+	ws, err := s.provisionPersonalWorkspaceAtomic(r.Context(), acct, req.WorkspaceName)
+	if err != nil {
+		s.authSvc.DeleteAccountRollback(acct.ID)
+		writeError(w, http.StatusServiceUnavailable, "provisioning_failed", err.Error())
+		return
 	}
 
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
@@ -992,23 +1308,51 @@ func (s *Server) handleRegisterUser(w http.ResponseWriter, r *http.Request, ra r
 	})
 }
 
-// --- Workspaces & RBAC (CP-04) ---
+// --- Workspaces & RBAC (CP-04, F-806, F-808) ---
 
-func (s *Server) handleListWorkspaces(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
-	s.mu.RLock()
-	out := make([]map[string]any, 0)
+func (s *Server) listSortedUserWorkspacesLocked(accountID string) []WorkspaceSummaryDTO {
+	type wsItem struct {
+		dto     WorkspaceSummaryDTO
+		created time.Time
+	}
+	items := make([]wsItem, 0)
 	for _, m := range s.memberships {
-		if m.AccountID == ra.principal.AccountID {
+		if m.AccountID == accountID {
 			if ws := s.workspaces[m.WorkspaceID]; ws != nil {
-				out = append(out, map[string]any{
-					"id":   ws.ID,
-					"name": ws.Name,
-					"kind": ws.Kind,
-					"role": m.Role,
+				items = append(items, wsItem{
+					dto: WorkspaceSummaryDTO{
+						ID:     ws.ID,
+						Name:   ws.Name,
+						Kind:   ws.Kind,
+						Role:   string(m.Role),
+						Status: ws.Status,
+					},
+					created: ws.CreatedAt,
 				})
 			}
 		}
 	}
+	sort.Slice(items, func(i, j int) bool {
+		ip := items[i].dto.Kind == "personal"
+		jp := items[j].dto.Kind == "personal"
+		if ip != jp {
+			return ip
+		}
+		if !items[i].created.Equal(items[j].created) {
+			return items[i].created.Before(items[j].created)
+		}
+		return items[i].dto.ID < items[j].dto.ID
+	})
+	out := make([]WorkspaceSummaryDTO, len(items))
+	for i, it := range items {
+		out[i] = it.dto
+	}
+	return out
+}
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
+	s.mu.RLock()
+	out := s.listSortedUserWorkspacesLocked(ra.principal.AccountID)
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})
 }
@@ -1026,9 +1370,28 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, r
 		writeError(w, http.StatusBadRequest, "invalid_name", "작업 공간 이름을 입력해 주세요.")
 		return
 	}
+	if acct, ok := s.authSvc.GetAccount(ra.principal.AccountID); ok && acct != nil && !acct.EmailVerified {
+		writeError(w, http.StatusForbidden, "email_not_verified", "이메일 인증을 마친 뒤 새 작업 공간을 만들 수 있어요.")
+		return
+	}
 	kind := req.Kind
 	if kind != "team" {
 		kind = "personal"
+	}
+	if kind == "team" {
+		// F-806: Team workspace count cap per owner (max 10).
+		s.mu.RLock()
+		ownedTeams := 0
+		for _, wObj := range s.workspaces {
+			if wObj != nil && wObj.Kind == "team" && wObj.OwnerID == ra.principal.AccountID && wObj.Status != "deleting" {
+				ownedTeams++
+			}
+		}
+		s.mu.RUnlock()
+		if ownedTeams >= maxTeamWorkspaces {
+			writeError(w, http.StatusForbidden, "workspace_limit_reached", "한 계정이 소유할 수 있는 팀 작업 공간은 최대 10개예요.")
+			return
+		}
 	}
 	wsID := newCoreID("ws")
 	if s.keysClient != nil {
@@ -1049,18 +1412,58 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, r
 	s.mu.Lock()
 	s.workspaces[wsID] = ws
 	s.memberships = append(s.memberships, Membership{WorkspaceID: wsID, AccountID: ra.principal.AccountID, Role: RoleOwner})
-	_ = s.saveSnapshotLocked()
+	saveErr := s.saveSnapshotLocked()
 	s.mu.Unlock()
+	if saveErr != nil {
+		s.rollbackWorkspaceCreate(r.Context(), wsID)
+		writeError(w, http.StatusInternalServerError, "workspace_save_failed", "작업 공간 저장에 실패해 생성을 되돌렸어요.")
+		return
+	}
 
-	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+	if _, err := s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "workspace_created",
 		WorkspaceID:    wsID,
 		ActorKind:      "person",
 		ActorAccountID: ra.principal.AccountID,
 		TargetRefs:     []string{"workspace:" + wsID},
 		Result:         "ok",
-	})
+	}); err != nil {
+		s.rollbackWorkspaceCreate(r.Context(), wsID)
+		writeError(w, http.StatusInternalServerError, "audit_failed", "감사 기록에 실패해 작업 공간 생성을 되돌렸어요.")
+		return
+	}
 	writeJSON(w, http.StatusCreated, ws)
+}
+
+func (s *Server) rollbackWorkspaceCreate(ctx context.Context, wsID string) {
+	s.mu.Lock()
+	delete(s.workspaces, wsID)
+	kept := s.memberships[:0]
+	for _, m := range s.memberships {
+		if m.WorkspaceID != wsID {
+			kept = append(kept, m)
+		}
+	}
+	s.memberships = kept
+	s.mu.Unlock()
+	if s.keysClient != nil {
+		_, _ = s.keysClient.DestroyWorkspaceKeys(ctx, wsID)
+	}
+}
+
+func rolePrivilegeRank(r Role) int {
+	switch r {
+	case RoleViewer:
+		return 1
+	case RoleMember:
+		return 2
+	case RoleAdmin:
+		return 3
+	case RoleOwner:
+		return 4
+	default:
+		return 0
+	}
 }
 
 func (s *Server) handleAddWorkspaceMember(w http.ResponseWriter, r *http.Request, ra reqAuth, wsID string) {
@@ -1071,49 +1474,119 @@ func (s *Server) handleAddWorkspaceMember(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !Authorize(role, PermMemberAdmin) {
+		s.recordAccessDenied(r.Context(), wsID, ra.principal.AccountID, "workspace:members:"+wsID)
 		writeError(w, http.StatusForbidden, "forbidden", "구성원 관리 권한이 없어요.")
 		return
 	}
+	s.mu.RLock()
+	ws := s.workspaces[wsID]
+	s.mu.RUnlock()
+	if ws == nil {
+		writeError(w, http.StatusNotFound, "not_found", "대상을 찾을 수 없어요.")
+		return
+	}
+	// F-806 MUST NOT 3: Personal workspaces can NEVER accept additional members!
+	if ws.Kind == "personal" {
+		writeError(w, http.StatusForbidden, "personal_workspace_no_members", "개인 작업 공간에는 다른 구성원을 추가할 수 없어요. 팀 작업 공간을 만들어 사용해 주세요.")
+		return
+	}
 	var req struct {
-		AccountID string `json:"account_id"`
-		Role      Role   `json:"role"`
+		AccountID   string `json:"account_id"`
+		Email       string `json:"email"`
+		Role        Role   `json:"role"`
+		ReauthToken string `json:"reauth_token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if req.Role == RoleOwner && role != RoleOwner {
-		writeError(w, http.StatusForbidden, "forbidden", "관리자는 소유자 역할을 부여할 수 없어요.")
+	targetAcctID := strings.TrimSpace(req.AccountID)
+	var targetAcct *auth.Account
+	if targetAcctID != "" {
+		targetAcct, _ = s.authSvc.GetAccount(targetAcctID)
+	} else if strings.TrimSpace(req.Email) != "" {
+		targetAcct, _ = s.authSvc.GetAccountByEmail(req.Email)
+		if targetAcct != nil {
+			targetAcctID = targetAcct.ID
+		}
+	}
+	if targetAcct == nil || targetAcctID == "" {
+		writeError(w, http.StatusNotFound, "account_not_found", "대상 사용자 계정을 찾을 수 없어요.")
 		return
 	}
-	if req.Role != RoleOwner && req.Role != RoleAdmin && req.Role != RoleMember && req.Role != RoleViewer {
+	// F-808: Granting owner role directly is forbidden; use dedicated transfer-ownership endpoint!
+	if req.Role == RoleOwner {
+		writeError(w, http.StatusForbidden, "use_ownership_transfer", "소유자 역할은 소유권 이전 절차(transfer-ownership)로만 넘길 수 있어요.")
+		return
+	}
+	if req.Role != RoleAdmin && req.Role != RoleMember && req.Role != RoleViewer {
 		writeError(w, http.StatusBadRequest, "invalid_role", "올바르지 않은 역할이에요.")
 		return
 	}
+	if ws.OwnerID == targetAcctID {
+		writeError(w, http.StatusForbidden, "cannot_modify_owner", "작업 공간 소유자의 역할은 직접 바꿀 수 없어요.")
+		return
+	}
+	// F-803/F-808: Team workspace admins MUST have MFA enabled!
+	if req.Role == RoleAdmin && !targetAcct.MFAEnabled {
+		writeError(w, http.StatusForbidden, "mfa_required", "팀 작업 공간 관리자(admin)는 다중 인증(TOTP)이 켜져 있어야 해요.")
+		return
+	}
+
+	s.mu.RLock()
+	var prevRole Role
+	existed := false
+	for _, m := range s.memberships {
+		if m.WorkspaceID == wsID && m.AccountID == targetAcctID {
+			prevRole = m.Role
+			existed = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	// F-805: Role promotion (existing member moving up, or newly adding an admin) requires re-auth!
+	isPromotion := (existed && rolePrivilegeRank(req.Role) > rolePrivilegeRank(prevRole)) || (!existed && req.Role == RoleAdmin)
+	if isPromotion {
+		tok := extractReauthToken(r, req.ReauthToken)
+		if err := s.authSvc.ConsumeReauthToken(ra.principal.AccountID, ra.principal.SessionID, tok, &auth.BoundChange{
+			Kind:        "member_role_promote",
+			TargetID:    targetAcctID,
+			WorkspaceID: wsID,
+		}); err != nil {
+			writeError(w, http.StatusForbidden, "reauth_required", "구성원의 권한을 높이려면 본인 재확인이 필요해요.")
+			return
+		}
+	}
+
 	s.mu.Lock()
 	updated := false
 	for i := range s.memberships {
-		if s.memberships[i].WorkspaceID == wsID && s.memberships[i].AccountID == req.AccountID {
+		if s.memberships[i].WorkspaceID == wsID && s.memberships[i].AccountID == targetAcctID {
 			s.memberships[i].Role = req.Role
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		s.memberships = append(s.memberships, Membership{WorkspaceID: wsID, AccountID: req.AccountID, Role: req.Role})
+		s.memberships = append(s.memberships, Membership{WorkspaceID: wsID, AccountID: targetAcctID, Role: req.Role})
 	}
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
 
+	evKind := "member_invited"
+	if updated {
+		evKind = "role_changed"
+	}
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
-		EventKind:      "role_changed",
+		EventKind:      evKind,
 		WorkspaceID:    wsID,
 		ActorKind:      "person",
 		ActorAccountID: ra.principal.AccountID,
-		PersonTargets:  []string{req.AccountID},
+		PersonTargets:  []string{targetAcctID},
 		Result:         "ok",
 	})
-	writeJSON(w, http.StatusOK, Membership{WorkspaceID: wsID, AccountID: req.AccountID, Role: req.Role})
+	writeJSON(w, http.StatusOK, Membership{WorkspaceID: wsID, AccountID: targetAcctID, Role: req.Role})
 }
 
 // --- Agents, LEGO Assembly, Revisions (CP-15, CP-16) ---
@@ -1162,6 +1635,15 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 	}
 	if strings.TrimSpace(req.Name) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_name", "에이전트 이름을 입력해 주세요.")
+		return
+	}
+	// F-822 AC-822-7: Enforce workspace effective MaxAgents cap (fail-closed if usage unavailable).
+	if capErr := s.usageMeter.CheckAgentCap(ra.wsID, s.countWorkspaceAgents(ra.wsID)); capErr != nil {
+		if errors.Is(capErr, ErrQuotaCheckUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "quota_unavailable", "사용량 한도를 확인할 수 없어 새 에이전트를 만들 수 없어요.")
+			return
+		}
+		writeError(w, http.StatusTooManyRequests, "agent_cap_reached", "이 작업 공간에서 만들 수 있는 에이전트 수 한도에 도달했어요.")
 		return
 	}
 	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, strings.TrimSpace(req.Name)+"\n"+strings.TrimSpace(req.Description)); gpStatus != 0 {
@@ -1830,6 +2312,18 @@ func (s *Server) handleRollbackRevision(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// F-652 / F-660: Reject rollback to any revision referencing an uninstalled, revoked, or suspended plugin!
+	for _, blk := range targetRev.Blocks {
+		if blk.PluginID == "" || strings.HasPrefix(blk.PluginID, "duckduck.platform/") {
+			continue
+		}
+		if err := s.marketSvc.CanRollbackToVersion(blk.MarketName, blk.PluginID, blk.PluginVersion); err != nil {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "plugin_rollback_blocked", "회수되었거나 삭제된 플러그인을 포함한 버전으로 되돌릴 수 없어요: "+err.Error())
+			return
+		}
+	}
+
 	// OD-41: Check structural relaxation against current live before rollback.
 	rel := brain.CheckStructuralRelaxation(
 		brain.Content{AutonomyLevel: ag.AutonomyLevel},
@@ -2325,7 +2819,7 @@ func (s *Server) handlePreviewRun(w http.ResponseWriter, r *http.Request, ra req
 		PolicyDont:         append([]string(nil), initBrain.PolicyDont...),
 		PolicyAskFirst:     append([]string(nil), initBrain.PolicyAskFirst...),
 		AllowedDomains:     append([]string(nil), initBrain.AllowedDomains...),
-		Blocks:             blocksToRPC(ra.wsID, normBlocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
+		Blocks:             blocksToRPC(ra.wsID, previewAgentID, normBlocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
 	}
 
 	startTime := s.clock().UTC()
@@ -2647,9 +3141,31 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 	s.recordRunAndChat(ra.wsID, agentID, safeChatMsg, runObj.OutputText, runObj, req.IsTestRun)
 
 	// CP-12 Usage Metering & threshold notifications (80%/100%)
-	qVerdict, _ := s.usageMeter.Record(ra.wsID, "run_count", 1)
+	qVerdict, _, _ := s.usageMeter.RecordEvent(UsageEvent{
+		EventID:     "run:" + runObj.ID,
+		WorkspaceID: ra.wsID,
+		AgentID:     agentID,
+		Metric:      "run_count",
+		Delta:       1,
+		IsTestRun:   req.IsTestRun,
+		OccurredAt:  endTime,
+	})
 	if tokens := int64(trigResp.PromptTokens + trigResp.OutputTokens); tokens > 0 {
-		_, _ = s.usageMeter.Record(ra.wsID, "model_token_count", tokens)
+		_, _, _ = s.usageMeter.RecordEvent(UsageEvent{
+			EventID:     "tokens:" + runObj.ID,
+			WorkspaceID: ra.wsID,
+			AgentID:     agentID,
+			Metric:      "model_token_count",
+			Delta:       tokens,
+			IsTestRun:   req.IsTestRun,
+			OccurredAt:  endTime,
+		})
+	}
+	// F-670: Track numeric-only completed plugin runs for rating eligibility (non-test runs only).
+	if !req.IsTestRun && runObj.Status == "completed" && len(trigResp.UsedPluginIDs) > 0 {
+		for _, pid := range trigResp.UsedPluginIDs {
+			s.usageMeter.RecordPluginRun(ra.wsID, ra.principal.AccountID, pid, "")
+		}
 	}
 	if qVerdict.ThresholdHit == "80_pct" {
 		s.notifyRouter.Route(NotifyInput{
@@ -4295,6 +4811,7 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request, ra 
 				WorkspaceID:  ra.wsID,
 				SecretID:     secretID,
 				Name:         "webhook:" + name,
+				Kind:         "webhook_secret",
 				AllowedHosts: []string{"webhook_verify"},
 				SecretValue:  rawSecret,
 			}); err != nil {
@@ -4944,6 +5461,9 @@ func (s *Server) fetchGuardEvents(ctx context.Context, wsID string, limit int) [
 }
 
 func (s *Server) listMarketplaceDTOs(wsID string) []MarketPluginDTO {
+	if results, err := s.marketSvc.SearchPlugins(wsID, marketplace.SearchQuery{}); err == nil {
+		return s.mapPluginSliceToDTOs(wsID, results)
+	}
 	plugins, installed, agentIDs := s.marketSvc.ListPlugins(wsID)
 	out := make([]MarketPluginDTO, 0, len(plugins))
 	for _, p := range plugins {
@@ -4956,13 +5476,20 @@ func (s *Server) listCustomMarketDTOs() []CustomMarketDTO {
 	mkts := s.marketSvc.ListCustomMarkets()
 	out := make([]CustomMarketDTO, 0, len(mkts))
 	for _, m := range mkts {
+		syncedAt := ""
+		if !m.LastSyncedAt.IsZero() {
+			syncedAt = m.LastSyncedAt.UTC().Format(time.RFC3339)
+		}
 		out = append(out, CustomMarketDTO{
-			ID:           m.ID,
-			Name:         m.Name,
-			URL:          m.URL,
-			PublicKeyHex: m.PublicKeyHex,
-			Verified:     m.Verified,
-			CreatedAt:    m.CreatedAt.Format(time.RFC3339),
+			ID:             m.ID,
+			Name:           m.Name,
+			URL:            m.URL,
+			PublicKeyHex:   m.PublicKeyHex,
+			FingerprintHex: m.FingerprintHex,
+			LastEdition:    m.LastEdition,
+			LastSyncedAt:   syncedAt,
+			Verified:       m.Verified,
+			CreatedAt:      m.CreatedAt.Format(time.RFC3339),
 		})
 	}
 	return out
@@ -5084,6 +5611,19 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		})
 	}
 
+	var wsLocale, wsTimezone string
+	if ws != nil && ws.OwnerID != "" {
+		if ownerAcct, ok := s.authSvc.GetAccount(ws.OwnerID); ok && ownerAcct != nil {
+			wsLocale = ownerAcct.Language
+			wsTimezone = ownerAcct.Timezone
+		}
+		if wsTimezone == "" {
+			if st := s.getUserSettings(ws.OwnerID); st != nil && st.Timezone != "" {
+				wsTimezone = st.Timezone
+			}
+		}
+	}
+
 	spec := &rpc.AgentRuntimeSpec{
 		AgentID:           ag.ID,
 		AgentName:         ag.Name,
@@ -5091,7 +5631,9 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		RevisionNumber:    rev.RevisionNumber,
 		AutonomyLevel:     ag.AutonomyLevel,
 		WorkspaceCap:      wsCap,
-		Blocks:            blocksToRPC(wsID, rev.Blocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
+		Locale:            wsLocale,
+		Timezone:          wsTimezone,
+		Blocks:            blocksToRPC(wsID, ag.ID, rev.Blocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
 		KnowledgeSnippets: kSnips,
 		MemorySnippets:    mSnips,
 		ChatHistory:       chatMsgs,

@@ -122,10 +122,27 @@ type Membership struct {
 
 // UserDTO matches web/src/lib/types.ts User interface.
 type UserDTO struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	Role        string `json:"role,omitempty"`
+	ID                    string `json:"id"`
+	Email                 string `json:"email"`
+	DisplayName           string `json:"display_name"`
+	Role                  string `json:"role,omitempty"`
+	IsInstAdmin           bool   `json:"is_inst_admin,omitempty"`
+	MFAEnabled            bool   `json:"mfa_enabled"`
+	EmailVerified         bool   `json:"email_verified"`
+	PreviewAckRequired    bool   `json:"preview_ack_required,omitempty"`
+	RecoveryCooldownUntil string `json:"recovery_cooldown_until,omitempty"`
+	Phone                 string `json:"phone,omitempty"`
+	Language              string `json:"language,omitempty"`
+	Timezone              string `json:"timezone,omitempty"`
+}
+
+// WorkspaceSummaryDTO matches web/src/lib/types.ts WorkspaceSummary interface.
+type WorkspaceSummaryDTO struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Role   string `json:"role"`
+	Status string `json:"status,omitempty"`
 }
 
 // SandboxStatusDTO matches web/src/lib/types.ts SandboxStatus interface.
@@ -142,6 +159,8 @@ type RuntimeBlock struct {
 	ID               string         `json:"id"`
 	BlockID          string         `json:"block_id,omitempty"`
 	PluginID         string         `json:"plugin_id,omitempty"`
+	MarketName       string         `json:"market_name,omitempty"`
+	PluginVersion    string         `json:"plugin_version,omitempty"`
 	PluginDigest     string         `json:"plugin_digest,omitempty"`
 	Name             string         `json:"name"`
 	Description      string         `json:"description,omitempty"`
@@ -322,14 +341,30 @@ type IntakeRecord struct {
 
 // Connection matches web/src/lib/types.ts Connection interface (secret NEVER stored here!).
 type Connection struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	ServiceName string `json:"service_name"`
-	Host        string `json:"host"`
-	Scope       string `json:"scope"`
-	SecretID    string `json:"-"` // internal reference to keys vault only
-	Status      string `json:"status"`
-	CreatedAt   string `json:"created_at"`
+	ID              string   `json:"id"`
+	WorkspaceID     string   `json:"workspace_id,omitempty"`
+	ServiceName     string   `json:"service_name"`
+	Host            string   `json:"host"`
+	AuthMethod      string   `json:"auth_method,omitempty"` // api_key | delegated_auth
+	AccountLabel    string   `json:"account_label,omitempty"`
+	Scope           string   `json:"scope"`
+	SelectedScopes  []string `json:"selected_scopes,omitempty"`
+	GrantedScopes   []string `json:"granted_scopes,omitempty"`
+	SecretID        string   `json:"-"` // internal reference to keys vault only
+	RefreshSecretID string   `json:"-"` // internal OAuth refresh token reference to keys vault only
+	CreatedBy       string   `json:"created_by,omitempty"`
+	PluginID        string   `json:"plugin_id,omitempty"`
+	ConnectionRef   string   `json:"connection_ref,omitempty"`
+	TokenURL        string   `json:"token_url,omitempty"`
+	RevokeURL       string   `json:"revoke_url,omitempty"`
+	TestURL         string   `json:"test_url,omitempty"`
+	ClientID        string   `json:"client_id,omitempty"`
+	Status          string   `json:"status"` // connected | unverified | reconnect_required | paused | disconnecting | disconnected
+	TokenExpiresAt  string   `json:"token_expires_at,omitempty"`
+	LastTestedAt    string   `json:"last_tested_at,omitempty"`
+	LastTestError   string   `json:"last_test_error,omitempty"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at,omitempty"`
 }
 
 // GuardEventDTO matches web/src/lib/types.ts GuardEvent interface.
@@ -461,45 +496,140 @@ type MarketPluginBlockDTO struct {
 
 // MarketPluginPermDTO matches web/src/lib/types.ts MarketPlugin.permissions item.
 type MarketPluginPermDTO struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Required    bool   `json:"required"`
+	ID                string   `json:"id,omitempty"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description"`
+	Reason            string   `json:"reason,omitempty"`
+	Required          bool     `json:"required"`
+	RiskLevel         string   `json:"risk_level,omitempty"`
+	Category          string   `json:"category,omitempty"`
+	ConnectionService string   `json:"connection_service,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+}
+
+// MarketVerificationReportDTO carries the F-627 8-section verification summary (never forbidden "안전 검사" copy).
+type MarketVerificationReportDTO struct {
+	Status            string                               `json:"status"`
+	Passed            bool                                 `json:"passed"`
+	Summary           string                               `json:"summary"`
+	VerifiedAt        string                               `json:"verified_at,omitempty"`
+	LastRescannedAt   string                               `json:"last_rescanned_at,omitempty"`
+	ReportDigest      string                               `json:"report_digest,omitempty"`
+	RuleBundleVersion string                               `json:"rule_bundle_version,omitempty"`
+	HumanReview       string                               `json:"human_review,omitempty"`
+	UncheckedItems    []string                             `json:"unchecked_items,omitempty"`
+	NotChecked        []string                             `json:"not_checked,omitempty"`
+	Stages            []marketplace.VerificationStage      `json:"stages,omitempty"`
+	Checks            []marketplace.VerificationCheckItem  `json:"checks,omitempty"`
+	Provenance        *marketplace.ReportProvenance        `json:"provenance,omitempty"`
+}
+
+// MarketConsentDTO summarizes active per-agent consent (F-651).
+type MarketConsentDTO struct {
+	GrantedOptionalPerms    []string            `json:"granted_optional_perms"`
+	GrantedConnectionScopes map[string][]string `json:"granted_connection_scopes,omitempty"`
+	Status                  string              `json:"status,omitempty"`
+	Version                 string              `json:"version,omitempty"`
+	ConsentedAt             string              `json:"consented_at,omitempty"`
+}
+
+// MarketVersionDTO summarizes one published/deprecated/revoked version entry (F-660).
+type MarketVersionDTO struct {
+	Version            string `json:"version"`
+	Status             string `json:"status"`
+	PublishedAt        string `json:"published_at,omitempty"`
+	Changelog          string `json:"changelog,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	PermissionExpanded bool   `json:"permission_expanded,omitempty"`
+	MajorChange        bool   `json:"major_change,omitempty"`
+}
+
+// MarketAvailableUpdateDTO describes an available update for an installed plugin (F-660).
+type MarketAvailableUpdateDTO struct {
+	TargetVersion           string   `json:"target_version"`
+	PublishedAt             string   `json:"published_at,omitempty"`
+	EligibleAutoUpdate      bool     `json:"eligible_auto_update"`
+	PermissionExpanded      bool     `json:"permission_expanded"`
+	ExpandsPermissions      bool     `json:"expands_permissions"`
+	PermissionDiffs         []string `json:"permission_diffs,omitempty"`
+	TextChanged             bool     `json:"text_changed"`
+	Changelog               string   `json:"changelog,omitempty"`
+	PublisherChangelog      string   `json:"publisher_changelog,omitempty"`
+	PermissionSummaryDigest string   `json:"permission_summary_digest,omitempty"`
 }
 
 // MarketPluginDTO matches web/src/lib/types.ts MarketPlugin interface.
 type MarketPluginDTO struct {
-	ID                  string                     `json:"id"`
-	Name                string                     `json:"name"`
-	Version             string                     `json:"version"`
-	Publisher           string                     `json:"publisher"`
-	MarketName          string                     `json:"market_name,omitempty"`
-	IsOfficial          bool                       `json:"is_official"`
-	Description         string                     `json:"description"`
-	FlowSummary         string                     `json:"flow_summary,omitempty"`
-	Blocks              []MarketPluginBlockDTO     `json:"blocks"`
-	Permissions         []MarketPluginPermDTO      `json:"permissions"`
-	SignatureVerified   bool                       `json:"signature_verified"`
-	Ed25519KeyID        string                     `json:"ed25519_key_id,omitempty"`
-	VerificationStatus  string                     `json:"verification_status"`
-	VerificationSummary string                     `json:"verification_summary,omitempty"`
-	RatingAverage       float64                    `json:"rating_average"`
-	RatingCount         int                        `json:"rating_count"`
-	LowSampleBadge      bool                       `json:"low_sample_badge,omitempty"`
-	Reviews             []marketplace.PluginReview `json:"reviews,omitempty"`
-	Installed           bool                       `json:"installed"`
-	InstalledAgentIDs   []string                   `json:"installed_agent_ids,omitempty"`
-	Status              string                     `json:"status,omitempty"`
-	DigestSHA256        string                     `json:"digest_sha256,omitempty"`
+	ID                          string                           `json:"id"`
+	QualifiedID                 string                           `json:"qualified_id,omitempty"`
+	CanonicalID                 string                           `json:"canonical_id,omitempty"`
+	Name                        string                           `json:"name"`
+	Version                     string                           `json:"version"`
+	Publisher                   string                           `json:"publisher"`
+	License                     string                           `json:"license,omitempty"`
+	PublishedAt                 string                           `json:"published_at,omitempty"`
+	VerifiedAt                  string                           `json:"verified_at,omitempty"`
+	MarketName                  string                           `json:"market_name,omitempty"`
+	IsOfficial                  bool                             `json:"is_official"`
+	Runtime                     string                           `json:"runtime,omitempty"`
+	RequiresIsolation           bool                             `json:"requires_isolation,omitempty"`
+	HasNetwork                  bool                             `json:"has_network,omitempty"`
+	HasPayment                  bool                             `json:"has_payment,omitempty"`
+	HasExternalOperator         bool                             `json:"has_external_operator,omitempty"`
+	ExternalOperatorName        string                           `json:"external_operator_name,omitempty"`
+	ExternalOperator            *manifest.OperatorSpec           `json:"external_operator,omitempty"`
+	UnofficialServiceNotice     bool                             `json:"unofficial_service_notice,omitempty"`
+	Summary                     string                           `json:"summary,omitempty"`
+	Description                 string                           `json:"description"`
+	FlowSummary                 string                           `json:"flow_summary,omitempty"`
+	Changelog                   string                           `json:"changelog,omitempty"`
+	DataHandling                string                           `json:"data_handling,omitempty"`
+	PrivacyPolicyURL            string                           `json:"privacy_policy_url,omitempty"`
+	Connections                 []manifest.ConnectionSpec        `json:"connections,omitempty"`
+	Dependencies                []manifest.DependencySpec        `json:"dependencies,omitempty"`
+	Blocks                      []MarketPluginBlockDTO           `json:"blocks"`
+	Permissions                 []MarketPluginPermDTO            `json:"permissions"`
+	PermissionSummary           []manifest.PermissionSummaryItem `json:"permission_summary,omitempty"`
+	PermissionSummaryDigest     string                           `json:"permission_summary_digest,omitempty"`
+	SignatureVerified           bool                             `json:"signature_verified"`
+	Ed25519KeyID                string                           `json:"ed25519_key_id,omitempty"`
+	VerificationStatus          string                           `json:"verification_status"`
+	VerificationSummary         string                           `json:"verification_summary,omitempty"`
+	VerificationReport          *MarketVerificationReportDTO     `json:"verification_report,omitempty"`
+	RatingAverage               float64                          `json:"rating_average"`
+	RatingCount                 int                              `json:"rating_count"`
+	RatingDistribution          [5]int                           `json:"rating_distribution,omitempty"`
+	CurrentVersionRatingAverage float64                          `json:"current_version_rating_average,omitempty"`
+	CurrentVersionRatingCount   int                              `json:"current_version_rating_count,omitempty"`
+	MajorChangeNotice           bool                             `json:"major_change_notice,omitempty"`
+	MajorChangeInVersion        bool                             `json:"major_change_in_version,omitempty"`
+	LowSampleBadge              bool                             `json:"low_sample_badge,omitempty"`
+	Reviews                     []marketplace.PublicReviewDTO    `json:"reviews,omitempty"`
+	Installed                   bool                             `json:"installed"`
+	InstalledAgentIDs           []string                         `json:"installed_agent_ids,omitempty"`
+	Consents                    map[string]MarketConsentDTO      `json:"consents_by_agent,omitempty"`
+	Versions                    []MarketVersionDTO               `json:"version_history,omitempty"`
+	AvailableUpdate             *MarketAvailableUpdateDTO        `json:"available_update,omitempty"`
+	SimilarOfficialWarning      string                           `json:"similar_official_warning,omitempty"`
+	SimilarInstalledConflict    string                           `json:"similar_installed_conflict,omitempty"`
+	Deprecated                  bool                             `json:"deprecated,omitempty"`
+	Revoked                     bool                             `json:"revoked,omitempty"`
+	Suspended                   bool                             `json:"suspended,omitempty"`
+	Status                      string                           `json:"status,omitempty"`
+	DigestSHA256                string                           `json:"digest_sha256,omitempty"`
 }
 
 // CustomMarketDTO matches web/src/lib/types.ts CustomMarket interface.
 type CustomMarketDTO struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	URL          string `json:"url"`
-	PublicKeyHex string `json:"public_key_hex"`
-	Verified     bool   `json:"verified"`
-	CreatedAt    string `json:"created_at,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	PublicKeyHex   string `json:"public_key_hex"`
+	FingerprintHex string `json:"fingerprint_hex,omitempty"`
+	LastEdition    int64  `json:"last_edition,omitempty"`
+	LastSyncedAt   string `json:"last_synced_at,omitempty"`
+	Verified       bool   `json:"verified"`
+	CreatedAt      string `json:"created_at,omitempty"`
 }
 
 // KnowledgeDocDTO matches web/src/lib/types.ts KnowledgeDoc interface.
@@ -528,25 +658,30 @@ type MemoryItemDTO struct {
 
 // BootstrapResponse matches web/src/lib/types.ts BootstrapResponse 100%.
 type BootstrapResponse struct {
-	Initialized      bool               `json:"initialized"`
-	Authenticated    bool               `json:"authenticated"`
-	PreviewMode      bool               `json:"preview_mode"`
-	User             *UserDTO           `json:"user,omitempty"`
-	Workspace        *Workspace         `json:"workspace,omitempty"`
-	SandboxStatus    SandboxStatusDTO   `json:"sandbox_status"`
-	Agents           []*Agent           `json:"agents"`
-	Notifications    []*Notification    `json:"notifications"`
-	PendingApprovals []*Approval        `json:"pending_approvals"`
-	Marketplace      []MarketPluginDTO  `json:"marketplace"`
-	CustomMarkets    []CustomMarketDTO  `json:"custom_markets"`
-	GuardEvents      []GuardEventDTO    `json:"guard_events"`
-	Connections      []*Connection      `json:"connections"`
-	ModelProviders   []*ModelProvider   `json:"model_providers"`
-	Knowledge        []KnowledgeDocDTO  `json:"knowledge"`
-	Memories         []MemoryItemDTO    `json:"memories"`
-	AuditStatus      AuditStatusDTO     `json:"audit_status"`
-	Settings         *UserSettings      `json:"settings,omitempty"`
-	Runs             []*Run             `json:"runs,omitempty"`
+	Initialized          bool                        `json:"initialized"`
+	Authenticated        bool                        `json:"authenticated"`
+	PreviewMode          bool                        `json:"preview_mode"`
+	SetupCodeRequired    bool                        `json:"setup_code_required,omitempty"`
+	User                 *UserDTO                    `json:"user,omitempty"`
+	Workspace            *Workspace                  `json:"workspace,omitempty"`
+	Workspaces           []WorkspaceSummaryDTO       `json:"workspaces,omitempty"`
+	Usage                map[string]any              `json:"usage,omitempty"`
+	MarketSettings       *marketplace.MarketSettings `json:"market_settings,omitempty"`
+	SandboxStatus        SandboxStatusDTO            `json:"sandbox_status"`
+	Agents               []*Agent                    `json:"agents"`
+	Notifications        []*Notification             `json:"notifications"`
+	PendingApprovals     []*Approval                 `json:"pending_approvals"`
+	Marketplace          []MarketPluginDTO           `json:"marketplace"`
+	InstalledMarketplace []MarketPluginDTO           `json:"installed_marketplace,omitempty"`
+	CustomMarkets        []CustomMarketDTO           `json:"custom_markets"`
+	GuardEvents          []GuardEventDTO             `json:"guard_events"`
+	Connections          []*Connection               `json:"connections"`
+	ModelProviders       []*ModelProvider            `json:"model_providers"`
+	Knowledge            []KnowledgeDocDTO           `json:"knowledge"`
+	Memories             []MemoryItemDTO             `json:"memories"`
+	AuditStatus          AuditStatusDTO              `json:"audit_status"`
+	Settings             *UserSettings               `json:"settings,omitempty"`
+	Runs                 []*Run                      `json:"runs,omitempty"`
 }
 
 // --- Assembly Validation, Priority Normalization & Templates (CP-15 / CP-16) ---
@@ -645,7 +780,7 @@ func blocksToGuardSummaries(blocks []RuntimeBlock) []brain.BlockGuardSummary {
 	return out
 }
 
-func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, conns map[string]*Connection, providers map[string]*ModelProvider, now time.Time) []rpc.RuntimeBlock {
+func blocksToRPC(wsID, agentID string, blocks []RuntimeBlock, mkt *marketplace.Service, conns map[string]*Connection, providers map[string]*ModelProvider, now time.Time) []rpc.RuntimeBlock {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -657,18 +792,20 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			slot = manifest.SlotRespond
 		}
 		rb := rpc.RuntimeBlock{
-			BlockID:      b.ID,
-			PluginID:     b.PluginID,
-			PluginDigest: b.PluginDigest,
-			Name:         b.Name,
-			Kind:         manifest.BlockKind(b.Kind),
-			Slot:         slot,
-			Priority:     b.Priority,
-			Enabled:      b.Enabled,
-			Runtime:      manifest.RuntimeDeclarative,
-			RiskTier:     manifest.RiskTierRead,
-			MaxAutonomy:  manifest.AutonomyL2,
-			ActionKind:   manifest.ActionKindNone,
+			BlockID:       b.ID,
+			PluginID:      b.PluginID,
+			MarketName:    b.MarketName,
+			PluginVersion: b.PluginVersion,
+			PluginDigest:  b.PluginDigest,
+			Name:          b.Name,
+			Kind:          manifest.BlockKind(b.Kind),
+			Slot:          slot,
+			Priority:      b.Priority,
+			Enabled:       b.Enabled,
+			Runtime:       manifest.RuntimeDeclarative,
+			RiskTier:      manifest.RiskTierRead,
+			MaxAutonomy:   manifest.AutonomyL2,
+			ActionKind:    manifest.ActionKindNone,
 		}
 		if rb.PluginID == "" {
 			// Default built-in platform block attribution.
@@ -694,12 +831,31 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			rb.Model = "duckduck-local-v1"
 		}
 
-		// Enrich from marketplace manifest when available.
+		// Enrich from pinned or latest marketplace manifest when available (F-603/F-604/F-605/F-611/F-615/F-660).
 		if mkt != nil && rb.PluginID != "" {
-			if p, ok := mkt.GetPlugin(rb.PluginID); ok {
+			var p *marketplace.CatalogPlugin
+			var ok bool
+			if b.PluginVersion != "" {
+				p, ok = mkt.GetPluginVersion(b.MarketName, rb.PluginID, b.PluginVersion)
+			}
+			if !ok {
+				p, ok = mkt.GetPlugin(rb.PluginID)
+			}
+			if ok && p != nil {
 				rb.PluginDigest = p.DigestSHA256
+				if rb.MarketName == "" {
+					rb.MarketName = p.MarketName
+				}
+				if rb.PluginVersion == "" {
+					rb.PluginVersion = p.Manifest.Version
+				}
 				rb.Runtime = p.Manifest.Runtime
 				rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, p.Manifest.Permissions.NetworkDestinations...)
+				for _, np := range p.Manifest.Permissions.NetworkRules {
+					if np.Host != "" {
+						rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, np.Host)
+					}
+				}
 				var matched *manifest.BlockSpec
 				for i := range p.Manifest.Blocks {
 					sp := &p.Manifest.Blocks[i]
@@ -721,21 +877,71 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 					if matched.ActionKind != "" {
 						rb.ActionKind = matched.ActionKind
 					}
+					if matched.ActionKind != "" && matched.ActionKind != manifest.ActionKindNone {
+						rb.AlwaysApprove = true
+					}
 					if matched.HTTPEndpoint != "" {
 						rb.Endpoint = matched.HTTPEndpoint
 					}
+					if matched.HTTPMethod != "" {
+						rb.HTTPMethod = strings.ToUpper(strings.TrimSpace(matched.HTTPMethod))
+					}
+					if arg, supported := manifest.ExtractIdempotencyArg(matched.IdempotencyKey); supported {
+						rb.Idempotent = true
+						rb.IdempotencyKeyArg = arg
+					}
+					if strings.EqualFold(strings.TrimSpace(matched.DryRun), "supported") {
+						rb.DryRunSupported = true
+					}
+					if comp := strings.TrimSpace(matched.Compensation); comp != "" && !strings.EqualFold(comp, "none") {
+						rb.CompensationTool = comp
+					}
 					if len(matched.ServiceDomains) > 0 {
+						rb.ServiceDomains = appendUniqueStrings(rb.ServiceDomains, matched.ServiceDomains...)
 						rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, matched.ServiceDomains...)
+					}
+					if matched.Description != "" {
+						rb.PinnedDescription = matched.Description
+					}
+					if matched.InputSchema != nil {
+						rb.PinnedInputSchema = matched.InputSchema
+					}
+					if matched.OutputSchema != nil {
+						rb.PinnedOutputSchema = matched.OutputSchema
+					}
+					if len(matched.Uses) > 0 {
+						rb.UsesPermissions = append([]string(nil), matched.Uses...)
+					}
+					if matched.ConnectionID != "" {
+						rb.ConnectionID = matched.ConnectionID
 					}
 					if p.Manifest.Runtime == manifest.RuntimeContainer {
 						if len(matched.MCPCommand) > 0 {
 							rb.ContainerCommand = append([]string(nil), matched.MCPCommand...)
 						}
-						if strings.TrimSpace(p.Manifest.Source) != "" {
+						if p.Manifest.Artifact != nil && strings.TrimSpace(p.Manifest.Artifact.Image) != "" {
+							rb.ContainerImage = strings.TrimSpace(p.Manifest.Artifact.Image)
+						} else if strings.TrimSpace(p.Manifest.Source) != "" {
 							rb.ContainerImage = strings.TrimSpace(p.Manifest.Source)
 						} else if rb.ContainerImage == "" && len(p.DigestSHA256) == 64 {
 							rb.ContainerImage = p.Manifest.ID + "@sha256:" + strings.ToLower(p.DigestSHA256)
 						}
+					}
+				}
+				// F-615: Resolve per-(ws, agent, plugin) secret bindings!
+				if bindings := mkt.LookupPluginSecretBindings(wsID, agentID, rb.PluginID); len(bindings) > 0 {
+					for _, sb := range bindings {
+						if sb.Status != "" && sb.Status != "active" {
+							continue
+						}
+						rb.SecretBindings = append(rb.SecretBindings, rpc.PluginSecretSlot{
+							SecretRef:    sb.ItemID,
+							SecretID:     sb.SecretRef,
+							Placement:    sb.Placement,
+							HeaderName:   sb.HeaderName,
+							QueryParam:   sb.QueryParam,
+							AllowedHosts: append([]string(nil), sb.AllowedHosts...),
+						})
 					}
 				}
 			}
@@ -786,8 +992,11 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 				}
 			}
 			if connID, ok := b.Config["connection_id"].(string); ok && strings.TrimSpace(connID) != "" && conns != nil {
-				if conn, exists := conns[strings.TrimSpace(connID)]; exists && conn != nil && conn.WorkspaceID == wsID {
+				if conn, exists := conns[strings.TrimSpace(connID)]; exists && conn != nil && conn.WorkspaceID == wsID && conn.Status == "connected" {
 					explicitConnection = true
+					if rb.ConnectionID == "" {
+						rb.ConnectionID = conn.ID
+					}
 					if !explicitSecretID && conn.SecretID != "" {
 						rb.SecretID = conn.SecretID
 					}
@@ -854,6 +1063,9 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			}
 			if doms := extractStringSlice(b.Config["allowed_domains"]); len(doms) > 0 {
 				rb.AllowedDomains = appendUniqueStrings(rb.AllowedDomains, doms...)
+			}
+			if bm, ok := b.Config["browser_mode"].(bool); ok && bm {
+				rb.BrowserMode = true
 			}
 		}
 
@@ -1039,8 +1251,9 @@ type persistedSnapshot struct {
 	Agents                 map[string]*Agent                 `json:"agents,omitempty"`
 	Runs                   map[string]*Run                   `json:"runs,omitempty"`
 	Approvals              map[string]*Approval              `json:"approvals,omitempty"`
-	Connections            map[string]*Connection            `json:"connections,omitempty"`
-	ConnectionSecrets      map[string]string                 `json:"connection_secrets,omitempty"`
+	Connections              map[string]*Connection            `json:"connections,omitempty"`
+	ConnectionSecrets        map[string]string                 `json:"connection_secrets,omitempty"`
+	ConnectionRefreshSecrets map[string]string                 `json:"connection_refresh_secrets,omitempty"`
 	ModelProviders         map[string]*ModelProvider         `json:"model_providers,omitempty"`
 	ModelProviderSecrets   map[string]string                 `json:"model_provider_secrets,omitempty"`
 	Triggers               map[string]*AgentTrigger          `json:"triggers,omitempty"`
@@ -1125,9 +1338,13 @@ func (s *Server) saveSnapshotLocked() error {
 		}
 	} else {
 		connSecrets := make(map[string]string, len(s.connections))
+		connRefreshSecrets := make(map[string]string, len(s.connections))
 		for id, c := range s.connections {
 			if c != nil && c.SecretID != "" {
 				connSecrets[id] = c.SecretID
+			}
+			if c != nil && c.RefreshSecretID != "" {
+				connRefreshSecrets[id] = c.RefreshSecretID
 			}
 		}
 		trigSecretIDs := make(map[string]string, len(s.triggers))
@@ -1137,15 +1354,16 @@ func (s *Server) saveSnapshotLocked() error {
 			}
 		}
 		snap = persistedSnapshot{
-			Initialized:            s.initialized,
-			WorkspaceIDs:           wsIDs,
-			Workspaces:             s.workspaces,
-			Memberships:            s.memberships,
-			Agents:                 s.agents,
-			Runs:                   s.runs,
-			Approvals:              s.approvals,
-			Connections:            s.connections,
-			ConnectionSecrets:      connSecrets,
+			Initialized:              s.initialized,
+			WorkspaceIDs:             wsIDs,
+			Workspaces:               s.workspaces,
+			Memberships:              s.memberships,
+			Agents:                   s.agents,
+			Runs:                     s.runs,
+			Approvals:                s.approvals,
+			Connections:              s.connections,
+			ConnectionSecrets:        connSecrets,
+			ConnectionRefreshSecrets: connRefreshSecrets,
 			ModelProviders:         platformMPs,
 			ModelProviderSecrets:   platformMPSecrets,
 			Triggers:               s.triggers,
@@ -1232,6 +1450,11 @@ func (s *Server) applyInstallSnapshotLocked(snap *persistedSnapshot) {
 		for id, secID := range snap.ConnectionSecrets {
 			if c := s.connections[id]; c != nil && secID != "" {
 				c.SecretID = secID
+			}
+		}
+		for id, refID := range snap.ConnectionRefreshSecrets {
+			if c := s.connections[id]; c != nil && refID != "" {
+				c.RefreshSecretID = refID
 			}
 		}
 	}
@@ -1435,6 +1658,21 @@ func mapToMarketDTO(p *marketplace.CatalogPlugin, installed bool, agentIDs []str
 		marketLabel = p.MarketName
 	}
 
+	pubReviews := make([]marketplace.PublicReviewDTO, 0, len(p.Reviews))
+	for _, r := range p.Reviews {
+		pubReviews = append(pubReviews, marketplace.PublicReviewDTO{
+			Author:         r.Author,
+			Score:          r.Score,
+			Review:         r.Review,
+			Version:        r.Version,
+			CreatedAt:      r.CreatedAt,
+			UpdatedAt:      r.UpdatedAt,
+			VersionRevoked: r.VersionRevoked,
+			PublisherReply: r.PublisherReply,
+			HelpfulCount:   r.HelpfulCount,
+		})
+	}
+
 	return MarketPluginDTO{
 		ID:                  p.Manifest.ID,
 		Name:                p.DisplayName(),
@@ -1453,9 +1691,12 @@ func mapToMarketDTO(p *marketplace.CatalogPlugin, installed bool, agentIDs []str
 		RatingAverage:       avg,
 		RatingCount:         len(p.Reviews),
 		LowSampleBadge:      len(p.Reviews) < 10,
-		Reviews:             p.Reviews,
+		Reviews:             pubReviews,
 		Installed:           installed,
 		InstalledAgentIDs:   agentIDs,
+		Deprecated:          p.Status == manifest.StatusDeprecated,
+		Revoked:             p.Status == manifest.StatusRevoked,
+		Suspended:           p.Status == manifest.StatusSuspended,
 		Status:              string(p.Status),
 		DigestSHA256:        p.DigestSHA256,
 	}

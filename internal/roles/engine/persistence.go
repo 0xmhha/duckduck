@@ -88,7 +88,9 @@ type runCheckpointPayload struct {
 	OutputTokens            int                     `json:"output_tokens"`
 	ExternalReadMark        bool                    `json:"external_read_mark"`
 	SensitiveReadMark       bool                    `json:"sensitive_read_mark"`
+	MaxDataClass            manifest.DataClass      `json:"max_data_class,omitempty"`
 	MemoryCandidates        []string                `json:"memory_candidates,omitempty"`
+	UsedPluginIDs           []string                `json:"used_plugin_ids,omitempty"`
 	SandboxUsed             bool                    `json:"sandbox_used"`
 	Messages                []rpc.ChatMessage       `json:"messages,omitempty"`
 	Iteration               int                     `json:"iteration"`
@@ -232,7 +234,9 @@ func (s *Server) buildCheckpointPayloadLocked(st *runState) runCheckpointPayload
 		OutputTokens:            st.outputTokens,
 		ExternalReadMark:        st.externalReadMark,
 		SensitiveReadMark:       st.sensitiveReadMark,
+		MaxDataClass:            st.maxDataClass,
 		MemoryCandidates:        append([]string(nil), st.memoryCandidates...),
+		UsedPluginIDs:           append([]string(nil), st.usedPluginIDs...),
 		SandboxUsed:             st.sandboxUsed,
 		Messages:                append([]rpc.ChatMessage(nil), st.messages...),
 		Iteration:               st.iteration,
@@ -824,7 +828,9 @@ func (s *Server) hydrateRunState(p *runCheckpointPayload) *runState {
 		outputTokens:            p.OutputTokens,
 		externalReadMark:        p.ExternalReadMark,
 		sensitiveReadMark:       p.SensitiveReadMark,
+		maxDataClass:            p.MaxDataClass,
 		memoryCandidates:        append([]string(nil), p.MemoryCandidates...),
+		usedPluginIDs:           append([]string(nil), p.UsedPluginIDs...),
 		sandboxUsed:             p.SandboxUsed,
 		messages:                append([]rpc.ChatMessage(nil), p.Messages...),
 		iteration:               p.Iteration,
@@ -875,6 +881,8 @@ func (s *Server) hasRevokedPluginInSpec(ctx context.Context, wsID, agentID strin
 			WorkspaceID:  wsID,
 			AgentID:      agentID,
 			PluginID:     blk.PluginID,
+			MarketName:   blk.MarketName,
+			Version:      blk.PluginVersion,
 			PluginDigest: blk.PluginDigest,
 		}, &resp); err == nil && !resp.Allowed && resp.Status == "revoked" {
 			return true

@@ -210,6 +210,12 @@ func (s *Server) registerRetentionHandlers() {
 		s.brainStore.DeleteAgent(target.RecordID)
 		s.knowledgeSvc.DeleteByAgent(target.WorkspaceID, target.RecordID)
 		s.marketSvc.DeleteAgentConsents(target.WorkspaceID, target.RecordID)
+		s.marketSvc.DeleteAgentSecretBindings(target.WorkspaceID, target.RecordID)
+		_, _ = s.callEnginePurgePluginStorage(ctx, rpc.PluginStoragePurgeReq{
+			Scope:       "agent",
+			WorkspaceID: target.WorkspaceID,
+			AgentID:     target.RecordID,
+		})
 		return nil
 	})
 
@@ -316,7 +322,7 @@ func (s *Server) registerRetentionHandlers() {
 		return nil
 	})
 
-	s.retentionSvc.RegisterHandler("plugin_install", func(_ context.Context, target retention.DeleteTarget) error {
+	s.retentionSvc.RegisterHandler("plugin_install", func(ctx context.Context, target retention.DeleteTarget) error {
 		err := s.marketSvc.UninstallPlugin(target.WorkspaceID, target.RecordID)
 		if errors.Is(err, marketplace.ErrPluginNotInstalled) {
 			return nil
@@ -522,6 +528,12 @@ func (s *Server) registerRetentionHandlers() {
 			s.brainStore.DeleteAgent(agID)
 			s.marketSvc.DeleteAgentConsents(wsID, agID)
 		}
+		s.marketSvc.DeleteWorkspaceInstallsAndConsents(wsID)
+		s.marketSvc.DeleteWorkspaceSecretBindings(wsID)
+		_, _ = s.callEnginePurgePluginStorage(ctx, rpc.PluginStoragePurgeReq{
+			Scope:       "workspace",
+			WorkspaceID: wsID,
+		})
 		s.knowledgeSvc.DeleteWorkspace(ctx, wsID)
 		s.notifyRouter.DeleteWorkspace(wsID)
 		// F-819 / F-821: Wipe identifiable workspace usage while preserving anonymous E-28 rollups!
@@ -843,6 +855,12 @@ func (s *Server) runF821ExpirySweep(ctx context.Context, now time.Time) (int, er
 	} else {
 		totalDeleted += nPlat
 	}
+
+	// 13. F-821 Auth & Setup lifecycle pruning (expired invites, ended sessions, expired reauth tokens, expired setup code).
+	totalDeleted += s.authSvc.PruneExpiredInvites(now)
+	totalDeleted += s.authSvc.PruneEndedSessions(now)
+	totalDeleted += s.authSvc.PruneExpiredReauthTokens(now)
+	totalDeleted += s.pruneExpiredSetupCode(now)
 
 	return totalDeleted, errors.Join(errs...)
 }
@@ -1292,7 +1310,9 @@ func (s *Server) handleEraseBrainVersion(w http.ResponseWriter, r *http.Request,
 // --- F-502 / F-551 Sandbox Control, D-21 Records & Internal Urgent Alert Handlers ---
 
 func (s *Server) handleSandboxRecheck(w http.ResponseWriter, r *http.Request, ra reqAuth) {
-	if !s.checkPermission(w, r, ra, PermAuditRead) {
+	if !ra.principal.IsInstAdmin {
+		s.recordAccessDenied(r.Context(), ra.wsID, ra.principal.AccountID, "sandbox:recheck")
+		writeError(w, http.StatusForbidden, "admin_required", "설치본 관리자만 격리 환경 재검사를 실행할 수 있어요.")
 		return
 	}
 	st, err := s.callSandboxSelfCheck(r.Context())
@@ -1300,6 +1320,14 @@ func (s *Server) handleSandboxRecheck(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, http.StatusServiceUnavailable, "sandbox_unavailable", err.Error())
 		return
 	}
+	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+		EventKind:      "isolation_check_run",
+		ChainScope:     audit.ScopePlatform,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"mode:" + string(st.Mode)},
+		Result:         "ok",
+	})
 	writeJSON(w, http.StatusOK, st)
 }
 

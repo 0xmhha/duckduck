@@ -1084,7 +1084,8 @@ func (s *Server) notifyCoreAgentEvent(wsID, agentID, runID, eventKind, title, bo
 // --- OD-46 Deterministic Integration-First Domain Check (F-308) ---
 
 // findIntegrationToolForURL returns enabled non-web_read integration tools in blocks
-// whose AllowedDomains explicitly cover targetURL's host (OD-46).
+// whose ServiceDomains (or AllowedDomains if ServiceDomains is empty) explicitly cover
+// targetURL's host (F-603 / OD-46).
 func findIntegrationToolForURL(blocks []rpc.RuntimeBlock, targetURL string) []string {
 	host := extractHostURL(targetURL)
 	if host == "" {
@@ -1095,8 +1096,16 @@ func findIntegrationToolForURL(blocks []rpc.RuntimeBlock, targetURL string) []st
 		if !b.Enabled || b.Kind != manifest.BlockKindTool || pluginhost.IsWebReadTool(b.Name, b) {
 			continue
 		}
-		for _, dom := range b.AllowedDomains {
-			if strings.EqualFold(strings.TrimSpace(dom), host) {
+		domains := b.ServiceDomains
+		if len(domains) == 0 {
+			domains = b.AllowedDomains
+		}
+		for _, dom := range domains {
+			normDom := extractHostURL(dom)
+			if normDom == "" || strings.Contains(normDom, "*") {
+				continue
+			}
+			if strings.EqualFold(normDom, host) {
 				n := b.Name
 				if n == "" {
 					n = b.BlockID
