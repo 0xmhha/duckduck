@@ -79,6 +79,16 @@ func (c *Client) DeleteSecret(ctx context.Context, req rpc.DeleteSecretReq) erro
 	return c.uds.PostJSON(ctx, "/keys/v1/secret/delete", "secret.delete", req, nil)
 }
 
+func (c *Client) SetSecretStatus(ctx context.Context, req rpc.SetSecretStatusReq) (*rpc.SecretMetaResp, error) {
+	var resp rpc.SecretMetaResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/secret/status", "secret.status", req, &resp)
+}
+
+func (c *Client) RevokeIdentity(ctx context.Context, req rpc.IdentityRevokeReq) (*rpc.IdentityRevokeResp, error) {
+	var resp rpc.IdentityRevokeResp
+	return &resp, c.uds.PostJSON(ctx, "/keys/v1/identity/revoke", "identity.revoke", req, &resp)
+}
+
 func (c *Client) SignAuditTip(ctx context.Context, req rpc.SignAuditTipReq) (*rpc.SignAuditTipResp, error) {
 	var resp rpc.SignAuditTipResp
 	return &resp, c.uds.PostJSON(ctx, "/keys/v1/audit/sign-tip", "audit.sign_tip", req, &resp)

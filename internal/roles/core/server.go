@@ -54,14 +54,16 @@ type Config struct {
 	DataDir           string  // root persistence directory (outside PGDataDir)
 	LedgerDir         string  // D-94 ledger dir (defaults to <DataDir>/ledger)
 	PGDataDir         string  // optional PG data dir to assert separation
-	StaticDir         string  // optional web/dist directory for SPA static serving
-	AuditRegistryPath string  // optional path to spec/registries/audit_events.json
-	SecureCookies     bool
-	DisablePreview    bool
-	Logger            *obs.Logger
-	Clock             func() time.Time
-	WatchFetcher      WatchFetcherFunc // optional test hook for F-304 Condition-Watch read-only poll
-	RateLimitPerMin   int              // optional override (default 240/min)
+	StaticDir             string           // optional web/dist directory for SPA static serving
+	AuditRegistryPath     string           // optional path to spec/registries/audit_events.json
+	SecureCookies         bool
+	DisablePreview        bool
+	RequireSetupCode      bool             // F-824 D-79 1-time 0600 setup_code.txt gate (enabled in cmd/duckduck)
+	MailChannelConfigured bool             // F-801 OD-107 gate: open signup ONLY allowed when mail channel exists
+	Logger                *obs.Logger
+	Clock                 func() time.Time
+	WatchFetcher          WatchFetcherFunc // optional test hook for F-304 Condition-Watch read-only poll
+	RateLimitPerMin       int              // optional override (default 240/min)
 }
 
 // Server serves DuckDuck's public /api/v1 REST + SSE API, optional SPA static assets,
@@ -77,9 +79,22 @@ type Server struct {
 	logger         *obs.Logger
 	clock          func() time.Time
 	watchFetcher   WatchFetcherFunc
-	secureCookies  bool
-	previewMode    bool
-	staticDir      string
+	secureCookies         bool
+	previewMode           bool
+	requireSetupCode      bool
+	mailChannelConfigured bool
+	staticDir             string
+
+	setupCodePath      string
+	setupCodeHash      string
+	setupCodeExpiresAt time.Time
+	oauthStates        map[string]*pendingOAuthState
+
+	inviteRateMu   sync.Mutex
+	inviteRateHits map[string][]time.Time
+
+	denyBurstMu   sync.Mutex
+	denyBurstHits map[string][]time.Time
 
 	statePath    string
 	stateKeyPath string
@@ -130,11 +145,12 @@ type Server struct {
 	rateHits  map[string][]time.Time
 	rateLimit int
 
-	handler  http.Handler
-	httpSrv  *http.Server
-	udsSrv   *http.Server
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
+	handler         http.Handler // public HTTP handler (NEVER mounts /internal/v1/* per F-828)
+	internalHandler http.Handler // isolated 0600 UDS handler (ONLY /internal/v1/* + /healthz per F-828)
+	httpSrv         *http.Server
+	udsSrv          *http.Server
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 }
 
 // NewServer initializes all CP-02..CP-35 subsystems, loads encrypted persisted state,
@@ -236,9 +252,14 @@ func NewServer(cfg Config) (*Server, error) {
 		logger:         logger,
 		clock:          clk,
 		watchFetcher:   cfg.WatchFetcher,
-		secureCookies:  cfg.SecureCookies,
-		previewMode:    !cfg.DisablePreview,
-		staticDir:      cfg.StaticDir,
+		secureCookies:         cfg.SecureCookies,
+		previewMode:           !cfg.DisablePreview,
+		requireSetupCode:      cfg.RequireSetupCode,
+		mailChannelConfigured: cfg.MailChannelConfigured,
+		staticDir:             cfg.StaticDir,
+		oauthStates:           make(map[string]*pendingOAuthState),
+		inviteRateHits:        make(map[string][]time.Time),
+		denyBurstHits:         make(map[string][]time.Time),
 		statePath:      statePath,
 		stateKeyPath:   keyPath,
 		snapshotDEK:    snapDEK,
@@ -287,16 +308,43 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 	var sandboxHook marketplace.SandboxStatusFunc
+	var dynamicHook marketplace.DynamicSandboxFunc
 	if s.sandboxdClient != nil {
 		sandboxHook = func(ctx context.Context) (*rpc.SandboxStatusResp, error) {
 			return s.callSandboxStatus(ctx)
 		}
+		dynamicHook = func(ctx context.Context, m manifest.Manifest, canary string) (bool, string, error) {
+			img := m.Source
+			if m.Artifact != nil && m.Artifact.Image != "" {
+				img = m.Artifact.Image
+			}
+			resp, err := s.callSandboxPluginCheck(ctx, rpc.SandboxPluginCheckReq{
+				PluginID:       m.ID,
+				Version:        m.Version,
+				ContainerImage: img,
+				DeclaredHosts:  m.Permissions.NetworkDestinations,
+				Canary:         canary,
+			})
+			if err != nil {
+				return false, err.Error(), err
+			}
+			if resp == nil {
+				return false, "empty plugin_check response", errors.New("empty plugin_check response")
+			}
+			return resp.Passed && !resp.CanaryLeaked && len(resp.UndeclaredHosts) == 0, resp.Detail, nil
+		}
+	}
+	var fetchHook marketplace.CatalogFetchFunc
+	if s.egressClient != nil {
+		fetchHook = s.callEgressMarketFetch
 	}
 
 	marketSvc, err := marketplace.NewService(marketplace.Config{
-		GuardCheck:    guardHook,
-		SandboxStatus: sandboxHook,
-		Clock:         clk,
+		GuardCheck:     guardHook,
+		SandboxStatus:  sandboxHook,
+		DynamicSandbox: dynamicHook,
+		CatalogFetch:   fetchHook,
+		Clock:          clk,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("core: init marketplace: %w", err)
@@ -308,6 +356,11 @@ func NewServer(cfg Config) (*Server, error) {
 
 	// Restore persisted state snapshot if present.
 	if err := s.loadSnapshotIfExists(); err != nil {
+		return nil, err
+	}
+
+	// F-824: Provision 1-time 0600 setup_code.txt when uninitialized & RequireSetupCode enabled.
+	if err := s.initSetupCodeIfNeeded(cfg.DataDir); err != nil {
 		return nil, err
 	}
 
@@ -334,31 +387,37 @@ func NewServer(cfg Config) (*Server, error) {
 	s.startRevocationRefreshLoop(bgCtx, 60*time.Second)
 	s.startRetentionSweepLoop(bgCtx, time.Hour)
 
-	s.handler = s.buildHandler()
+	s.handler = s.buildPublicHandler()
+	s.internalHandler = s.buildInternalHandler()
 	return s, nil
 }
 
 // Subsystem accessors for testing & orchestration.
-func (s *Server) Audit() *audit.Service           { return s.auditSvc }
-func (s *Server) Auth() *auth.Service             { return s.authSvc }
-func (s *Server) Brain() *brain.Store             { return s.brainStore }
+func (s *Server) Audit() *audit.Service             { return s.auditSvc }
+func (s *Server) Auth() *auth.Service               { return s.authSvc }
+func (s *Server) Brain() *brain.Store               { return s.brainStore }
 func (s *Server) Marketplace() *marketplace.Service { return s.marketSvc }
-func (s *Server) Knowledge() *knowledge.Service   { return s.knowledgeSvc }
+func (s *Server) Knowledge() *knowledge.Service     { return s.knowledgeSvc }
 func (s *Server) Retention() *retention.Coordinator { return s.retentionSvc }
 func (s *Server) Notifications() *NotificationRouter { return s.notifyRouter }
-func (s *Server) Usage() *UsageMeter              { return s.usageMeter }
+func (s *Server) Usage() *UsageMeter                { return s.usageMeter }
 
-// Handler returns the root HTTP handler (REST + SSE + internal F-828 + optional SPA).
+// Handler returns the public HTTP handler (REST + SSE + optional SPA; NEVER mounts /internal/v1/* per F-828).
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// ServeHTTP satisfies http.Handler.
+// InternalHandler returns the isolated F-828 internal UDS handler (ONLY /internal/v1/* + /healthz).
+func (s *Server) InternalHandler() http.Handler {
+	return s.internalHandler
+}
+
+// ServeHTTP satisfies http.Handler for public API/SPA requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
-// ListenAndServe starts the public HTTP API/UI server on addr.
+// ListenAndServe starts the public HTTP API/UI server on addr (zero /internal/v1/* exposure).
 func (s *Server) ListenAndServe(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -378,14 +437,14 @@ func (s *Server) ListenAndServe(addr string) error {
 	return err
 }
 
-// ServeInternalUDS serves internal F-828 role endpoints on a 0600 Unix Domain Socket.
+// ServeInternalUDS serves internal F-828 role endpoints strictly on a 0600 Unix Domain Socket.
 func (s *Server) ServeInternalUDS(socketPath string) error {
 	ln, err := serviceauth.ListenUDS(socketPath)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           s.handler,
+		Handler:           s.internalHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
@@ -495,6 +554,28 @@ func (s *Server) RevokePluginAndEnforce(ctx context.Context, entry manifest.Revo
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
 
+	// F-615 MUST 6: Break secret bindings and emit urgent secret-rotation notice for revoked plugins!
+	if entry.Status == manifest.StatusRevoked && entry.ID != "" {
+		s.mu.RLock()
+		wsIDs := make([]string, 0, len(s.workspaces))
+		for id := range s.workspaces {
+			wsIDs = append(wsIDs, id)
+		}
+		s.mu.RUnlock()
+		for _, wsID := range wsIDs {
+			broken := s.marketSvc.BeginDisconnectSecretBindings(wsID, entry.ID, "")
+			if len(broken) > 0 {
+				s.marketSvc.CompleteDisconnectSecretBindings(wsID, entry.ID, "")
+				s.notifyRouter.Route(NotifyInput{
+					WorkspaceID: wsID,
+					EventKind:   "revoked_plugin_secret_rotation",
+					Title:       "회수된 플러그인의 외부 자격증명 교체가 필요해요",
+					Body:        fmt.Sprintf("플러그인 %s가 회수되어 연결된 시크릿 묶음 %d건을 끊었어요. 해당 외부 서비스 자격증명을 즉시 교체해 주세요.", entry.ID, len(broken)),
+				})
+			}
+		}
+	}
+
 	_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
 		EventKind:  "plugin_version_state_changed",
 		ActorKind:  "platform",
@@ -597,7 +678,7 @@ func (s *Server) startRetentionSweepLoop(ctx context.Context, interval time.Dura
 	}()
 }
 
-func (s *Server) buildHandler() http.Handler {
+func (s *Server) buildPublicHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	// Health check
@@ -605,21 +686,10 @@ func (s *Server) buildHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "role": "core"})
 	})
 
-	// Internal F-828 Role RPC endpoints
-	pluginCheckHandler := http.Handler(http.HandlerFunc(s.handleInternalPluginCheck))
-	auditAppendHandler := http.Handler(http.HandlerFunc(s.handleInternalAuditAppend))
-	runUpdateHandler := http.Handler(http.HandlerFunc(s.handleInternalRunUpdate))
-	sandboxAlertHandler := http.Handler(http.HandlerFunc(s.handleInternalSandboxAlert))
-	if s.id != nil {
-		pluginCheckHandler = serviceauth.RequireCaller(s.id, "plugin.check", pluginCheckHandler)
-		auditAppendHandler = serviceauth.RequireCaller(s.id, "audit.append", auditAppendHandler)
-		runUpdateHandler = serviceauth.RequireCaller(s.id, "run.update", runUpdateHandler)
-		sandboxAlertHandler = serviceauth.RequireCaller(s.id, "sandbox.alert", sandboxAlertHandler)
-	}
-	mux.Handle("/internal/v1/plugin/check", pluginCheckHandler)
-	mux.Handle("/internal/v1/audit/append", auditAppendHandler)
-	mux.Handle("/internal/v1/run/update", runUpdateHandler)
-	mux.Handle("/internal/v1/sandbox/alert", sandboxAlertHandler)
+	// F-828: Explicitly return 404 for /internal/v1/* on the public HTTP handler!
+	mux.HandleFunc("/internal/v1/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
 
 	// Public / Authenticated REST + SSE API under /api/v1/
 	mux.HandleFunc("/api/v1/", s.handleAPIv1)
@@ -628,6 +698,35 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("/", s.handleSPAFallback)
 
 	return s.securityMiddleware(mux)
+}
+
+func (s *Server) buildInternalHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "role": "core", "surface": "internal_uds"})
+	})
+
+	// Internal F-828 Role RPC endpoints (STRICTLY on 0600 UDS, never on public TCP!)
+	pluginCheckHandler := http.Handler(http.HandlerFunc(s.handleInternalPluginCheck))
+	auditAppendHandler := http.Handler(http.HandlerFunc(s.handleInternalAuditAppend))
+	runUpdateHandler := http.Handler(http.HandlerFunc(s.handleInternalRunUpdate))
+	sandboxAlertHandler := http.Handler(http.HandlerFunc(s.handleInternalSandboxAlert))
+	usageRecordHandler := http.Handler(http.HandlerFunc(s.handleInternalUsageRecord))
+	if s.id != nil {
+		pluginCheckHandler = serviceauth.RequireCaller(s.id, "plugin.check", pluginCheckHandler)
+		auditAppendHandler = serviceauth.RequireCaller(s.id, "audit.append", auditAppendHandler)
+		runUpdateHandler = serviceauth.RequireCaller(s.id, "run.update", runUpdateHandler)
+		sandboxAlertHandler = serviceauth.RequireCaller(s.id, "sandbox.alert", sandboxAlertHandler)
+		usageRecordHandler = serviceauth.RequireCaller(s.id, "usage.record", usageRecordHandler)
+	}
+	mux.Handle("/internal/v1/plugin/check", pluginCheckHandler)
+	mux.Handle("/internal/v1/audit/append", auditAppendHandler)
+	mux.Handle("/internal/v1/run/update", runUpdateHandler)
+	mux.Handle("/internal/v1/sandbox/alert", sandboxAlertHandler)
+	mux.Handle("/internal/v1/usage/record", usageRecordHandler)
+
+	return mux
 }
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
@@ -641,6 +740,23 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+
+		// 2b. F-804 / ADR-009 #4 CSRF defense on cookie-authenticated mutations.
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") && !strings.HasPrefix(r.URL.Path, "/api/v1/webhooks/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			if _, cookieErr := r.Cookie(auth.SessionCookieName); cookieErr == nil && r.Header.Get("Authorization") == "" {
+				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+					writeError(w, http.StatusForbidden, "csrf_rejected", "교차 사이트 요청이 차단되었어요.")
+					return
+				}
+				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && r.Host != "" {
+					if !strings.HasSuffix(origin, "://"+r.Host) {
+						writeError(w, http.StatusForbidden, "csrf_rejected", "허용되지 않은 Origin 요청이에요.")
+						return
+					}
+				}
+			}
+		}
 
 		// 3. Request body size limit (50 MiB for knowledge upload, 1 MiB for webhooks, 2 MiB otherwise)
 		if r.Body != nil && r.URL.Path != "/api/v1/events/stream" {

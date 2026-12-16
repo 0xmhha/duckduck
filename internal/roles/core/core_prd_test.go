@@ -321,10 +321,17 @@ func TestPRD_F819_SinglePathDelete_PostRestartLedgerPrune_And_WorkspaceCryptoShr
 		t.Fatalf("F-552 violated: DELETE /knowledge/%s did not trigger sandboxd /cleanup scope=data_item", docDTO.ID)
 	}
 
-	// Add connection + synced doc + derived memory -> delete connection cascades OD-71 synced docs + OD-52 default memories + F-552 connection!
+	// Add connection (with F-813 MFA + F-805 bound reauth) + synced doc + derived memory -> delete connection cascades OD-71 + OD-52 + F-552!
+	mfaSecret := enableMFAForClient(t, cli, clk())
+	now = now.Add(35 * time.Second)
+	connReauth := issueBoundReauth(t, cli, "StrongPass!2026", mfaSecret, clk(), "connection_add", "")
 	rec = cli.do(http.MethodPost, "/api/v1/connections", map[string]any{
 		"service_name": "Slack", "host": "slack.com", "scope": "read", "secret_value": "xoxb-secret",
+		"preview_ack": true, "reauth_token": connReauth,
 	}, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add connection failed (%d): %s", rec.Code, rec.Body.String())
+	}
 	var connDTO struct {
 		ID string `json:"id"`
 	}
@@ -348,7 +355,7 @@ func TestPRD_F819_SinglePathDelete_PostRestartLedgerPrune_And_WorkspaceCryptoShr
 	if rec := cli.do(http.MethodGet, "/api/v1/security/sandbox/records", nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "sbx-1") {
 		t.Fatalf("GET /security/sandbox/records failed (%d): %s", rec.Code, rec.Body.String())
 	}
-	alertClient := serviceauth.NewInProcessClient(kb.IdentityFor(serviceauth.RoleSandboxd), serviceauth.RoleCore, "http://core.local", prdHandlerRT{handler: srv.Handler()}, 5*time.Second)
+	alertClient := serviceauth.NewInProcessClient(kb.IdentityFor(serviceauth.RoleSandboxd), serviceauth.RoleCore, "http://core.local", prdHandlerRT{handler: srv.InternalHandler()}, 5*time.Second)
 	var alertResp rpc.SandboxAlertResp
 	if err := alertClient.PostJSON(context.Background(), "/internal/v1/sandbox/alert", "sandbox.alert", rpc.SandboxAlertReq{
 		WorkspaceID: wsID, EventKind: "sandbox_dangerous_behavior_killed", Title: "위험 차단", Body: "테스트 알림",
@@ -364,17 +371,8 @@ func TestPRD_F819_SinglePathDelete_PostRestartLedgerPrune_And_WorkspaceCryptoShr
 		t.Fatalf("expected 403 deleting workspace without reauth, got %d", rec.Code)
 	}
 	getReauth := func() string {
-		r := cli.do(http.MethodPost, "/api/v1/auth/reauth", map[string]any{
-			"password": "StrongPass!2026", "bound_kind": "workspace_delete", "target_id": wsID,
-		}, nil)
-		if r.Code != http.StatusOK {
-			t.Fatalf("reauth failed (%d): %s", r.Code, r.Body.String())
-		}
-		var out struct {
-			ReauthToken string `json:"reauth_token"`
-		}
-		decodeBody(t, r, &out)
-		return out.ReauthToken
+		now = now.Add(35 * time.Second)
+		return issueBoundReauth(t, cli, "StrongPass!2026", mfaSecret, clk(), "workspace_delete", wsID)
 	}
 
 	tok1 := getReauth()

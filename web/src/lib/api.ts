@@ -16,35 +16,80 @@ import type {
   ChatMessage,
   CompareBatch,
   Connection,
+  ConnectionDeleteResult,
+  ConnectionTestResult,
   CreateModelProviderInput,
   CustomMarket,
   GuardEvent,
+  InviteInfo,
+  InviteRecord,
   KnowledgeDoc,
   MarketPlugin,
+  MarketSettings,
   MemoryItem,
   ModelProvider,
   ModelProviderTestResult,
   Notification,
   PreviewRunResponse,
+  RatingEligibility,
   Run,
   RuntimeBlock,
+  SandboxStatus,
+  SessionInfo,
+  SetupResponse,
+  UninstallImpact,
+  UninstallPluginResult,
+  UsageLimits,
+  UsageSummary,
+  User,
   UserSettings,
+  Workspace,
+  WorkspaceMember,
+  WorkspaceSummary,
 } from "./types";
 
 const API_BASE = "/api/v1";
+
+// Active workspace context attached via X-Workspace-ID header & SSE query param (F-806)
+let activeWorkspaceId: string | null = null;
+
+export function setActiveWorkspaceId(workspaceId: string | null): void {
+  activeWorkspaceId = workspaceId && workspaceId.trim() ? workspaceId.trim() : null;
+}
+
+export function getActiveWorkspaceId(): string | null {
+  return activeWorkspaceId;
+}
 
 export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly reason?: string;
+  public readonly data?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string, reason?: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    reason?: string,
+    data?: Record<string, unknown>
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.reason = reason;
+    this.data = data;
   }
+}
+
+export function isMfaRequiredError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  return (
+    err.code === "mfa_required" ||
+    err.data?.error === "mfa_required" ||
+    err.data?.mfa_required === true
+  );
 }
 
 export class ReauthRequiredError extends ApiError {
@@ -90,7 +135,20 @@ async function tryRefreshAccessToken(): Promise<boolean> {
   return inFlightRefresh;
 }
 
-const NO_REFRESH_PATHS = new Set(["/auth/login", "/auth/setup", "/setup", "/auth/refresh"]);
+const NO_REFRESH_PATHS = new Set([
+  "/auth/login",
+  "/auth/signup",
+  "/auth/setup",
+  "/setup",
+  "/setup/sandbox-recheck",
+  "/auth/refresh",
+]);
+
+function shouldSkipRefresh(path: string): boolean {
+  if (NO_REFRESH_PATHS.has(path)) return true;
+  if (path.startsWith("/auth/invites/")) return true;
+  return false;
+}
 
 async function request<T>(
   path: string,
@@ -98,6 +156,7 @@ async function request<T>(
     method?: string;
     body?: unknown;
     reauthToken?: string;
+    workspaceId?: string | null;
     _retriedAfterRefresh?: boolean;
   }
 ): Promise<T> {
@@ -109,6 +168,10 @@ async function request<T>(
   }
   if (options?.reauthToken) {
     headers["X-Reauth-Token"] = options.reauthToken;
+  }
+  const resolvedWsId = options?.workspaceId !== undefined ? options.workspaceId : activeWorkspaceId;
+  if (resolvedWsId) {
+    headers["X-Workspace-ID"] = resolvedWsId;
   }
 
   let res: Response;
@@ -124,7 +187,7 @@ async function request<T>(
   }
 
   // P0-7: Automatic 15m access token refresh on 401
-  if (res.status === 401 && !options?._retriedAfterRefresh && !NO_REFRESH_PATHS.has(path)) {
+  if (res.status === 401 && !options?._retriedAfterRefresh && !shouldSkipRefresh(path)) {
     const refreshed = await tryRefreshAccessToken();
     if (refreshed) {
       return request<T>(path, { ...options, _retriedAfterRefresh: true });
@@ -149,7 +212,7 @@ async function request<T>(
     if (res.status === 403 && code === "reauth_required") {
       throw new ReauthRequiredError(reason || "보호를 줄이는 변경에는 본인 재확인이 필요해요.");
     }
-    throw new ApiError(res.status, code, reason || `요청 처리에 실패했어요 (${res.status})`, reason);
+    throw new ApiError(res.status, code, reason || `요청 처리에 실패했어요 (${res.status})`, reason, obj);
   }
 
   if (res.status === 204) {
@@ -202,13 +265,130 @@ export const api = {
     display_name: string;
     workspace_name: string;
     preview_ack: true;
+    setup_code?: string;
+    official_market_enabled?: boolean;
+    official_mirror_url?: string;
+    signup_mode?: string;
     model_provider?: CreateModelProviderInput;
-  }): Promise<BootstrapResponse> {
-    return request<BootstrapResponse>("/setup", { method: "POST", body: input });
+  }): Promise<SetupResponse> {
+    return request<SetupResponse>("/setup", { method: "POST", body: input });
   },
 
-  login(input: { email: string; password: string }): Promise<Record<string, unknown>> {
+  setupSandboxRecheck(): Promise<SandboxStatus> {
+    return request<SandboxStatus>("/setup/sandbox-recheck", { method: "POST" });
+  },
+
+  // Invites, Signup & Account Profile (F-801)
+  createInvite(input?: { invited_email?: string }): Promise<{
+    id: string;
+    invite_token: string;
+    invite_url: string;
+    invited_email?: string;
+    expires_at: string;
+  }> {
+    return request("/admin/invites", { method: "POST", body: input ?? {} });
+  },
+
+  async listInvites(): Promise<InviteRecord[]> {
+    const raw = await request<InviteRecord[] | { invites?: InviteRecord[] }>("/admin/invites");
+    return Array.isArray(raw) ? raw : raw.invites ?? [];
+  },
+
+  revokeInvite(id: string): Promise<{ revoked: boolean }> {
+    return request(`/admin/invites/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+
+  getInvite(token: string): Promise<InviteInfo> {
+    return request<InviteInfo>(`/auth/invites/${encodeURIComponent(token)}`);
+  },
+
+  signup(input: {
+    invite_token: string;
+    email: string;
+    password: string;
+    display_name: string;
+    preview_ack: true;
+  }): Promise<{
+    user: User;
+    workspace: Workspace;
+    access_token?: string;
+    refresh_token?: string;
+    recovery_codes: string[];
+  }> {
+    return request("/auth/signup", { method: "POST", body: input });
+  },
+
+  getProfile(): Promise<User> {
+    return request<User>("/account/profile");
+  },
+
+  updateProfile(input: {
+    display_name?: string;
+    phone?: string;
+    language?: string;
+    timezone?: string;
+  }): Promise<User> {
+    return request<User>("/account/profile", { method: "PATCH", body: input });
+  },
+
+  changeEmail(input: { new_email: string; reauth_token: string }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/account/email", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  changePassword(input: { current_password: string; new_password: string }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/account/password", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  ackPreview(): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/auth/preview-ack", {
+      method: "POST",
+      body: { accepted: true },
+    });
+  },
+
+  // Login, MFA & Reauth (F-803, F-805)
+  login(input: {
+    email: string;
+    password: string;
+    totp_code?: string;
+    recovery_code?: string;
+    device_label?: string;
+  }): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>("/auth/login", { method: "POST", body: input });
+  },
+
+  enrollMfa(): Promise<{ secret: string; otpauth_uri: string }> {
+    return request<{ secret: string; otpauth_uri: string }>("/auth/mfa/enroll", { method: "POST" });
+  },
+
+  verifyMfa(totpCode: string): Promise<{ mfa_enabled: true; recovery_codes: string[] }> {
+    return request<{ mfa_enabled: true; recovery_codes: string[] }>("/auth/mfa/verify", {
+      method: "POST",
+      body: { totp_code: totpCode },
+    });
+  },
+
+  disableMfa(reauthToken: string): Promise<{ mfa_enabled: false; paused_connections: number }> {
+    return request<{ mfa_enabled: false; paused_connections: number }>("/auth/mfa/disable", {
+      method: "POST",
+      body: { reauth_token: reauthToken },
+      reauthToken,
+    });
+  },
+
+  regenerateRecoveryCodes(reauthToken: string): Promise<{ recovery_codes: string[] }> {
+    return request<{ recovery_codes: string[] }>("/auth/mfa/recovery-codes", {
+      method: "POST",
+      body: { reauth_token: reauthToken },
+      reauthToken,
+    });
   },
 
   logout(): Promise<Record<string, unknown>> {
@@ -222,14 +402,102 @@ export const api = {
   reauth(
     password: string,
     boundKind?: string,
-    targetId?: string
+    targetId?: string,
+    totpCode?: string,
+    paramsDigest?: string
   ): Promise<{ reauth_token: string; expires_at: string }> {
     const body: Record<string, unknown> = { password };
+    if (totpCode) body.totp_code = totpCode;
     if (boundKind) body.bound_kind = boundKind;
     if (targetId) body.target_id = targetId;
+    if (paramsDigest) body.params_digest = paramsDigest;
     return request<{ reauth_token: string; expires_at: string }>("/auth/reauth", {
       method: "POST",
       body,
+    });
+  },
+
+  // Active Sessions (F-804)
+  async listSessions(): Promise<SessionInfo[]> {
+    const raw = await request<SessionInfo[] | { sessions?: SessionInfo[] }>("/auth/sessions");
+    return Array.isArray(raw) ? raw : raw.sessions ?? [];
+  },
+
+  revokeSession(id: string): Promise<{ revoked: boolean; is_current: boolean }> {
+    return request<{ revoked: boolean; is_current: boolean }>(
+      `/auth/sessions/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  revokeAllSessions(): Promise<{ revoked_all: boolean }> {
+    return request<{ revoked_all: boolean }>("/auth/sessions/revoke-all", { method: "POST" });
+  },
+
+  // Workspaces & Members (F-806, F-808)
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    const raw = await request<WorkspaceSummary[] | { workspaces?: WorkspaceSummary[] }>("/workspaces");
+    return Array.isArray(raw) ? raw : raw.workspaces ?? [];
+  },
+
+  createWorkspace(input: { name: string; kind: "personal" | "team" }): Promise<Workspace> {
+    return request<Workspace>("/workspaces", { method: "POST", body: input });
+  },
+
+  async listWorkspaceMembers(workspaceId: string): Promise<WorkspaceMember[]> {
+    const raw = await request<WorkspaceMember[] | { members?: WorkspaceMember[] }>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/members`
+    );
+    return Array.isArray(raw) ? raw : raw.members ?? [];
+  },
+
+  upsertWorkspaceMember(
+    workspaceId: string,
+    input: { account_id?: string; email?: string; role: string; reauth_token?: string }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/members`,
+      {
+        method: "POST",
+        body: input,
+        reauthToken: input.reauth_token,
+      }
+    );
+  },
+
+  removeWorkspaceMember(workspaceId: string, accountId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(accountId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  transferWorkspaceOwnership(
+    workspaceId: string,
+    input: { target_account_id: string; reauth_token: string }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/transfer-ownership`,
+      {
+        method: "POST",
+        body: input,
+        reauthToken: input.reauth_token,
+      }
+    );
+  },
+
+  // Usage & Workspace Limits (F-822)
+  getUsage(): Promise<UsageSummary> {
+    return request<UsageSummary>("/usage");
+  },
+
+  updateUsageLimits(input: {
+    scope?: "workspace" | "default";
+    limits: UsageLimits;
+  }): Promise<UsageSummary> {
+    return request<UsageSummary>("/usage/limits", {
+      method: "PUT",
+      body: input,
     });
   },
 
@@ -525,16 +793,48 @@ export const api = {
     });
   },
 
-  async getMarketplace(): Promise<{ plugins: MarketPlugin[]; custom_markets: CustomMarket[] }> {
-    const raw = await request<MarketPlugin[] | { plugins?: MarketPlugin[]; marketplace?: MarketPlugin[]; custom_markets?: CustomMarket[] }>(
-      "/marketplace"
-    );
+  async getMarketplace(params?: {
+    q?: string;
+    slot?: string;
+    kind?: string;
+    market?: string;
+    no_network?: boolean;
+    no_payment?: boolean;
+    no_external_operator?: boolean;
+    min_ratings?: number;
+    sort?: string;
+    include_deprecated?: boolean;
+  }): Promise<{ plugins: MarketPlugin[]; custom_markets: CustomMarket[]; market_settings?: MarketSettings }> {
+    const qs = new URLSearchParams();
+    if (params) {
+      if (params.q) qs.set("q", params.q);
+      if (params.slot) qs.set("slot", params.slot);
+      if (params.kind) qs.set("kind", params.kind);
+      if (params.market) qs.set("market", params.market);
+      if (params.no_network) qs.set("no_network", "true");
+      if (params.no_payment) qs.set("no_payment", "true");
+      if (params.no_external_operator) qs.set("no_external_operator", "true");
+      if (params.min_ratings) qs.set("min_ratings", String(params.min_ratings));
+      if (params.sort) qs.set("sort", params.sort);
+      if (params.include_deprecated) qs.set("include_deprecated", "true");
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const raw = await request<
+      | MarketPlugin[]
+      | {
+          plugins?: MarketPlugin[];
+          marketplace?: MarketPlugin[];
+          custom_markets?: CustomMarket[];
+          market_settings?: MarketSettings;
+        }
+    >(`/marketplace${suffix}`);
     if (Array.isArray(raw)) {
       return { plugins: raw, custom_markets: [] };
     }
     return {
       plugins: raw.plugins ?? raw.marketplace ?? [],
       custom_markets: raw.custom_markets ?? [],
+      market_settings: raw.market_settings,
     };
   },
 
@@ -542,6 +842,7 @@ export const api = {
     name: string;
     url: string;
     public_key_hex: string;
+    fingerprint_hex: string;
     reauth_token: string;
   }): Promise<CustomMarket> {
     return request<CustomMarket>("/marketplace/custom", {
@@ -551,6 +852,13 @@ export const api = {
     });
   },
 
+  syncCustomMarket(name: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/marketplace/custom/${encodeURIComponent(name)}/sync`,
+      { method: "POST" }
+    );
+  },
+
   removeCustomMarket(nameOrId: string, reauthToken: string): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/marketplace/custom/${encodeURIComponent(nameOrId)}`, {
       method: "DELETE",
@@ -558,24 +866,121 @@ export const api = {
     });
   },
 
-  installPlugin(input: { plugin_id: string; agent_id: string; consented: true }): Promise<Record<string, unknown>> {
+  getMarketSettings(): Promise<MarketSettings> {
+    return request<MarketSettings>("/marketplace/settings");
+  },
+
+  updateMarketSettings(input: {
+    official_market_enabled?: boolean;
+    official_mirror_url?: string;
+    official_recall_enabled?: boolean;
+    reauth_token?: string;
+  }): Promise<MarketSettings> {
+    return request<MarketSettings>("/marketplace/settings", {
+      method: "PATCH",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  installPlugin(input: {
+    plugin_id: string;
+    market_name?: string;
+    version?: string;
+    agent_id?: string;
+    consented?: boolean;
+    granted_optional_perms?: string[];
+    granted_connection_scopes?: Record<string, string[]> | string[];
+    permission_summary_digest?: string;
+  }): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>("/marketplace/install", {
       method: "POST",
       body: input,
     });
   },
 
-  uninstallPlugin(input: { plugin_id: string }): Promise<Record<string, unknown>> {
-    return request<Record<string, unknown>>("/marketplace/uninstall", {
+  getUninstallImpact(pluginId: string, marketName?: string): Promise<UninstallImpact> {
+    const qs = new URLSearchParams({ plugin_id: pluginId });
+    if (marketName) qs.set("market_name", marketName);
+    return request<UninstallImpact>(`/marketplace/uninstall-impact?${qs.toString()}`);
+  },
+
+  uninstallPlugin(input: {
+    plugin_id: string;
+    market_name?: string;
+    active_run_mode?: "after_finish" | "stop_now" | string;
+    keep_storage?: boolean;
+  }): Promise<UninstallPluginResult> {
+    return request<UninstallPluginResult>("/marketplace/uninstall", {
       method: "POST",
       body: input,
     });
   },
 
-  ratePlugin(input: { plugin_id: string; score: number; review: string }): Promise<Record<string, unknown>> {
+  savePluginConsent(input: {
+    agent_id: string;
+    plugin_id: string;
+    market_name?: string;
+    version?: string;
+    granted_optional_perms: string[];
+    granted_connection_scopes?: Record<string, string[]> | string[];
+    permission_summary_digest?: string;
+    reauth_token?: string;
+  }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/consents", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  revokePluginConsent(agentId: string, pluginId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/marketplace/consents/${encodeURIComponent(agentId)}/${encodeURIComponent(pluginId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  updatePlugin(input: {
+    plugin_id: string;
+    market_name?: string;
+    target_version: string;
+    agent_ids?: string[];
+    defer?: boolean;
+    permission_summary_digest?: string;
+    reauth_token?: string;
+  }): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>("/marketplace/update", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  getRatingEligibility(pluginId: string): Promise<RatingEligibility> {
+    return request<RatingEligibility>(
+      `/marketplace/rate/eligibility?plugin_id=${encodeURIComponent(pluginId)}`
+    );
+  },
+
+  ratePlugin(input: {
+    plugin_id: string;
+    market_name?: string;
+    version?: string;
+    score: number;
+    review: string;
+  }): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>("/marketplace/rate", {
       method: "POST",
       body: input,
+    });
+  },
+
+  deletePluginRating(pluginId: string, version?: string): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams({ plugin_id: pluginId });
+    if (version) qs.set("version", version);
+    return request<Record<string, unknown>>(`/marketplace/rate?${qs.toString()}`, {
+      method: "DELETE",
     });
   },
 
@@ -644,14 +1049,41 @@ export const api = {
   addConnection(input: {
     service_name: string;
     host: string;
-    scope: string;
+    auth_method?: "api_key" | "delegated_auth";
+    scope?: string;
+    selected_scopes?: string[];
     secret_value: string;
+    test_url?: string;
+    preview_ack?: boolean;
+    reauth_token?: string;
   }): Promise<Connection> {
-    return request<Connection>("/connections", { method: "POST", body: input });
+    return request<Connection>("/connections", {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
   },
 
-  deleteConnection(connectionId: string, deleteMemories: boolean): Promise<Record<string, unknown>> {
-    return request<Record<string, unknown>>(
+  testConnection(connectionId: string): Promise<ConnectionTestResult> {
+    return request<ConnectionTestResult>(
+      `/connections/${encodeURIComponent(connectionId)}/test`,
+      { method: "POST" }
+    );
+  },
+
+  updateConnection(
+    connectionId: string,
+    input: { selected_scopes?: string[]; resume?: boolean; reauth_token?: string }
+  ): Promise<Connection> {
+    return request<Connection>(`/connections/${encodeURIComponent(connectionId)}`, {
+      method: "PATCH",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  deleteConnection(connectionId: string, deleteMemories: boolean): Promise<ConnectionDeleteResult> {
+    return request<ConnectionDeleteResult>(
       `/connections/${encodeURIComponent(connectionId)}?delete_memories=${deleteMemories ? "true" : "false"}`,
       { method: "DELETE" }
     );
@@ -715,12 +1147,19 @@ export const api = {
     });
   },
 
-  subscribeEvents(onEvent: (eventType: string, data: Record<string, unknown>) => void): () => void {
+  subscribeEvents(
+    onEvent: (eventType: string, data: Record<string, unknown>) => void,
+    workspaceId?: string | null
+  ): () => void {
     if (typeof window === "undefined" || typeof EventSource === "undefined") {
       return () => undefined;
     }
 
-    const source = new EventSource(`${API_BASE}/events/stream`, { withCredentials: true });
+    const wsId = workspaceId !== undefined ? workspaceId : activeWorkspaceId;
+    const streamUrl = wsId
+      ? `${API_BASE}/events/stream?workspace_id=${encodeURIComponent(wsId)}`
+      : `${API_BASE}/events/stream`;
+    const source = new EventSource(streamUrl, { withCredentials: true });
     const parseAndEmit = (type: string) => (ev: MessageEvent) => {
       try {
         const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;

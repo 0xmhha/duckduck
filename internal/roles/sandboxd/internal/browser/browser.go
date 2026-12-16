@@ -38,28 +38,35 @@ var BlockedURLSchemes = []string{
 }
 
 var (
-	ErrRequestBlocked     = errors.New("ERR_BROWSER_REQUEST_BLOCKED")
-	ErrMethodForbidden    = errors.New("ERR_BROWSER_METHOD_FORBIDDEN")
-	ErrSchemeForbidden    = errors.New("ERR_BROWSER_SCHEME_FORBIDDEN")
-	ErrDownloadForbidden  = errors.New("ERR_BROWSER_DOWNLOAD_FORBIDDEN")
-	ErrInvalidBrowserSpec = errors.New("ERR_BROWSER_SPEC_INVALID")
+	ErrRequestBlocked       = errors.New("ERR_BROWSER_REQUEST_BLOCKED")
+	ErrMethodForbidden      = errors.New("ERR_BROWSER_METHOD_FORBIDDEN")
+	ErrSchemeForbidden      = errors.New("ERR_BROWSER_SCHEME_FORBIDDEN")
+	ErrDownloadForbidden    = errors.New("ERR_BROWSER_DOWNLOAD_FORBIDDEN")
+	ErrInvalidBrowserSpec   = errors.New("ERR_BROWSER_SPEC_INVALID")
+	ErrBrowserUnavailable   = errors.New("ERR_BROWSER_UNAVAILABLE")
+	ErrBrowserCrashed       = errors.New("ERR_BROWSER_CRASHED")
+	ErrBrowserTLSError      = errors.New("ERR_BROWSER_TLS_ERROR")
+	ErrWebDriverSpoofed     = errors.New("ERR_BROWSER_WEBDRIVER_SPOOFED")
 )
 
 // LaunchSpec captures the immutable F-521 configuration passed over stdin to the in-sandbox browser controller.
 type LaunchSpec struct {
-	TargetURL         string   `json:"target_url"`
-	Allowlist         []string `json:"allowlist"`
-	AllowedMethods    []string `json:"allowed_methods"`
-	ProxyURL          string   `json:"proxy_url"`
-	UserDataDir       string   `json:"user_data_dir"`       // ephemeral tmpfs dir inside sandbox
-	ControlBindHost   string   `json:"control_bind_host"`   // MUST be 127.0.0.1 (never 0.0.0.0)
-	Locale            string   `json:"locale"`              // workspace D-03 locale (default ko-KR)
-	Timezone          string   `json:"timezone"`            // workspace D-03 timezone (default UTC)
-	DisabledFeatures  []string `json:"disabled_features"`   // all 11 mandatory disabled features
-	HonestWebDriver   bool     `json:"honest_webdriver"`    // MUST be true (OD-47/SR-67)
-	IgnoreCertErrors  bool     `json:"ignore_cert_errors"`  // MUST be false (SR-27)
-	AllowDownloads    bool     `json:"allow_downloads"`     // MUST be false (F-520/F-521)
-	TimeoutSec        int      `json:"timeout_sec"`
+	TargetURL               string   `json:"target_url"`
+	Allowlist               []string `json:"allowlist"`
+	AllowedMethods          []string `json:"allowed_methods"`
+	ProxyURL                string   `json:"proxy_url"`
+	UserDataDir             string   `json:"user_data_dir"`             // ephemeral tmpfs dir inside sandbox
+	ControlBindHost         string   `json:"control_bind_host"`         // MUST be 127.0.0.1 (never 0.0.0.0)
+	UsePipeCDP              bool     `json:"use_pipe_cdp,omitempty"`    // true => --remote-debugging-pipe (zero listening TCP ports)
+	LiveBrowser             bool     `json:"live_browser,omitempty"`    // true => MUST launch real headless Chromium via CDP
+	InsideHardenedContainer bool     `json:"inside_hardened_container,omitempty"`
+	Locale                  string   `json:"locale"`                    // workspace D-03 locale (default ko-KR)
+	Timezone                string   `json:"timezone"`                  // workspace D-03 timezone (default UTC)
+	DisabledFeatures        []string `json:"disabled_features"`         // all 11 mandatory disabled features
+	HonestWebDriver         bool     `json:"honest_webdriver"`          // MUST be true (OD-47/SR-67)
+	IgnoreCertErrors        bool     `json:"ignore_cert_errors"`        // MUST be false (SR-27)
+	AllowDownloads          bool     `json:"allow_downloads"`           // MUST be false (F-520/F-521)
+	TimeoutSec              int      `json:"timeout_sec"`
 }
 
 // BuildLaunchSpec constructs a strictly hardened F-521 browser LaunchSpec for a single web_read sandbox.
@@ -83,6 +90,7 @@ func BuildLaunchSpec(targetURL string, allowlist []string, proxyURL, locale, tim
 		ProxyURL:         strings.TrimSpace(proxyURL),
 		UserDataDir:      "/tmp/dd-browser-profile",
 		ControlBindHost:  "127.0.0.1",
+		UsePipeCDP:       true,
 		Locale:           strings.TrimSpace(locale),
 		Timezone:         strings.TrimSpace(timezone),
 		DisabledFeatures: slices.Clone(MandatoryDisabledFeatures),
@@ -121,15 +129,22 @@ func ValidateLaunchSpec(spec LaunchSpec) error {
 
 // ChromiumFlags returns the hardened headless Chromium CLI flags corresponding to spec.
 // Never includes --ignore-certificate-errors, --disable-blink-features=AutomationControlled,
-// --no-sandbox with privileged escalation, or 0.0.0.0 remote debugging bind.
+// --load-extension, --user-agent spoofing, or 0.0.0.0 remote debugging bind.
 func ChromiumFlags(spec LaunchSpec) []string {
 	flags := []string{
 		"--headless=new",
+		"--enable-automation",
 		"--user-data-dir=" + spec.UserDataDir,
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=0",
+		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--disable-software-rasterizer",
 		"--disable-extensions",
 		"--disable-background-networking",
+		"--disable-background-timer-throttling",
+		"--disable-client-side-phishing-detection",
+		"--disable-component-extensions-with-background-pages",
+		"--disable-crash-reporter",
+		"--disable-breakpad",
 		"--disable-sync",
 		"--disable-translate",
 		"--disable-default-apps",
@@ -141,12 +156,53 @@ func ChromiumFlags(spec LaunchSpec) []string {
 		"--deny-permission-prompts",
 		"--mute-audio",
 		"--no-first-run",
+		"--no-default-browser-check",
+		"--password-store=basic",
+		"--use-mock-keychain",
 		"--lang=" + spec.Locale,
 	}
+	if spec.UsePipeCDP {
+		// FD 3/4 anonymous pipe control channel: zero listening TCP ports even inside container netns (AC-521-1).
+		flags = append(flags, "--remote-debugging-pipe")
+	} else {
+		flags = append(flags,
+			"--remote-debugging-address=127.0.0.1",
+			"--remote-debugging-port=0",
+		)
+	}
+	if spec.InsideHardenedContainer {
+		// Inside F-503 (--cap-drop=ALL, --security-opt=no-new-privileges, --user=65534:65534)
+		// outer container isolation, inner Chromium userns clone is unavailable without privilege escalation.
+		flags = append(flags, "--no-sandbox")
+	}
 	if spec.ProxyURL != "" {
-		flags = append(flags, "--proxy-server="+spec.ProxyURL)
+		flags = append(flags,
+			"--proxy-server="+spec.ProxyURL,
+			"--proxy-bypass-list=<-loopback>",
+		)
 	}
 	return flags
+}
+
+// ValidateChromiumFlags enforces F-521 MUST NOT invariants over resolved browser CLI flags.
+func ValidateChromiumFlags(flags []string) error {
+	forbidden := []string{
+		"--ignore-certificate-errors",
+		"--allow-insecure-localhost",
+		"automationcontrolled",
+		"--load-extension",
+		"--user-agent",
+		"0.0.0.0",
+	}
+	for _, f := range flags {
+		low := strings.ToLower(strings.TrimSpace(f))
+		for _, bad := range forbidden {
+			if strings.Contains(low, bad) {
+				return fmt.Errorf("%w: forbidden browser flag %q", ErrInvalidBrowserSpec, f)
+			}
+		}
+	}
+	return nil
 }
 
 // InterceptRequest enforces F-521 in-browser request interception ("요청 확인") on EVERY navigation

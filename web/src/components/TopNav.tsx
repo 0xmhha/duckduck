@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { BellIcon, DuckIcon, MoonIcon, ShieldIcon, SunIcon } from "./Icons";
+import { useEffect, useState, type FormEvent } from "react";
+import { BellIcon, DuckIcon, MoonIcon, PlusIcon, ShieldIcon, SunIcon } from "./Icons";
 import { formatSandboxMode } from "../lib/format";
-import type { SandboxStatus, ThemeMode, User, Workspace } from "../lib/types";
+import type { SandboxStatus, ThemeMode, User, Workspace, WorkspaceSummary } from "../lib/types";
 
 export type TopTab = "home" | "activity" | "approvals" | "market" | "security" | "settings";
 
@@ -18,6 +19,24 @@ export interface TopNavProps {
   sandboxStatus: SandboxStatus;
   user?: User;
   workspace?: Workspace;
+  workspaces?: WorkspaceSummary[];
+  onSwitchWorkspace?: (workspaceId: string) => Promise<void> | void;
+  onCreateWorkspace?: (input: { name: string; kind: "personal" | "team" }) => Promise<void>;
+}
+
+function formatRoleKo(role?: string): string {
+  switch ((role || "").toLowerCase()) {
+    case "owner":
+      return "소유자";
+    case "admin":
+      return "관리자";
+    case "member":
+      return "구성원";
+    case "viewer":
+      return "보기 전용";
+    default:
+      return role || "";
+  }
 }
 
 export function TopNav({
@@ -33,8 +52,61 @@ export function TopNav({
   sandboxStatus,
   user,
   workspace,
+  workspaces = [],
+  onSwitchWorkspace,
+  onCreateWorkspace,
 }: TopNavProps) {
+  const [createOpen, setCreateOpen] = useState(false);
+  const [wsName, setWsName] = useState("");
+  const [wsKind, setWsKind] = useState<"personal" | "team">("team");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
   const sandbox = formatSandboxMode(sandboxStatus.mode);
+
+  const workspaceOptions: WorkspaceSummary[] =
+    workspaces.length > 0
+      ? workspaces
+      : workspace
+        ? [
+            {
+              id: workspace.id,
+              name: workspace.name,
+              kind: workspace.kind ?? "personal",
+              role: workspace.role ?? user?.role ?? "owner",
+              status: workspace.status,
+            },
+          ]
+        : [];
+
+  useEffect(() => {
+    if (!createOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !creating) {
+        e.preventDefault();
+        setCreateOpen(false);
+        setCreateError(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [createOpen, creating]);
+
+  async function handleCreateSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!onCreateWorkspace || !wsName.trim()) return;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      await onCreateWorkspace({ name: wsName.trim(), kind: wsKind });
+      setWsName("");
+      setCreateOpen(false);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : "새 작업 공간을 만들지 못했어요.");
+    } finally {
+      setCreating(false);
+    }
+  }
 
   const navItems: Array<{ id: TopTab; label: string; count?: number }> = [
     { id: "home", label: "홈" },
@@ -47,12 +119,10 @@ export function TopNav({
 
   return (
     <>
-      {/* Subtle Developer Preview & Sandbox Isolation Bar (OD-121, OD-166) */}
+      {/* Subtle Developer Preview & Sandbox Isolation Bar (OD-121, OD-166) + Workspace Switcher (F-806) */}
       <div className="dd-preview-strip" role="region" aria-label="실행 환경 안내">
         <div className="dd-preview-strip__group">
-          {previewMode && (
-            <span className="dd-pill-mini">개발자 미리보기 (Developer Preview)</span>
-          )}
+          {previewMode && <span className="dd-pill-mini">개발자 미리보기 (Developer Preview)</span>}
           <span
             className={`dd-pill-mini ${
               sandbox.variant === "success"
@@ -70,8 +140,48 @@ export function TopNav({
             <span className="dd-pill-mini dd-pill-mini--warn">오프라인 미리보기 모드 (로컬 백엔드 미연결)</span>
           )}
         </div>
+
         <div className="dd-preview-strip__group">
-          {workspace && <span>작업 공간: {workspace.name}</span>}
+          {workspaceOptions.length > 0 && (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <select
+                aria-label="작업 공간 전환"
+                className="dd-select"
+                style={{
+                  width: "auto",
+                  minHeight: 32,
+                  padding: "4px 10px",
+                  fontSize: 13,
+                }}
+                value={workspace?.id ?? workspaceOptions[0]?.id ?? ""}
+                onChange={(e) => {
+                  if (e.target.value && onSwitchWorkspace) {
+                    void onSwitchWorkspace(e.target.value);
+                  }
+                }}
+              >
+                {workspaceOptions.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name} ({ws.kind === "team" ? "팀" : "개인"}
+                    {ws.role ? ` · ${formatRoleKo(ws.role)}` : ""})
+                  </option>
+                ))}
+              </select>
+              {onCreateWorkspace && (
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--secondary"
+                  style={{ minHeight: 32, padding: "0 10px", fontSize: 12 }}
+                  onClick={() => {
+                    setCreateError(null);
+                    setCreateOpen(true);
+                  }}
+                >
+                  <PlusIcon size={13} /> + 새 공간
+                </button>
+              )}
+            </div>
+          )}
           {user && <span>{user.display_name || user.email}</span>}
         </div>
       </div>
@@ -118,9 +228,7 @@ export function TopNav({
               aria-label={`알림함, 읽지 않은 알림 ${unreadNotificationCount}건`}
             >
               <BellIcon size={18} />
-              {unreadNotificationCount > 0 && (
-                <span className="dd-nav-count">{unreadNotificationCount}</span>
-              )}
+              {unreadNotificationCount > 0 && <span className="dd-nav-count">{unreadNotificationCount}</span>}
             </button>
 
             <button
@@ -135,6 +243,75 @@ export function TopNav({
           </div>
         </div>
       </header>
+
+      {/* Quick Create Workspace Modal (F-806) */}
+      {createOpen && (
+        <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="create-ws-modal-title">
+          <div className="dd-modal dd-stack">
+            <h2 id="create-ws-modal-title" style={{ margin: 0, fontSize: 20 }}>
+              새 작업 공간 만들기
+            </h2>
+            <p className="dd-help" style={{ margin: 0 }}>
+              개인 또는 팀 단위로 에이전트, 자료, 기억, 외부 계정 연결을 완전히 분리해 관리할 수 있어요.
+            </p>
+            <form onSubmit={handleCreateSubmit} className="dd-stack">
+              <div className="dd-field">
+                <label htmlFor="topnav-new-ws-name" className="dd-label">
+                  작업 공간 이름
+                </label>
+                <input
+                  id="topnav-new-ws-name"
+                  type="text"
+                  className="dd-input"
+                  placeholder="예: 디자인 팀 공간"
+                  value={wsName}
+                  onChange={(e) => setWsName(e.target.value)}
+                  autoFocus
+                  required
+                />
+              </div>
+
+              <div className="dd-field">
+                <label htmlFor="topnav-new-ws-kind" className="dd-label">
+                  공간 종류
+                </label>
+                <select
+                  id="topnav-new-ws-kind"
+                  className="dd-select"
+                  value={wsKind}
+                  onChange={(e) => setWsKind(e.target.value as "personal" | "team")}
+                >
+                  <option value="personal">개인 작업 공간 (personal)</option>
+                  <option value="team">팀 작업 공간 (team · 구성원 초대 가능)</option>
+                </select>
+              </div>
+
+              {createError && (
+                <p role="alert" style={{ margin: 0, color: "var(--status-danger-text)", fontSize: 14, fontWeight: 600 }}>
+                  {createError}
+                </p>
+              )}
+
+              <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--secondary"
+                  onClick={() => {
+                    setCreateOpen(false);
+                    setCreateError(null);
+                  }}
+                  disabled={creating}
+                >
+                  취소
+                </button>
+                <button type="submit" className="dd-btn dd-btn--primary" disabled={creating || !wsName.trim()}>
+                  {creating ? "만드는 중..." : "작업 공간 만들기"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </>
   );
 }

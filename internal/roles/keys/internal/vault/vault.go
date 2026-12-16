@@ -31,8 +31,11 @@ const (
 	PurposeModelCaller   = "model_caller"
 	PurposeWebhookVerify = "webhook_verify"
 
-	StatusActive  = "active"
-	StatusDeleted = "deleted"
+	StatusActive   = "active"
+	StatusPaused   = "paused"
+	StatusRevoking = "revoking"
+	StatusExpired  = "expired"
+	StatusDeleted  = "deleted"
 
 	secretBodyAADPrefix = "dd-secret-body-v1"
 )
@@ -47,6 +50,7 @@ var (
 	ErrInvalidReleasePurpose = fmt.Errorf("%w: invalid release purpose", ErrSecretReleaseDenied)
 	ErrHostNotAllowed        = fmt.Errorf("%w: target host not in allowed_hosts (OD-05, QA-12)", ErrSecretReleaseDenied)
 	ErrSecretNotActive       = fmt.Errorf("%w: secret missing, wrong workspace, or not active", ErrSecretReleaseDenied)
+	ErrSecretExpired         = fmt.Errorf("%w: secret has expired", ErrSecretReleaseDenied)
 	ErrAuditFailed           = fmt.Errorf("%w: release audit failed (fail-closed, ADR-034)", ErrSecretReleaseDenied)
 	ErrDecryptFailed         = errors.New("vault: secret decryption failed")
 	ErrInsecurePath          = errors.New("vault: vault path must not reside inside PG data directory")
@@ -84,6 +88,8 @@ type secretRecord struct {
 	SecretID           string   `json:"secret_id"`
 	WorkspaceID        string   `json:"workspace_id,omitempty"`
 	Name               string   `json:"name"`
+	Kind               string   `json:"kind,omitempty"`
+	IssuerDomain       string   `json:"issuer_domain,omitempty"`
 	IsPlatformProvider bool     `json:"is_platform_provider,omitempty"`
 	AllowedHosts       []string `json:"allowed_hosts"`
 	Status             string   `json:"status"`
@@ -91,6 +97,8 @@ type secretRecord struct {
 	WrappedDEK         []byte   `json:"wrapped_dek,omitempty"`
 	KeyVersion         int      `json:"key_version"`
 	Ciphertext         []byte   `json:"ciphertext,omitempty"`
+	ExpiresAt          int64    `json:"expires_at,omitempty"`
+	LastUsedAt         int64    `json:"last_used_at,omitempty"`
 	CreatedAt          int64    `json:"created_at"`
 	UpdatedAt          int64    `json:"updated_at"`
 }
@@ -172,6 +180,10 @@ func (v *Vault) StoreSecret(caller serviceauth.Role, req rpc.StoreSecretReq) (*r
 	if strings.ContainsRune(req.WorkspaceID, '|') || strings.ContainsRune(req.WorkspaceID, '\x00') {
 		return nil, fmt.Errorf("%w: invalid workspace_id", ErrInvalidSecret)
 	}
+	nowUnix := v.nowFn().UTC().Unix()
+	if req.ExpiresAt < 0 || (req.ExpiresAt > 0 && req.ExpiresAt <= nowUnix) {
+		return nil, fmt.Errorf("%w: expires_at must be in the future", ErrInvalidSecret)
+	}
 
 	secretID := req.SecretID
 	if secretID == "" {
@@ -230,7 +242,6 @@ func (v *Vault) StoreSecret(caller serviceauth.Role, req rpc.StoreSecretReq) (*r
 		return nil, err
 	}
 
-	nowUnix := v.nowFn().UTC().Unix()
 	key := storageKey(req.WorkspaceID, secretID)
 
 	v.mu.Lock()
@@ -242,14 +253,30 @@ func (v *Vault) StoreSecret(caller serviceauth.Role, req rpc.StoreSecretReq) (*r
 		return nil, ErrSecretDeleted
 	}
 	createdAt := nowUnix
+	var lastUsedAt int64
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	issuerDomain := strings.TrimSpace(req.IssuerDomain)
+	name := req.Name
 	if prev, exists := v.records[key]; exists {
 		createdAt = prev.CreatedAt
+		lastUsedAt = prev.LastUsedAt
+		if kind == "" {
+			kind = prev.Kind
+		}
+		if issuerDomain == "" {
+			issuerDomain = prev.IssuerDomain
+		}
+		if name == "" {
+			name = prev.Name
+		}
 	}
 
 	rec := &secretRecord{
 		SecretID:           secretID,
 		WorkspaceID:        req.WorkspaceID,
-		Name:               req.Name,
+		Name:               name,
+		Kind:               kind,
+		IssuerDomain:       issuerDomain,
 		IsPlatformProvider: req.IsPlatformProvider,
 		AllowedHosts:       allowedHosts,
 		Status:             StatusActive,
@@ -257,6 +284,8 @@ func (v *Vault) StoreSecret(caller serviceauth.Role, req rpc.StoreSecretReq) (*r
 		WrappedDEK:         wrappedDEK,
 		KeyVersion:         keyVersion,
 		Ciphertext:         ciphertext,
+		ExpiresAt:          req.ExpiresAt,
+		LastUsedAt:         lastUsedAt,
 		CreatedAt:          createdAt,
 		UpdatedAt:          nowUnix,
 	}
@@ -270,11 +299,68 @@ func (v *Vault) StoreSecret(caller serviceauth.Role, req rpc.StoreSecretReq) (*r
 		}
 		return nil, err
 	}
+	if prevRec != nil {
+		clear(prevRec.Ciphertext)
+		clear(prevRec.WrappedDEK)
+	}
 
 	return &rpc.StoreSecretResp{
 		SecretID:    secretID,
 		Fingerprint: fingerprint,
 		KeyVersion:  keyVersion,
+		ExpiresAt:   req.ExpiresAt,
+	}, nil
+}
+
+// SetSecretStatus transitions a vault secret between active, paused (MFA-off), and revoking (disconnect retry) (F-812/F-813).
+// Deleted secrets cannot be reactivated. Returns non-secret metadata only.
+func (v *Vault) SetSecretStatus(caller serviceauth.Role, req rpc.SetSecretStatusReq) (*rpc.SecretMetaResp, error) {
+	if caller != serviceauth.RoleCore {
+		return nil, fmt.Errorf("%w: only core may change secret status", ErrAccessDenied)
+	}
+	if strings.TrimSpace(req.SecretID) == "" {
+		return nil, fmt.Errorf("%w: secret_id is required", ErrInvalidSecret)
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	switch status {
+	case StatusActive, StatusPaused, StatusRevoking:
+	default:
+		return nil, fmt.Errorf("%w: status must be active, paused, or revoking", ErrInvalidSecret)
+	}
+
+	key := storageKey(req.WorkspaceID, req.SecretID)
+	nowUnix := v.nowFn().UTC().Unix()
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, ErrInvalidConfig
+	}
+	rec, ok := v.records[key]
+	if !ok || rec == nil {
+		return nil, ErrSecretNotFound
+	}
+	if rec.Status == StatusDeleted {
+		return nil, ErrSecretDeleted
+	}
+
+	prevStatus := rec.Status
+	prevUpdated := rec.UpdatedAt
+	rec.Status = status
+	rec.UpdatedAt = nowUnix
+	if err := v.persistLocked(); err != nil {
+		rec.Status = prevStatus
+		rec.UpdatedAt = prevUpdated
+		return nil, err
+	}
+
+	return &rpc.SecretMetaResp{
+		SecretID:   rec.SecretID,
+		Kind:       rec.Kind,
+		Status:     rec.Status,
+		ExpiresAt:  rec.ExpiresAt,
+		LastUsedAt: rec.LastUsedAt,
+		UpdatedAt:  rec.UpdatedAt,
 	}, nil
 }
 
@@ -357,7 +443,7 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 			ok = true
 		}
 	}
-	if !ok || rec == nil || rec.Status != StatusActive {
+	if !ok || rec == nil {
 		v.mu.RUnlock()
 		v.emitDeniedAudit(ctx, caller, req, "", "not_found_or_inactive")
 		return nil, ErrSecretNotActive
@@ -369,13 +455,41 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 	}
 	// Copy immutable fields needed outside the lock.
 	secretName := rec.Name
+	secretKind := rec.Kind
+	recStatus := rec.Status
+	recExpiresAt := rec.ExpiresAt
 	recWorkspaceID := rec.WorkspaceID
+	recStorageKey := storageKey(rec.WorkspaceID, rec.SecretID)
 	isPlatform := rec.IsPlatformProvider
 	allowedHosts := append([]string(nil), rec.AllowedHosts...)
 	wrappedDEK := append([]byte(nil), rec.WrappedDEK...)
 	keyVersion := rec.KeyVersion
 	ciphertext := append([]byte(nil), rec.Ciphertext...)
 	v.mu.RUnlock()
+
+	if recStatus != StatusActive {
+		if recStatus == StatusExpired {
+			v.emitDeniedAudit(ctx, caller, req, secretName, "expired")
+			return nil, ErrSecretExpired
+		}
+		reason := "not_found_or_inactive"
+		if recStatus == StatusPaused || recStatus == StatusRevoking {
+			reason = "status_" + recStatus
+		}
+		v.emitDeniedAudit(ctx, caller, req, secretName, reason)
+		return nil, ErrSecretNotActive
+	}
+
+	nowUnix := v.nowFn().UTC().Unix()
+	if recExpiresAt > 0 && nowUnix >= recExpiresAt {
+		v.emitDeniedAudit(ctx, caller, req, secretName, "expired")
+		return nil, ErrSecretExpired
+	}
+
+	if secretKind != "" && !isKindCompatibleWithPurpose(secretKind, req.Purpose) {
+		v.emitDeniedAudit(ctx, caller, req, secretName, "kind_purpose_mismatch")
+		return nil, fmt.Errorf("%w: kind %q not permitted for purpose %q", ErrInvalidReleasePurpose, secretKind, req.Purpose)
+	}
 
 	// Condition 4: TargetHost MUST case-insensitively exact-match an entry in AllowedHosts.
 	if !slices.Contains(allowedHosts, normHost) {
@@ -432,7 +546,19 @@ func (v *Vault) ReleaseSecret(ctx context.Context, caller serviceauth.Role, req 
 		}
 	}
 
-	return &rpc.ReleaseSecretResp{SecretValue: string(pt)}, nil
+	v.mu.Lock()
+	if !v.closed {
+		if cur, ok := v.records[recStorageKey]; ok && cur != nil && cur.Status == StatusActive {
+			cur.LastUsedAt = nowUnix
+		}
+	}
+	v.mu.Unlock()
+
+	return &rpc.ReleaseSecretResp{
+		SecretValue: string(pt),
+		Kind:        secretKind,
+		ExpiresAt:   recExpiresAt,
+	}, nil
 }
 
 func (v *Vault) emitDeniedAudit(ctx context.Context, caller serviceauth.Role, req rpc.ReleaseSecretReq, name, reason string) {
@@ -491,6 +617,21 @@ func (v *Vault) persistLocked() error {
 
 func isAllowedPurpose(p string) bool {
 	return p == PurposeEgressProxy || p == PurposeModelCaller || p == PurposeWebhookVerify
+}
+
+func isKindCompatibleWithPurpose(kind, purpose string) bool {
+	switch purpose {
+	case PurposeModelCaller:
+		return kind == "provider_key"
+	case PurposeWebhookVerify:
+		return kind == "webhook_secret"
+	case PurposeEgressProxy:
+		switch kind {
+		case "oauth_token", "api_key", "plugin_secret", "publisher_test":
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeAllowedHosts(hosts []string) ([]string, error) {

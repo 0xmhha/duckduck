@@ -210,7 +210,7 @@ func newSixRoleStack(t *testing.T) *sixRoleStack {
 		t.Fatalf("core.NewServer: %v", err)
 	}
 	t.Cleanup(func() { _ = coreSrv.Close(context.Background()) })
-	coreRT.setHandler(coreSrv.Handler())
+	coreRT.setHandler(coreSrv.InternalHandler())
 
 	return &sixRoleStack{
 		t:          t,
@@ -649,13 +649,18 @@ func TestSixRoleMarketplaceKnowledgeAuditAndDeletion(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("install official plugin expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+	// F-670: Rating before >=3 runs & >=24h MUST be rejected (403); verify eligibility endpoint too!
 	rec = cli.do(http.MethodPost, "/api/v1/marketplace/rate", map[string]any{
 		"plugin_id": "duckduck.official/calendar-tool",
 		"score":     5,
 		"review":    "일정 정리가 깔끔하고 안전해요!",
 	}, nil)
-	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
-		t.Fatalf("submit review expected 200/201, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("F-670 rating before eligibility expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	eligRec := cli.do(http.MethodGet, "/api/v1/marketplace/rate/eligibility?plugin_id=duckduck.official/calendar-tool", nil, nil)
+	if eligRec.Code != http.StatusOK || !strings.Contains(eligRec.Body.String(), `"eligible":false`) {
+		t.Fatalf("F-670 eligibility check expected 200 eligible=false, got %d: %s", eligRec.Code, eligRec.Body.String())
 	}
 
 	// 2. Revoke the plugin (QA-13 / OD-60) and confirm engine -> core /internal/v1/plugin/check blocks it!
@@ -1104,7 +1109,7 @@ func TestSixRolePRAEndToEnd(t *testing.T) {
 		t.Fatalf("core.NewServer: %v", err)
 	}
 	t.Cleanup(func() { _ = coreSrv.Close(context.Background()) })
-	coreRT.setHandler(coreSrv.Handler())
+	coreRT.setHandler(coreSrv.InternalHandler())
 
 	cli := &webClient{t: t, handler: coreSrv.Handler()}
 

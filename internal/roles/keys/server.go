@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,7 @@ type Server struct {
 	id      *serviceauth.Identity
 	store   *keystore.Store
 	vault   *vault.Vault
+	now     func() time.Time
 	logger  *obs.Logger
 	handler http.Handler
 
@@ -123,10 +125,16 @@ func NewServer(cfg Config) (*Server, error) {
 		logger = obs.NewLogger(io.Discard, "keys", "keys")
 	}
 
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	s := &Server{
 		id:     cfg.Identity,
 		store:  st,
 		vault:  vt,
+		now:    nowFn,
 		logger: logger,
 	}
 	s.handler = s.buildHandler()
@@ -290,10 +298,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("/keys/v1/audit/sign-tip", serviceauth.RequireCaller(s.id, "audit.sign_tip", postOnly(s.handleSignAuditTip)))
 	mux.Handle("/keys/v1/audit/pubkey", serviceauth.RequireCaller(s.id, "audit_pubkey.get", postOnly(s.handleGetAuditPublicKey)))
 
-	// CP-07 Built-in Encrypted Secret Vault (ADR-030, DP-09)
+	// CP-07 Built-in Encrypted Secret Vault (ADR-030, DP-09, F-812)
 	mux.Handle("/keys/v1/secret/store", serviceauth.RequireCaller(s.id, "secret.store", postOnly(s.handleStoreSecret)))
+	mux.Handle("/keys/v1/secret/status", serviceauth.RequireCaller(s.id, "secret.status", postOnly(s.handleSetSecretStatus)))
 	mux.Handle("/keys/v1/secret/release", serviceauth.RequireCaller(s.id, "secret.release", postOnly(s.handleReleaseSecret)))
 	mux.Handle("/keys/v1/secret/delete", serviceauth.RequireCaller(s.id, "secret.delete", postOnly(s.handleDeleteSecret)))
+
+	// F-828 Service identity revocation
+	mux.Handle("/keys/v1/identity/revoke", serviceauth.RequireCaller(s.id, "identity.revoke", postOnly(s.handleIdentityRevoke)))
 
 	return mux
 }
@@ -685,6 +697,57 @@ func (s *Server) handleReleaseSecret(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleSetSecretStatus(w http.ResponseWriter, r *http.Request) {
+	caller, ok := serviceauth.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if caller != serviceauth.RoleCore {
+		http.Error(w, vault.ErrAccessDenied.Error(), http.StatusForbidden)
+		return
+	}
+	var req rpc.SetSecretStatusReq
+	if err := readJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp, err := s.vault.SetSecretStatus(caller, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleIdentityRevoke(w http.ResponseWriter, r *http.Request) {
+	caller, ok := serviceauth.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if caller != serviceauth.RoleCore {
+		http.Error(w, keystore.ErrAccessDenied.Error(), http.StatusForbidden)
+		return
+	}
+	var req rpc.IdentityRevokeReq
+	if err := readJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	target := serviceauth.Role(strings.ToLower(strings.TrimSpace(req.Role)))
+	if target == "" || target == serviceauth.RoleCore {
+		http.Error(w, "invalid role to revoke: must be non-empty and cannot revoke core", http.StatusBadRequest)
+		return
+	}
+	s.id.RevokeRole(target)
+	writeJSON(w, http.StatusOK, rpc.IdentityRevokeResp{
+		Role:      string(target),
+		Revoked:   true,
+		RevokedAt: s.now().UTC(),
+	})
+}
+
 func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 	caller, ok := serviceauth.CallerFromContext(r.Context())
 	if !ok {
@@ -751,6 +814,7 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		errors.Is(err, keystore.ErrTableOwnerMismatch),
 		errors.Is(err, keystore.ErrRunKeyForbidden),
 		errors.Is(err, vault.ErrAccessDenied),
+		errors.Is(err, vault.ErrSecretExpired),
 		errors.Is(err, vault.ErrSecretReleaseDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, keystore.ErrKeyDestroyed),

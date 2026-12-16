@@ -256,8 +256,8 @@ func TestPRD_F520_F521_WebRead_BrowserIsolation_RedirectsAndDownloads(t *testing
 	if strings.Contains(joinedFlags, "ignore-certificate-errors") || strings.Contains(joinedFlags, "AutomationControlled") {
 		t.Fatalf("ChromiumFlags violated SR-27/SR-67: %s", joinedFlags)
 	}
-	if !strings.Contains(joinedFlags, "--remote-debugging-address=127.0.0.1") {
-		t.Fatalf("ChromiumFlags must bind control strictly to 127.0.0.1: %s", joinedFlags)
+	if !strings.Contains(joinedFlags, "--remote-debugging-pipe") && !strings.Contains(joinedFlags, "--remote-debugging-address=127.0.0.1") {
+		t.Fatalf("ChromiumFlags must use --remote-debugging-pipe or bind strictly to 127.0.0.1: %s", joinedFlags)
 	}
 
 	if err := browser.InterceptRequest(spec, "POST", "https://docs.example.com/start", false); !errors.Is(err, browser.ErrMethodForbidden) {

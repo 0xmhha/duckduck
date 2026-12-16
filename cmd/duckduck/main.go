@@ -88,6 +88,11 @@ func main() {
 				fatalLog("up_failed", err)
 			}
 			return
+		case "admin-reset":
+			if err := runAdminReset(args[1:]); err != nil {
+				fatalLog("admin_reset_failed", err)
+			}
+			return
 		case "sandbox-worker":
 			subcmd := ""
 			if len(args) > 1 {
@@ -124,7 +129,93 @@ Usage:
   duckduck --role <role> [flags]    Start a single isolated process role:
                                     keys | guard | egress | sandboxd | engine | core
   duckduck keygen --keydir <dir>    Generate per-role Ed25519 identity keys (0600) + public_keys.json
+  duckduck admin-reset --data-dir <dir> --email <admin-email>
+                                    Host-only 1-time 24h installation-admin reset (F-824 #9 / OD-135)
   duckduck version                  Print version information`)
+}
+
+// checkSafeStartupConfig fails closed if any forbidden safety-disable env flag is set (F-824 MUST 6 / TC-824-5).
+func checkSafeStartupConfig() error {
+	for _, envKey := range []string{
+		"DUCKDUCK_DISABLE_GUARD",
+		"DUCKDUCK_DISABLE_AUDIT",
+		"DUCKDUCK_DISABLE_SANDBOX_CHECK",
+		"DUCKDUCK_DISABLE_RECALL",
+	} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(envKey)))
+		if v == "1" || v == "true" || v == "yes" {
+			return fmt.Errorf("startup refused: forbidden safety-disable flag %s is set (F-824)", envKey)
+		}
+	}
+	return nil
+}
+
+func envBool(envKey string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(envKey)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// runAdminReset executes the F-824 #9 / OD-135 host-only 1-time 24h installation-admin reset
+// strictly on the host filesystem (NEVER exposed over network).
+func runAdminReset(args []string) error {
+	fs := flag.NewFlagSet("admin-reset", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", ".duckduck-data", "persistent DuckDuck data directory")
+	email := fs.String("email", "", "installation admin email address to reset")
+	auditRegistry := fs.String("audit-registry", defaultAuditRegistry(), "path to spec/registries/audit_events.json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	targetEmail := strings.TrimSpace(*email)
+	if targetEmail == "" {
+		return errors.New("admin-reset: --email is required")
+	}
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		return err
+	}
+
+	var keysSrv *keys.Server
+	var kc *keyscore.Client
+	var coreID *serviceauth.Identity
+	keyDir := filepath.Join(absData, "identities")
+	if kb, err := loadAllKeys(keyDir); err == nil && kb != nil {
+		keysID := kb.IdentityFor(serviceauth.RoleKeys)
+		if ks, kErr := keys.NewServer(keys.Config{
+			Identity: keysID,
+			DataDir:  filepath.Join(absData, "keys"),
+		}); kErr == nil {
+			keysSrv = ks
+			defer func() { _ = keysSrv.Close() }()
+			coreID = kb.IdentityFor(serviceauth.RoleCore)
+			keysRT := &handlerRoundTripper{handler: keysSrv.Handler()}
+			kc = keyscore.New(serviceauth.NewInProcessClient(coreID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second))
+		}
+	}
+
+	coreSrv, err := core.NewServer(core.Config{
+		Identity:          coreID,
+		KeysClient:        kc,
+		DataDir:           filepath.Join(absData, "core"),
+		AuditRegistryPath: *auditRegistry,
+		RequireSetupCode:  false,
+	})
+	if err != nil {
+		return fmt.Errorf("admin-reset: open core state: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = coreSrv.Close(shutCtx)
+	}()
+
+	tok, exp, err := coreSrv.HostOnlyAdminReset(context.Background(), targetEmail)
+	if err != nil {
+		return fmt.Errorf("admin-reset: %w", err)
+	}
+	fmt.Printf("One-time 24h admin reset issued for %s (expires %s)\n", targetEmail, exp.UTC().Format(time.RFC3339))
+	fmt.Printf("reset_token=%s\n", tok)
+	fmt.Printf("reset_url=/?reset=%s\n", tok)
+	return nil
 }
 
 func hasRoleFlag(args []string) bool {
@@ -290,6 +381,9 @@ func runSingleRole(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := checkSafeStartupConfig(); err != nil {
+		return err
+	}
 
 	role := serviceauth.Role(strings.ToLower(strings.TrimSpace(*roleName)))
 	if *socketPath == "" {
@@ -344,6 +438,7 @@ func runSingleRole(args []string) error {
 		srv, err := guard.NewServer(guard.Config{
 			Identity:   id,
 			KeysClient: kc,
+			CoreClient: serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 10*time.Second),
 			DB:         guardDB,
 			DataDir:    filepath.Join(*dataDir, "guard"),
 			Logger:     roleLog,
@@ -426,19 +521,21 @@ func runSingleRole(args []string) error {
 			defer coreDB.Close()
 		}
 		srv, err := core.NewServer(core.Config{
-			Identity:          id,
-			KeysClient:        keyscore.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
-			GuardClient:       serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
-			EgressClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second),
-			SandboxdClient:    serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
-			EngineClient:      serviceauth.NewUDSClient(id, serviceauth.RoleEngine, *engineSock, 120*time.Second),
-			DB:                coreDB,
-			DataDir:           filepath.Join(*dataDir, "core"),
-			PGDataDir:         *pgDataDir,
-			StaticDir:         *staticDir,
-			AuditRegistryPath: *auditRegistry,
-			SecureCookies:     *secureCookies,
-			Logger:            roleLog,
+			Identity:              id,
+			KeysClient:            keyscore.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second)),
+			GuardClient:           serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
+			EgressClient:          serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second),
+			SandboxdClient:        serviceauth.NewUDSClient(id, serviceauth.RoleSandboxd, *sandboxdSock, 60*time.Second),
+			EngineClient:          serviceauth.NewUDSClient(id, serviceauth.RoleEngine, *engineSock, 120*time.Second),
+			DB:                    coreDB,
+			DataDir:               filepath.Join(*dataDir, "core"),
+			PGDataDir:             *pgDataDir,
+			StaticDir:             *staticDir,
+			AuditRegistryPath:     *auditRegistry,
+			SecureCookies:         *secureCookies,
+			RequireSetupCode:      true,
+			MailChannelConfigured: envBool("DUCKDUCK_MAIL_CHANNEL_CONFIGURED"),
+			Logger:                roleLog,
 		})
 		if err != nil {
 			return err
@@ -487,6 +584,9 @@ func runUp(args []string) error {
 	guardPGDSN := fs.String("guard-pg-dsn", "", "PostgreSQL 17+ DSN for isolated Guard DB (env: DUCKDUCK_GUARD_PG_DSN)")
 	guardPGCredFile := fs.String("guard-pg-cred-file", "", "path to 0600 file containing Guard DB DSN")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := checkSafeStartupConfig(); err != nil {
 		return err
 	}
 
@@ -630,6 +730,7 @@ func runUpUDS(
 	guardSrv, err := guard.NewServer(guard.Config{
 		Identity:   guardID,
 		KeysClient: keysguard.New(serviceauth.NewUDSClient(guardID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		CoreClient: serviceauth.NewUDSClient(guardID, serviceauth.RoleCore, sockCore, 10*time.Second),
 		DB:         pg.guardDB,
 		DataDir:    filepath.Join(dataDir, "guard"),
 		Logger:     obs.NewLogger(os.Stderr, "guard", "guard"),
@@ -701,17 +802,19 @@ func runUpUDS(
 
 	coreID := kb.IdentityFor(serviceauth.RoleCore)
 	coreSrv, err := core.NewServer(core.Config{
-		Identity:          coreID,
-		KeysClient:        keyscore.New(serviceauth.NewUDSClient(coreID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
-		GuardClient:       serviceauth.NewUDSClient(coreID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
-		EgressClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
-		SandboxdClient:    serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
-		EngineClient:      serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
-		DB:                pg.coreDB,
-		DataDir:           filepath.Join(dataDir, "core"),
-		StaticDir:         staticDir,
-		AuditRegistryPath: auditRegistry,
-		Logger:            obs.NewLogger(os.Stderr, "core", "core"),
+		Identity:              coreID,
+		KeysClient:            keyscore.New(serviceauth.NewUDSClient(coreID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardClient:           serviceauth.NewUDSClient(coreID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		EgressClient:          serviceauth.NewUDSClient(coreID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
+		SandboxdClient:        serviceauth.NewUDSClient(coreID, serviceauth.RoleSandboxd, sockSandboxd, 60*time.Second),
+		EngineClient:          serviceauth.NewUDSClient(coreID, serviceauth.RoleEngine, sockEngine, 120*time.Second),
+		DB:                    pg.coreDB,
+		DataDir:               filepath.Join(dataDir, "core"),
+		StaticDir:             staticDir,
+		AuditRegistryPath:     auditRegistry,
+		RequireSetupCode:      true,
+		MailChannelConfigured: envBool("DUCKDUCK_MAIL_CHANNEL_CONFIGURED"),
+		Logger:                obs.NewLogger(os.Stderr, "core", "core"),
 	})
 	if err != nil {
 		cancelAll()
@@ -819,6 +922,7 @@ func runUpInProc(
 	guardSrv, err := guard.NewServer(guard.Config{
 		Identity:   guardID,
 		KeysClient: keysguard.New(serviceauth.NewInProcessClient(guardID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		CoreClient: serviceauth.NewInProcessClient(guardID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second),
 		DB:         pg.guardDB,
 		DataDir:    filepath.Join(dataDir, "guard"),
 		Logger:     obs.NewLogger(os.Stderr, "guard", "guard"),
@@ -879,22 +983,24 @@ func runUpInProc(
 
 	coreID := kb.IdentityFor(serviceauth.RoleCore)
 	coreSrv, err := core.NewServer(core.Config{
-		Identity:          coreID,
-		KeysClient:        keyscore.New(serviceauth.NewInProcessClient(coreID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
-		GuardClient:       serviceauth.NewInProcessClient(coreID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
-		EgressClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
-		SandboxdClient:    serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
-		EngineClient:      serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 120*time.Second),
-		DB:                pg.coreDB,
-		DataDir:           filepath.Join(dataDir, "core"),
-		StaticDir:         staticDir,
-		AuditRegistryPath: auditRegistry,
-		Logger:            obs.NewLogger(os.Stderr, "core", "core"),
+		Identity:              coreID,
+		KeysClient:            keyscore.New(serviceauth.NewInProcessClient(coreID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardClient:           serviceauth.NewInProcessClient(coreID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		EgressClient:          serviceauth.NewInProcessClient(coreID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		SandboxdClient:        serviceauth.NewInProcessClient(coreID, serviceauth.RoleSandboxd, "http://sandboxd.local", sandboxRT, 60*time.Second),
+		EngineClient:          serviceauth.NewInProcessClient(coreID, serviceauth.RoleEngine, "http://engine.local", engineRT, 120*time.Second),
+		DB:                    pg.coreDB,
+		DataDir:               filepath.Join(dataDir, "core"),
+		StaticDir:             staticDir,
+		AuditRegistryPath:     auditRegistry,
+		RequireSetupCode:      true,
+		MailChannelConfigured: envBool("DUCKDUCK_MAIL_CHANNEL_CONFIGURED"),
+		Logger:                obs.NewLogger(os.Stderr, "core", "core"),
 	})
 	if err != nil {
 		return fmt.Errorf("init core: %w", err)
 	}
-	coreRT.set(coreSrv.Handler())
+	coreRT.set(coreSrv.InternalHandler())
 	sandboxSrv.StartBackgroundLoops(ctx)
 
 	errCh := make(chan error, 1)

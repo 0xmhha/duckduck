@@ -167,7 +167,7 @@ func TestPRCScheduleTriggerTimezoneDedupeOverlapAndLateSkip(t *testing.T) {
 	forceEngineStatus.Store("failed")
 	engCaller := serviceauth.NewInProcessClient(engID, serviceauth.RoleCore, "http://core.local", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
+		srv.InternalHandler().ServeHTTP(rec, req)
 		resp := rec.Result()
 		resp.Request = req
 		return resp, nil

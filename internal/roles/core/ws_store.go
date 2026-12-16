@@ -38,8 +38,9 @@ type workspacePersistedState struct {
 	Agents                 map[string]*Agent              `json:"agents,omitempty"`
 	Runs                   map[string]*Run                `json:"runs,omitempty"`
 	Approvals              map[string]*Approval           `json:"approvals,omitempty"`
-	Connections            map[string]*Connection         `json:"connections,omitempty"`
-	ConnectionSecrets      map[string]string              `json:"connection_secrets,omitempty"`
+	Connections              map[string]*Connection         `json:"connections,omitempty"`
+	ConnectionSecrets        map[string]string              `json:"connection_secrets,omitempty"`
+	ConnectionRefreshSecrets map[string]string              `json:"connection_refresh_secrets,omitempty"`
 	ModelProviders         map[string]*ModelProvider      `json:"model_providers,omitempty"`
 	ModelProviderSecrets   map[string]string              `json:"model_provider_secrets,omitempty"`
 	Triggers               map[string]*AgentTrigger       `json:"triggers,omitempty"`
@@ -72,8 +73,9 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 		Agents:                 make(map[string]*Agent),
 		Runs:                   make(map[string]*Run),
 		Approvals:              make(map[string]*Approval),
-		Connections:            make(map[string]*Connection),
-		ConnectionSecrets:      make(map[string]string),
+		Connections:              make(map[string]*Connection),
+		ConnectionSecrets:        make(map[string]string),
+		ConnectionRefreshSecrets: make(map[string]string),
 		ModelProviders:         make(map[string]*ModelProvider),
 		ModelProviderSecrets:   make(map[string]string),
 		Triggers:               make(map[string]*AgentTrigger),
@@ -113,6 +115,9 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 			out.Connections[id] = c
 			if c.SecretID != "" {
 				out.ConnectionSecrets[id] = c.SecretID
+			}
+			if c.RefreshSecretID != "" {
+				out.ConnectionRefreshSecrets[id] = c.RefreshSecretID
 			}
 		}
 	}
@@ -227,6 +232,9 @@ func (s *Server) mergeWorkspaceStateLocked(wsID string, wsSnap *workspacePersist
 		if c != nil {
 			if secID := wsSnap.ConnectionSecrets[id]; secID != "" {
 				c.SecretID = secID
+			}
+			if refSecID := wsSnap.ConnectionRefreshSecrets[id]; refSecID != "" {
+				c.RefreshSecretID = refSecID
 			}
 			s.connections[id] = c
 		}

@@ -92,7 +92,10 @@ type pluginCacheKey struct {
 	WorkspaceID  string
 	AgentID      string
 	PluginID     string
+	MarketName   string
+	Version      string
 	PluginDigest string
+	ToolName     string
 }
 
 type pluginCacheEntry struct {
@@ -164,8 +167,13 @@ type ToolExecRequest struct {
 	Arguments      map[string]any
 	AllowedDomains []string
 	GP4Proof       *rpc.VerdictProof
-	IdempotencyKey string // F-321 platform-generated idempotency key
+	IdempotencyKey string             // F-321 platform-generated idempotency key
 	TimeoutSec     int
+	Locale         string             // F-521 workspace locale (D-03)
+	Timezone       string             // F-521 workspace timezone (D-03)
+	BrowserMode    bool               // F-521 isolated headless browser mode
+	RunGrade       manifest.DataClass // F-615 current Run sensitivity grade
+	DryRun         bool               // F-603 side-effect-free dry-run preview mode
 }
 
 // ToolExecResult is the sanitized output and provenance returned by CP-27.
@@ -223,18 +231,33 @@ func (h *Host) InvalidateWorkspace(workspaceID string) {
 // with a 30s cache + invalidation hook (OD-14, OD-60, OD-160, QA-13).
 // Fails closed if core is unreachable or if status is revoked, suspended, or unconsented.
 func (h *Host) CheckPlugin(ctx context.Context, workspaceID, agentID, pluginID, pluginDigest string) error {
-	if IsPlatformPlugin(pluginID) {
-		return nil
-	}
-	if h == nil || h.core == nil {
-		return fmt.Errorf("%w: core client unavailable", ErrPluginVerifyFailed)
-	}
-
-	key := pluginCacheKey{
+	_, err := h.CheckPluginDetailed(ctx, rpc.PluginCheckReq{
 		WorkspaceID:  workspaceID,
 		AgentID:      agentID,
 		PluginID:     pluginID,
 		PluginDigest: pluginDigest,
+	})
+	return err
+}
+
+// CheckPluginDetailed verifies non-platform plugin status, consent, market/version pin,
+// and per-tool scope restrictions via core /internal/v1/plugin/check (F-605, F-651, QA-13).
+func (h *Host) CheckPluginDetailed(ctx context.Context, req rpc.PluginCheckReq) (*rpc.PluginCheckResp, error) {
+	if IsPlatformPlugin(req.PluginID) {
+		return &rpc.PluginCheckResp{Allowed: true, Status: "active"}, nil
+	}
+	if h == nil || h.core == nil {
+		return nil, fmt.Errorf("%w: core client unavailable", ErrPluginVerifyFailed)
+	}
+
+	key := pluginCacheKey{
+		WorkspaceID:  req.WorkspaceID,
+		AgentID:      req.AgentID,
+		PluginID:     req.PluginID,
+		MarketName:   req.MarketName,
+		Version:      req.Version,
+		PluginDigest: req.PluginDigest,
+		ToolName:     req.ToolName,
 	}
 	now := h.nowFn()
 
@@ -242,27 +265,26 @@ func (h *Host) CheckPlugin(ctx context.Context, workspaceID, agentID, pluginID, 
 	entry, ok := h.cache[key]
 	h.cacheMu.RUnlock()
 	if ok && now.Before(entry.expiresAt) {
-		return evaluatePluginCheckResp(pluginID, entry.resp)
+		if err := evaluatePluginCheckResp(req.PluginID, req.ToolName, entry.resp); err != nil {
+			return &entry.resp, err
+		}
+		cp := entry.resp
+		return &cp, nil
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, h.checkLimit)
 	defer cancel()
 
 	var resp rpc.PluginCheckResp
-	err := h.core.PostJSON(checkCtx, PathCorePluginCheck, ActionCorePluginCheck, rpc.PluginCheckReq{
-		WorkspaceID:  workspaceID,
-		AgentID:      agentID,
-		PluginID:     pluginID,
-		PluginDigest: pluginDigest,
-	}, &resp)
+	err := h.core.PostJSON(checkCtx, PathCorePluginCheck, ActionCorePluginCheck, req, &resp)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrPluginVerifyFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrPluginVerifyFailed, err)
 	}
 
-	if err := evaluatePluginCheckResp(pluginID, resp); err != nil {
+	if err := evaluatePluginCheckResp(req.PluginID, req.ToolName, resp); err != nil {
 		// Evict any stale entry on block.
-		h.InvalidatePlugin(pluginID)
-		return err
+		h.InvalidatePlugin(req.PluginID)
+		return &resp, err
 	}
 
 	h.cacheMu.Lock()
@@ -271,10 +293,11 @@ func (h *Host) CheckPlugin(ctx context.Context, workspaceID, agentID, pluginID, 
 		expiresAt: now.Add(h.cacheTTL),
 	}
 	h.cacheMu.Unlock()
-	return nil
+	cp := resp
+	return &cp, nil
 }
 
-func evaluatePluginCheckResp(pluginID string, resp rpc.PluginCheckResp) error {
+func evaluatePluginCheckResp(pluginID, toolName string, resp rpc.PluginCheckResp) error {
 	status := strings.ToLower(strings.TrimSpace(resp.Status))
 	switch status {
 	case "revoked", "suspended", "unconsented":
@@ -286,7 +309,27 @@ func evaluatePluginCheckResp(pluginID string, resp rpc.PluginCheckResp) error {
 		}
 		return &PluginBlockedError{PluginID: pluginID, Status: status, Reason: resp.Reason}
 	}
+	if isToolDenied(toolName, resp.DeniedTools) {
+		reason := strings.TrimSpace(resp.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("tool %q is in denied_tools (F-605/F-651)", toolName)
+		}
+		return &PluginBlockedError{PluginID: pluginID, Status: "tool_denied", Reason: reason}
+	}
 	return nil
+}
+
+func isToolDenied(toolName string, denied []string) bool {
+	tn := strings.TrimSpace(toolName)
+	if tn == "" || len(denied) == 0 {
+		return false
+	}
+	for _, d := range denied {
+		if strings.EqualFold(strings.TrimSpace(d), tn) {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifyGP4Proof validates structural binding, expiry, and Ed25519 signature of a GP-4 VerdictProof (QA-20).
@@ -400,13 +443,11 @@ func CanonicalActionContent(req ToolExecRequest) string {
 		}
 		return req.ToolName + "|" + argsJSON
 	default:
-		method := resolveHTTPMethod(req)
-		targetURL := resolveDeclarativeURL(req)
-		body := resolveDeclarativeBody(method, req.Arguments)
-		if body == "" {
-			return method + " " + targetURL
+		parts := buildDeclarativeHTTPParts(req)
+		if parts.body == "" {
+			return parts.method + " " + parts.targetURL
 		}
-		return method + " " + targetURL + "\n" + body
+		return parts.method + " " + parts.targetURL + "\n" + parts.body
 	}
 }
 
@@ -431,9 +472,35 @@ func (h *Host) ExecuteTool(ctx context.Context, req ToolExecRequest) (*ToolExecR
 		return nil, err
 	}
 
-	// Gate 2: Plugin revocation / suspension / consent verification via core (QA-13, OD-14, OD-60).
-	if err := h.CheckPlugin(ctx, req.WorkspaceID, req.AgentID, req.Block.PluginID, req.Block.PluginDigest); err != nil {
+	// Gate 2: Plugin revocation / suspension / consent / per-tool scope verification via core (QA-13, OD-14, OD-60, F-605, F-651).
+	checkResp, err := h.CheckPluginDetailed(ctx, rpc.PluginCheckReq{
+		WorkspaceID:  req.WorkspaceID,
+		AgentID:      req.AgentID,
+		PluginID:     req.Block.PluginID,
+		MarketName:   req.Block.MarketName,
+		Version:      req.Block.PluginVersion,
+		PluginDigest: req.Block.PluginDigest,
+		ToolName:     req.ToolName,
+	})
+	if err != nil {
 		return nil, err
+	}
+	if checkResp != nil {
+		if isToolDenied(req.Block.Name, checkResp.DeniedTools) || isToolDenied(req.Block.BlockID, checkResp.DeniedTools) {
+			return nil, &PluginBlockedError{
+				PluginID: req.Block.PluginID,
+				Status:   "tool_denied",
+				Reason:   fmt.Sprintf("tool %q is denied by plugin scope check", req.ToolName),
+			}
+		}
+		if len(checkResp.EffectiveDomains) > 0 {
+			req.AllowedDomains = IntersectAllowlists(req.AllowedDomains, checkResp.EffectiveDomains)
+		}
+	}
+
+	// Gate 3 (F-603): Deterministic, side-effect-free dry-run preview without calling egress or sandboxd.
+	if req.DryRun && req.Block.DryRunSupported {
+		return h.execDryRunPreview(req), nil
 	}
 
 	// Adapter dispatch:
@@ -525,6 +592,45 @@ func (h *Host) execLocalPlatformTool(req ToolExecRequest) *ToolExecResult {
 	}
 }
 
+func (h *Host) execDryRunPreview(req ToolExecRequest) *ToolExecResult {
+	runtime := resolveEffectiveRuntime(req)
+	preview := map[string]any{
+		"dry_run":     true,
+		"tool":        req.ToolName,
+		"plugin_id":   req.Block.PluginID,
+		"action_kind": req.Block.ActionKind,
+		"risk_tier":   req.Block.RiskTier,
+		"runtime":     runtime,
+	}
+	if runtime == manifest.RuntimeDeclarative || (runtime == "" && req.Block.Endpoint != "") {
+		parts := buildDeclarativeHTTPParts(req)
+		preview["method"] = parts.method
+		preview["destination"] = parts.targetURL
+		if parts.body != "" {
+			preview["body"] = parts.body
+		}
+	} else {
+		dest := strings.TrimSpace(req.Destination)
+		if dest == "" {
+			dest = extractTargetURL(req)
+		}
+		preview["destination"] = dest
+		if len(req.Arguments) > 0 {
+			preview["arguments"] = req.Arguments
+		}
+	}
+	raw, err := json.Marshal(preview)
+	if err != nil {
+		raw = []byte(`{"dry_run":true}`)
+	}
+	return &ToolExecResult{
+		Output:     string(raw),
+		Provenance: manifest.ProvenancePlatform,
+		DataClass:  manifest.DataClassC0,
+		Simulated:  true,
+	}
+}
+
 func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecResult, error) {
 	if h.sandboxd == nil {
 		return nil, fmt.Errorf("%w: sandboxd", ErrMissingPeerClient)
@@ -541,6 +647,9 @@ func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecR
 		URL:         targetURL,
 		Allowlist:   allowlist,
 		ProfileName: "web_read",
+		BrowserMode: req.BrowserMode || req.Block.BrowserMode,
+		Locale:      req.Locale,
+		Timezone:    req.Timezone,
 		Proof:       req.GP4Proof,
 	}, &resp)
 	if err != nil {
@@ -563,23 +672,94 @@ func (h *Host) execWebRead(ctx context.Context, req ToolExecRequest) (*ToolExecR
 	}, nil
 }
 
-func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*ToolExecResult, error) {
-	if h.egress == nil {
-		return nil, fmt.Errorf("%w: egress", ErrMissingPeerClient)
-	}
-	targetURL := resolveDeclarativeURL(req)
+type declarativeHTTPParts struct {
+	method         string
+	targetURL      string
+	headers        map[string]string
+	body           string
+	secretBindings map[string]string
+}
+
+func buildDeclarativeHTTPParts(req ToolExecRequest) declarativeHTTPParts {
 	method := resolveHTTPMethod(req)
-	allowlist := IntersectAllowlists(req.AllowedDomains, req.Block.AllowedDomains)
+	targetURL := resolveDeclarativeURL(req)
 
 	var headers map[string]string
 	var secretBindings map[string]string
-	if req.Block.SecretID != "" {
+	var bodySecrets map[string]string
+
+	if len(req.Block.SecretBindings) > 0 {
+		for _, slot := range req.Block.SecretBindings {
+			secretID := strings.TrimSpace(slot.SecretID)
+			if secretID == "" {
+				continue
+			}
+			placeholder := "{{SECRET:" + secretID + "}}"
+			if secretBindings == nil {
+				secretBindings = make(map[string]string, len(req.Block.SecretBindings))
+			}
+			secretBindings[placeholder] = secretID
+
+			placement := strings.ToLower(strings.TrimSpace(slot.Placement))
+			switch placement {
+			case "", "header":
+				if headers == nil {
+					headers = make(map[string]string)
+				}
+				hdrName := strings.TrimSpace(slot.HeaderName)
+				if hdrName == "" {
+					headers["Authorization"] = "Bearer " + placeholder
+				} else if strings.EqualFold(hdrName, "Authorization") {
+					headers[hdrName] = "Bearer " + placeholder
+				} else {
+					headers[hdrName] = placeholder
+				}
+			case "query":
+				qParam := strings.TrimSpace(slot.QueryParam)
+				if qParam == "" {
+					qParam = strings.TrimSpace(slot.SecretRef)
+				}
+				if qParam == "" {
+					qParam = "api_key"
+				}
+				targetURL = appendQueryPlaceholder(targetURL, qParam, placeholder)
+			case "body":
+				fieldName := strings.TrimSpace(slot.SecretRef)
+				if fieldName == "" {
+					fieldName = strings.TrimSpace(slot.QueryParam)
+				}
+				if fieldName == "" {
+					fieldName = strings.TrimSpace(slot.HeaderName)
+				}
+				if fieldName == "" {
+					fieldName = "secret"
+				}
+				if bodySecrets == nil {
+					bodySecrets = make(map[string]string)
+				}
+				bodySecrets[fieldName] = placeholder
+			}
+		}
+	} else if req.Block.SecretID != "" {
+		// Backward compatibility when SecretBindings is empty.
 		placeholder := "{{SECRET:" + req.Block.SecretID + "}}"
 		secretBindings = map[string]string{placeholder: req.Block.SecretID}
 		headers = map[string]string{"Authorization": "Bearer " + placeholder}
 	}
 
-	body := resolveDeclarativeBody(method, req.Arguments)
+	bodyArgs := req.Arguments
+	if len(bodySecrets) > 0 && method != "GET" && method != "HEAD" {
+		cloned := make(map[string]any, len(req.Arguments)+len(bodySecrets))
+		for k, v := range req.Arguments {
+			cloned[k] = v
+		}
+		for k, v := range bodySecrets {
+			cloned[k] = v
+		}
+		bodyArgs = cloned
+	}
+
+	body := resolveDeclarativeBody(method, bodyArgs)
 	if body != "" {
 		if headers == nil {
 			headers = map[string]string{}
@@ -587,17 +767,55 @@ func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*T
 		headers["Content-Type"] = "application/json"
 	}
 
+	return declarativeHTTPParts{
+		method:         method,
+		targetURL:      targetURL,
+		headers:        headers,
+		body:           body,
+		secretBindings: secretBindings,
+	}
+}
+
+func appendQueryPlaceholder(rawURL, param, placeholder string) string {
+	if rawURL == "" || param == "" || placeholder == "" {
+		return rawURL
+	}
+	pair := url.QueryEscape(param) + "=" + placeholder
+	if strings.Contains(rawURL, pair) {
+		return rawURL
+	}
+	base, frag, hasFrag := strings.Cut(rawURL, "#")
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	out := base + sep + pair
+	if hasFrag {
+		out += "#" + frag
+	}
+	return out
+}
+
+func (h *Host) execDeclarativeHTTP(ctx context.Context, req ToolExecRequest) (*ToolExecResult, error) {
+	if h.egress == nil {
+		return nil, fmt.Errorf("%w: egress", ErrMissingPeerClient)
+	}
+	parts := buildDeclarativeHTTPParts(req)
+	allowlist := IntersectAllowlists(req.AllowedDomains, req.Block.AllowedDomains)
+
 	var resp rpc.EgressHTTPResp
 	err := h.egress.PostJSON(ctx, PathEgressHTTPProxy, ActionEgressHTTPProxy, rpc.EgressHTTPReq{
 		WorkspaceID:    req.WorkspaceID,
 		RunID:          req.RunID,
 		StepID:         req.StepID,
-		Method:         method,
-		URL:            targetURL,
-		Headers:        headers,
-		Body:           body,
+		PluginID:       req.Block.PluginID,
+		PluginVersion:  req.Block.PluginVersion,
+		Method:         parts.method,
+		URL:            parts.targetURL,
+		Headers:        parts.headers,
+		Body:           parts.body,
 		Allowlist:      allowlist,
-		SecretBindings: secretBindings,
+		SecretBindings: parts.secretBindings,
 		IdempotencyKey: req.IdempotencyKey,
 		Proof:          req.GP4Proof,
 	}, &resp)
@@ -706,6 +924,14 @@ func resolveDeclarativeURL(req ToolExecRequest) string {
 }
 
 func resolveHTTPMethod(req ToolExecRequest) string {
+	// F-611: Pin HTTP method to declared manifest HTTPMethod when non-empty;
+	// arguments["method"] MUST NOT override the pinned manifest method.
+	if pinned := strings.ToUpper(strings.TrimSpace(req.Block.HTTPMethod)); pinned != "" {
+		switch pinned {
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE":
+			return pinned
+		}
+	}
 	if req.Arguments != nil {
 		if m, ok := req.Arguments["method"].(string); ok {
 			upper := strings.ToUpper(strings.TrimSpace(m))

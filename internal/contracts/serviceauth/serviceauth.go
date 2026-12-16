@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,6 +43,7 @@ var (
 	ErrUnauthorizedRole = errors.New("serviceauth: unauthorized caller or invalid token")
 	ErrCallForbidden    = errors.New("serviceauth: call pair not in compiled allowlist")
 	ErrTokenExpired     = errors.New("serviceauth: token expired or clock skew exceeded")
+	ErrRoleRevoked      = errors.New("serviceauth: caller role identity has been revoked (F-828)")
 )
 
 // TokenClaims are signed by the caller's Ed25519 service-identity private key.
@@ -55,9 +57,107 @@ type TokenClaims struct {
 
 // Identity holds the Ed25519 signing key for a role and the public keys of all peers.
 type Identity struct {
-	Self     Role
-	PrivKey  ed25519.PrivateKey
-	PeerKeys map[Role]ed25519.PublicKey
+	Self         Role
+	PrivKey      ed25519.PrivateKey
+	PeerKeys     map[Role]ed25519.PublicKey
+	PrevPeerKeys map[Role]ed25519.PublicKey // F-828 dual-key rotation grace window (TC-828-6)
+	Clock        func() time.Time
+	OnDenyBurst  func(caller Role, count int) // F-828 behavior 9: >= 10 denials/min alert
+
+	mu           sync.RWMutex
+	revokedRoles map[Role]time.Time
+	denyHits     map[string][]time.Time
+}
+
+// RevokeRole immediately blocks all subsequent requests from role r until restored or restarted (F-828 TC-828-9).
+func (id *Identity) RevokeRole(r Role) {
+	if id == nil || r == "" {
+		return
+	}
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	if id.revokedRoles == nil {
+		id.revokedRoles = make(map[Role]time.Time)
+	}
+	id.revokedRoles[r] = id.nowUTC()
+}
+
+// IsRoleRevoked reports whether role r's service identity has been revoked.
+func (id *Identity) IsRoleRevoked(r Role) bool {
+	if id == nil || r == "" {
+		return false
+	}
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	_, ok := id.revokedRoles[r]
+	return ok
+}
+
+// RotatePeerKey activates newPub for peer role r while keeping the prior key accepted during transition (F-828 TC-828-6).
+func (id *Identity) RotatePeerKey(r Role, newPub ed25519.PublicKey) {
+	if id == nil || len(newPub) != ed25519.PublicKeySize {
+		return
+	}
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	if id.PeerKeys == nil {
+		id.PeerKeys = make(map[Role]ed25519.PublicKey)
+	}
+	if id.PrevPeerKeys == nil {
+		id.PrevPeerKeys = make(map[Role]ed25519.PublicKey)
+	}
+	if old, ok := id.PeerKeys[r]; ok && len(old) == ed25519.PublicKeySize {
+		id.PrevPeerKeys[r] = append(ed25519.PublicKey(nil), old...)
+	}
+	id.PeerKeys[r] = append(ed25519.PublicKey(nil), newPub...)
+}
+
+// RetirePrevPeerKey removes the prior rotated key for peer role r so old tokens are rejected immediately (AC-828-5).
+func (id *Identity) RetirePrevPeerKey(r Role) {
+	if id == nil {
+		return
+	}
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	delete(id.PrevPeerKeys, r)
+}
+
+func (id *Identity) nowUTC() time.Time {
+	if id != nil && id.Clock != nil {
+		return id.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (id *Identity) recordDenial(caller Role) {
+	if id == nil || id.OnDenyBurst == nil {
+		return
+	}
+	now := id.nowUTC()
+	cutoff := now.Add(-time.Minute)
+	key := string(caller)
+	if key == "" {
+		key = "anonymous"
+	}
+	id.mu.Lock()
+	if id.denyHits == nil {
+		id.denyHits = make(map[string][]time.Time)
+	}
+	hits := id.denyHits[key]
+	kept := hits[:0]
+	for _, t := range hits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, now)
+	id.denyHits[key] = kept
+	count := len(kept)
+	cb := id.OnDenyBurst
+	id.mu.Unlock()
+	if count >= 10 {
+		cb(caller, count)
+	}
 }
 
 // KeyBundle maps all 6 roles to their keypairs (used by local dev supervisor & tests).
@@ -144,11 +244,21 @@ func (id *Identity) VerifyToken(tok string, expectedAction string, now time.Time
 	if unixNow > claims.Exp+int64(MaxClockSkew.Seconds()) || claims.IssuedAt > unixNow+int64(MaxClockSkew.Seconds()) {
 		return nil, ErrTokenExpired
 	}
-	pub, ok := id.PeerKeys[claims.Caller]
-	if !ok || len(pub) != ed25519.PublicKeySize {
-		return nil, ErrUnauthorizedRole
+	id.mu.RLock()
+	_, revoked := id.revokedRoles[claims.Caller]
+	pub := id.PeerKeys[claims.Caller]
+	prevPub := id.PrevPeerKeys[claims.Caller]
+	id.mu.RUnlock()
+	if revoked {
+		return nil, ErrRoleRevoked
 	}
-	if !ed25519.Verify(pub, payload, sig) {
+	verified := false
+	if len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, payload, sig) {
+		verified = true
+	} else if len(prevPub) == ed25519.PublicKeySize && ed25519.Verify(prevPub, payload, sig) {
+		verified = true
+	}
+	if !verified {
 		return nil, ErrUnauthorizedRole
 	}
 	if !IsCallAllowed(claims.Caller, claims.Callee, claims.Action) {
@@ -171,6 +281,7 @@ var compiledAllowlist = map[string]struct{}{
 	"core->keys:account_key.create":     {},
 	"core->keys:account_key.destroy":    {},
 	"core->keys:secret.store":           {},
+	"core->keys:secret.status":          {},
 	"core->keys:secret.delete":          {},
 	"core->keys:audit.sign_tip":         {},
 	"core->keys:audit_pubkey.get":       {},
@@ -199,11 +310,12 @@ var compiledAllowlist = map[string]struct{}{
 	"sandboxd->keys:dek.unwrap":         {},
 	"sandboxd->keys:guard_pubkey.get":   {},
 
-	// -> guard (4 request kinds per ADR-015)
+	// -> guard (4 request kinds per ADR-015 + F-828 identity revocation)
 	"core->guard:guard.check":          {},
 	"core->guard:guard.config":         {},
 	"core->guard:guard.false_positive": {},
 	"core->guard:guard.events":         {},
+	"core->guard:identity.revoke":      {},
 	"engine->guard:guard.check":        {},
 	"engine->guard:guard.restore":      {},
 	"engine->guard:guard.run_end":      {},
@@ -211,14 +323,20 @@ var compiledAllowlist = map[string]struct{}{
 	"sandboxd->guard:guard.check":      {},
 
 	// -> egress (ADR-014 single egress)
-	"engine->egress:model.call":      {},
-	"engine->egress:http.proxy":      {},
-	"core->egress:http.proxy":        {},
-	"core->egress:webhook.verify":    {},
-	"core->egress:model.terms_sync":  {},
-	"core->egress:model.test":        {},
-	"guard->egress:http.proxy":       {},
-	"sandboxd->egress:http.proxy":    {},
+	"engine->egress:model.call":         {},
+	"engine->egress:http.proxy":         {},
+	"core->egress:http.proxy":           {},
+	"core->egress:webhook.verify":       {},
+	"core->egress:model.terms_sync":     {},
+	"core->egress:model.test":           {},
+	"core->egress:market.fetch":         {},
+	"core->egress:connection.test":      {},
+	"core->egress:oauth.exchange":       {},
+	"core->egress:oauth.refresh":        {},
+	"core->egress:oauth.revoke":         {},
+	"core->egress:identity.revoke":      {},
+	"guard->egress:http.proxy":          {},
+	"sandboxd->egress:http.proxy":       {},
 	"sandboxd->egress:surrogate.issue":  {},
 	"sandboxd->egress:surrogate.revoke": {},
 	"core->egress:surrogate.revoke":     {},
@@ -228,11 +346,13 @@ var compiledAllowlist = map[string]struct{}{
 	"core->sandboxd:sandbox.web_read":       {},
 	"core->sandboxd:sandbox.file_inspect":   {},
 	"core->sandboxd:sandbox.mcp_exec":       {},
+	"core->sandboxd:sandbox.plugin_check":   {},
 	"core->sandboxd:sandbox.cleanup":        {},
 	"core->sandboxd:sandbox.self_check":     {},
 	"core->sandboxd:sandbox.records":        {},
 	"core->sandboxd:sandbox.revoke_digest":  {},
 	"core->sandboxd:sandbox.profile_limits": {},
+	"core->sandboxd:identity.revoke":        {},
 	"engine->sandboxd:sandbox.status":       {},
 	"engine->sandboxd:sandbox.web_read":     {},
 	"engine->sandboxd:sandbox.file_inspect": {},
@@ -240,21 +360,29 @@ var compiledAllowlist = map[string]struct{}{
 	"engine->sandboxd:sandbox.cleanup":      {},
 
 	// -> engine
-	"core->engine:run.trigger":        {},
-	"core->engine:run.resume":         {},
-	"core->engine:run.emergency_stop": {},
-	"core->engine:run.test":           {},
-	"core->engine:run.compare":        {},
-	"core->engine:run.status":         {},
-	"core->engine:agent.unpause":      {},
-	"core->engine:plugin.invalidate":  {},
+	"core->engine:run.trigger":          {},
+	"core->engine:run.resume":           {},
+	"core->engine:run.emergency_stop":   {},
+	"core->engine:run.test":             {},
+	"core->engine:run.compare":          {},
+	"core->engine:run.status":           {},
+	"core->engine:agent.unpause":        {},
+	"core->engine:plugin.invalidate":    {},
+	"core->engine:plugin.storage_purge": {},
+	"core->engine:plugin.storage_op":    {},
+	"core->engine:identity.revoke":      {},
+	"sandboxd->engine:plugin.storage_op": {},
 
-	// -> core (internal plugin check, run updates & audit append)
-	"engine->core:plugin.check":  {},
-	"engine->core:run.update":    {},
-	"engine->core:audit.append":  {},
-	"guard->core:audit.append":   {},
-	"egress->core:audit.append":  {},
+	// -> core (internal plugin check, run updates, usage metering & audit append)
+	"engine->core:plugin.check":    {},
+	"engine->core:run.update":      {},
+	"engine->core:usage.record":    {},
+	"guard->core:usage.record":     {},
+	"egress->core:usage.record":    {},
+	"sandboxd->core:usage.record":  {},
+	"engine->core:audit.append":    {},
+	"guard->core:audit.append":     {},
+	"egress->core:audit.append":    {},
 	"sandboxd->core:audit.append":  {},
 	"sandboxd->core:sandbox.alert": {},
 	"keys->core:audit.append":      {},
@@ -275,14 +403,25 @@ func CallerFromContext(ctx context.Context) (Role, bool) {
 	return r, ok
 }
 
-// RequireCaller wraps an HTTP handler with F-828 Ed25519 token & allowlist enforcement.
+// RequireCaller wraps an HTTP handler with F-828 Ed25519 token, revocation, & allowlist enforcement.
 func RequireCaller(id *Identity, action string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := r.Header.Get(HeaderServiceToken)
-		claims, err := id.VerifyToken(tok, action, time.Now())
+		now := time.Now()
+		if id != nil {
+			now = id.nowUTC()
+		}
+		claims, err := id.VerifyToken(tok, action, now)
 		if err != nil {
+			if id != nil {
+				var caller Role
+				if claims != nil {
+					caller = claims.Caller
+				}
+				id.recordDenial(caller)
+			}
 			status := http.StatusUnauthorized
-			if errors.Is(err, ErrCallForbidden) {
+			if errors.Is(err, ErrCallForbidden) || errors.Is(err, ErrRoleRevoked) {
 				status = http.StatusForbidden
 			}
 			http.Error(w, err.Error(), status)

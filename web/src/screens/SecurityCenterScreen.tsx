@@ -1,34 +1,131 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
-import { AlertTriangleIcon, CheckCircleIcon, LockIcon, PlusIcon, ShieldIcon, TrashIcon, XCircleIcon } from "../components/Icons";
-import { StatusBadge } from "../components/StatusBadge";
+import {
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  LockIcon,
+  PlusIcon,
+  ShieldIcon,
+  TrashIcon,
+  XCircleIcon,
+} from "../components/Icons";
+import { OD121_PREVIEW_ACK_COPY } from "../components/SetupWizard";
+import { StatusBadge, type BadgeVariant } from "../components/StatusBadge";
+import { ReauthCancelledError } from "../lib/api";
 import { formatGuardVerdict, formatSandboxMode, formatTime } from "../lib/format";
 import type {
   AuditStatus,
   Connection,
+  ConnectionDeleteResult,
+  ConnectionTestResult,
   GuardEvent,
   KnowledgeDoc,
   MemoryItem,
   SandboxStatus,
+  User,
 } from "../lib/types";
 
 const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MiB
 
+const CONNECTION_SCOPE_OPTIONS: Array<{
+  id: "read_only" | "write" | "act_on_behalf";
+  label: string;
+  desc: string;
+}> = [
+  { id: "read_only", label: "읽기 전용 (read_only · 기본)", desc: "외부 서비스 데이터를 조회만 해요." },
+  { id: "write", label: "쓰기 (write)", desc: "초안 작성·항목 기록 등 쓰기 작업을 허용해요." },
+  { id: "act_on_behalf", label: "대신 행동하기 (act_on_behalf)", desc: "외부 발송·전송 등 대리 행동을 허용해요 (승인 필수)." },
+];
+
+const SCOPE_ORDER: Record<string, number> = {
+  read_only: 1,
+  write: 2,
+  act_on_behalf: 3,
+};
+
+function formatConnectionStatus(status?: string): { label: string; variant: BadgeVariant } {
+  switch ((status || "connected").toLowerCase()) {
+    case "connected":
+      return { label: "연결됨", variant: "success" };
+    case "unverified":
+      return { label: "미확인", variant: "info" };
+    case "reconnect_required":
+    case "expired":
+      return { label: "다시 연결 필요", variant: "warning" };
+    case "paused":
+      return { label: "일시 중지됨", variant: "warning" };
+    case "disconnecting":
+      return { label: "연결 끊는 중", variant: "neutral" };
+    case "revoked":
+      return { label: "해제됨", variant: "danger" };
+    default:
+      return { label: status || "연결됨", variant: "neutral" };
+  }
+}
+
+function formatScopeLabel(scope: string): string {
+  switch (scope) {
+    case "read_only":
+      return "읽기 전용";
+    case "write":
+      return "쓰기";
+    case "act_on_behalf":
+      return "대신 행동하기";
+    default:
+      return scope;
+  }
+}
+
+function parseConnScopes(conn: Connection): string[] {
+  if (Array.isArray(conn.selected_scopes) && conn.selected_scopes.length > 0) {
+    return conn.selected_scopes;
+  }
+  if (!conn.scope) return ["read_only"];
+  const known = conn.scope
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s === "read_only" || s === "write" || s === "act_on_behalf");
+  return known.length > 0 ? known : ["read_only"];
+}
+
+function isScopeWidened(before: string[], after: string[]): boolean {
+  const prevSet = new Set(before);
+  for (const s of after) {
+    if (!prevSet.has(s)) return true;
+  }
+  const prevMax = Math.max(0, ...before.map((s) => SCOPE_ORDER[s] ?? 1));
+  const nextMax = Math.max(0, ...after.map((s) => SCOPE_ORDER[s] ?? 1));
+  return nextMax > prevMax;
+}
+
+export interface AddConnectionInput {
+  service_name: string;
+  host: string;
+  auth_method?: "api_key" | "delegated_auth";
+  scope: string;
+  selected_scopes?: string[];
+  secret_value: string;
+  test_url?: string;
+  preview_ack?: boolean;
+}
+
 export interface SecurityCenterScreenProps {
+  user?: User;
   sandboxStatus: SandboxStatus;
   auditStatus: AuditStatus;
   guardEvents: GuardEvent[];
   connections: Connection[];
   knowledge: KnowledgeDoc[];
   memories: MemoryItem[];
+  onGoSettings?: () => void;
   onVerifyAudit: () => Promise<AuditStatus>;
-  onAddConnection: (input: {
-    service_name: string;
-    host: string;
-    scope: string;
-    secret_value: string;
-  }) => Promise<void>;
-  onDeleteConnection: (connectionId: string, deleteMemories: boolean) => Promise<void>;
+  onAddConnection: (input: AddConnectionInput) => Promise<void>;
+  onTestConnection?: (connectionId: string) => Promise<ConnectionTestResult>;
+  onUpdateConnection?: (
+    connectionId: string,
+    input: { selected_scopes?: string[]; resume?: boolean; isWidening?: boolean }
+  ) => Promise<Connection | void>;
+  onDeleteConnection: (connectionId: string, deleteMemories: boolean) => Promise<ConnectionDeleteResult | void>;
   onUploadKnowledge: (input: { filename: string; content: string }) => Promise<void>;
   onDeleteKnowledge: (docId: string) => Promise<void>;
   onUpdateMemory?: (memoryId: string, content: string) => Promise<void>;
@@ -36,23 +133,21 @@ export interface SecurityCenterScreenProps {
 }
 
 /**
- * UX-S-08 — Security Center (restored for M0 per OD-164)
- * - Guard Block/Mask Event Log
- * - Sandbox Isolation Status (F-502, OD-166)
- * - 1-Click Hash-Chain Audit Integrity Verifier (QA-17)
- * - External Connections & Scope Control (OD-28)
- * - Knowledge Documents (external provenance + immediate physical delete QA-18)
- * - Agent Memories (incl. third_party filter & instant forget F-913/F-914)
+ * UX-S-08 — Security Center (F-813, F-502, QA-17, QA-18, F-913/F-914)
  */
 export function SecurityCenterScreen({
+  user,
   sandboxStatus,
   auditStatus,
   guardEvents,
   connections,
   knowledge,
   memories,
+  onGoSettings,
   onVerifyAudit,
   onAddConnection,
+  onTestConnection,
+  onUpdateConnection,
   onDeleteConnection,
   onUploadKnowledge,
   onDeleteKnowledge,
@@ -64,15 +159,28 @@ export function SecurityCenterScreen({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
-  // New Connection modal state
+  // F-813 New Connection modal state
   const [connOpen, setConnOpen] = useState(false);
   const [connBusy, setConnBusy] = useState(false);
   const [connError, setConnError] = useState<string | null>(null);
   const [svcName, setSvcName] = useState("");
   const [host, setHost] = useState("");
-  const [scope, setScope] = useState("읽기 전용");
+  const [authMethod, setAuthMethod] = useState<"api_key" | "delegated_auth">("api_key");
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(["read_only"]);
   const [secretVal, setSecretVal] = useState("");
-  const [cascadeDeleteMem, setCascadeDeleteMem] = useState(true);
+  const [testUrl, setTestUrl] = useState("");
+  const [firstConnPreviewAck, setFirstConnPreviewAck] = useState(false);
+
+  // F-813 Per-connection test feedback, scope editor, & disconnect dialog/summary
+  const [connTestFeedback, setConnTestFeedback] = useState<Record<string, ConnectionTestResult>>({});
+  const [editingScopeConnId, setEditingScopeConnId] = useState<string | null>(null);
+  const [draftScopes, setDraftScopes] = useState<string[]>(["read_only"]);
+  const [disconnectModalConn, setDisconnectModalConn] = useState<Connection | null>(null);
+  const [cascadeDeleteMem, setCascadeDeleteMem] = useState(false);
+  const [disconnectSummary, setDisconnectSummary] = useState<{
+    serviceName: string;
+    result: ConnectionDeleteResult;
+  } | null>(null);
 
   // Knowledge upload state
   const [docFilename, setDocFilename] = useState("");
@@ -90,18 +198,32 @@ export function SecurityCenterScreen({
     sandboxStatus.mode.toLowerCase().includes("none") ||
     sandboxStatus.mode.toLowerCase().includes("disabled");
 
+  const mfaMissing = Boolean(user && !user.mfa_enabled);
+  const inRecoveryCooldown = Boolean(
+    user?.recovery_cooldown_until && new Date(user.recovery_cooldown_until).getTime() > Date.now()
+  );
+
   useEffect(() => {
-    if (!connOpen) return;
+    if (!connOpen && !disconnectModalConn) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !connBusy) {
+      if (e.key === "Escape" && !connBusy && busyId === null) {
         e.preventDefault();
         setConnOpen(false);
         setConnError(null);
+        setDisconnectModalConn(null);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [connOpen, connBusy]);
+  }, [connOpen, disconnectModalConn, connBusy, busyId]);
+
+  function toggleScopeInList(list: string[], scopeId: string): string[] {
+    if (list.includes(scopeId)) {
+      const next = list.filter((s) => s !== scopeId);
+      return next.length > 0 ? next : ["read_only"];
+    }
+    return [...list, scopeId];
+  }
 
   async function handleVerifyAudit() {
     setVerifyingAudit(true);
@@ -117,33 +239,108 @@ export function SecurityCenterScreen({
 
   async function handleAddConnection(e: FormEvent) {
     e.preventDefault();
-    if (!svcName.trim() || !host.trim() || !secretVal.trim()) return;
-    setConnBusy(true);
     setConnError(null);
+    if (!svcName.trim() || !host.trim()) {
+      setConnError("서비스 이름과 호스트 도메인을 모두 입력해 주세요.");
+      return;
+    }
+    if (!secretVal.trim()) {
+      setConnError("비어 있지 않은 연결 키 또는 토큰을 입력해 주세요.");
+      return;
+    }
+    if (connections.length === 0 && !firstConnPreviewAck) {
+      setConnError("첫 외부 계정 연결 전 개발자 미리보기 안내 확인에 체크해 주세요.");
+      return;
+    }
+    const scopes = selectedScopes.length > 0 ? selectedScopes : ["read_only"];
+    setConnBusy(true);
     try {
       await onAddConnection({
         service_name: svcName.trim(),
         host: host.trim(),
-        scope: scope.trim() || "읽기 전용",
-        secret_value: secretVal,
+        auth_method: authMethod,
+        scope: scopes.join(", "),
+        selected_scopes: scopes,
+        secret_value: secretVal.trim(),
+        test_url: testUrl.trim() || undefined,
+        preview_ack: connections.length === 0 ? true : undefined,
       });
       setSvcName("");
       setHost("");
       setSecretVal("");
+      setTestUrl("");
+      setAuthMethod("api_key");
+      setSelectedScopes(["read_only"]);
+      setFirstConnPreviewAck(false);
       setConnOpen(false);
     } catch (err) {
-      setConnError(err instanceof Error ? err.message : "외부 계정 연결에 실패했어요.");
+      if (!(err instanceof ReauthCancelledError)) {
+        setConnError(err instanceof Error ? err.message : "외부 계정 연결에 실패했어요.");
+      }
     } finally {
       setConnBusy(false);
     }
   }
 
-  async function handleConfirmDeleteConnection(connId: string) {
-    setBusyId(`conn:${connId}`);
+  async function handleTestConn(connId: string) {
+    if (!onTestConnection) return;
+    setBusyId(`test:${connId}`);
     setSectionError(null);
     try {
-      await onDeleteConnection(connId, cascadeDeleteMem);
-      setConfirmDeleteKey(null);
+      const res = await onTestConnection(connId);
+      setConnTestFeedback((prev) => ({ ...prev, [connId]: res }));
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "연결 시험을 실행하지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSaveScopes(conn: Connection) {
+    if (!onUpdateConnection) return;
+    const before = parseConnScopes(conn);
+    const next = draftScopes.length > 0 ? draftScopes : ["read_only"];
+    const widening = isScopeWidened(before, next);
+    setBusyId(`scope:${conn.id}`);
+    setSectionError(null);
+    try {
+      await onUpdateConnection(conn.id, { selected_scopes: next, isWidening: widening });
+      setEditingScopeConnId(null);
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        setSectionError(err instanceof Error ? err.message : "허용 범위를 변경하지 못했어요.");
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleResumeConn(conn: Connection) {
+    if (!onUpdateConnection) return;
+    setBusyId(`resume:${conn.id}`);
+    setSectionError(null);
+    try {
+      await onUpdateConnection(conn.id, { resume: true });
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        setSectionError(err instanceof Error ? err.message : "연결을 다시 켜지 못했어요.");
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConfirmDisconnect() {
+    if (!disconnectModalConn) return;
+    const target = disconnectModalConn;
+    setBusyId(`conn:${target.id}`);
+    setSectionError(null);
+    try {
+      const res = await onDeleteConnection(target.id, cascadeDeleteMem);
+      setDisconnectModalConn(null);
+      if (res && typeof res === "object") {
+        setDisconnectSummary({ serviceName: target.service_name, result: res });
+      }
     } catch (err) {
       setSectionError(err instanceof Error ? err.message : "연결을 끊지 못했어요.");
     } finally {
@@ -228,9 +425,7 @@ export function SecurityCenterScreen({
   }
 
   const visibleMemories =
-    memoryFilter === "third_party"
-      ? memories.filter((m) => m.subject === "third_party")
-      : memories;
+    memoryFilter === "third_party" ? memories.filter((m) => m.subject === "third_party") : memories;
 
   return (
     <div className="dd-stack dd-stack--lg">
@@ -267,7 +462,7 @@ export function SecurityCenterScreen({
         </div>
       )}
 
-      {/* Top Protection Banner — honestly reflects audit tamper or no_isolation (P1-15) */}
+      {/* Top Protection Banner */}
       <section
         className="dd-card dd-row dd-row--between"
         style={{
@@ -396,20 +591,26 @@ export function SecurityCenterScreen({
         )}
       </section>
 
-      {/* External Connections (OD-28) */}
-      <section className="dd-card dd-stack">
+      {/* External Connections (F-813 / OD-28) */}
+      <section className="dd-card dd-stack" aria-labelledby="connections-heading">
         <div className="dd-row dd-row--between">
           <div>
-            <h2 style={{ margin: 0, fontSize: 19 }}>연결된 외부 계정 ({connections.length})</h2>
+            <h2 id="connections-heading" style={{ margin: 0, fontSize: 19 }}>
+              연결된 외부 계정 ({connections.length})
+            </h2>
             <p className="dd-help" style={{ margin: "2px 0 0" }}>
-              연결 정보(API 키·토큰)는 금고에 암호화 저장되며 화면에 다시 표시되지 않아요.
+              연결 정보(API 키·위임 토큰)는 암호화 금고에 저장되며 화면에 다시 표시되지 않아요. 브라우저 세션 방식은 지원하지 않아요.
             </p>
           </div>
           <button
             type="button"
             className="dd-btn dd-btn--secondary dd-btn--sm"
+            disabled={mfaMissing || inRecoveryCooldown}
             onClick={() => {
               setConnError(null);
+              setSelectedScopes(["read_only"]);
+              setAuthMethod("api_key");
+              setFirstConnPreviewAck(false);
               setConnOpen(true);
             }}
           >
@@ -417,70 +618,248 @@ export function SecurityCenterScreen({
           </button>
         </div>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 14 }}>
-          <input
-            type="checkbox"
-            checked={cascadeDeleteMem}
-            onChange={(e) => setCascadeDeleteMem(e.target.checked)}
-            style={{ width: 18, height: 18, accentColor: "var(--color-primary-600)" }}
-          />
-          <span>연결을 끊을 때 이 계정에서 쌓인 기억도 함께 지우기 (OD-28)</span>
-        </label>
+        {/* MFA Prerequisite Warning (F-813) */}
+        {mfaMissing && (
+          <div
+            data-testid="connections-mfa-warning"
+            className="dd-card dd-row dd-row--between"
+            style={{
+              padding: "var(--space-3) var(--space-4)",
+              background: "var(--status-warning-bg-subtle)",
+              color: "var(--status-warning-text)",
+            }}
+          >
+            <div className="dd-row" style={{ gap: 8 }}>
+              <AlertTriangleIcon size={18} />
+              <span style={{ fontSize: 14, fontWeight: 600 }}>
+                외부 계정을 연결하거나 일시 중지된 연결을 다시 켜려면 먼저 다중 인증(TOTP)을 켜야 해요.
+              </span>
+            </div>
+            {onGoSettings && (
+              <button type="button" className="dd-btn dd-btn--secondary dd-btn--sm" onClick={onGoSettings}>
+                설정에서 다중 인증 켜기
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Recovery Code 24h Cooldown Warning */}
+        {inRecoveryCooldown && user?.recovery_cooldown_until && (
+          <div
+            className="dd-card"
+            style={{
+              padding: "var(--space-3) var(--space-4)",
+              background: "var(--status-warning-bg-subtle)",
+              color: "var(--status-warning-text)",
+              fontSize: 14,
+              fontWeight: 600,
+            }}
+          >
+            복구 코드 로그인 보호 기간 중이에요 ({formatTime(user.recovery_cooldown_until)}까지 외부 계정 연결 추가·재개가 제한돼요).
+          </div>
+        )}
+
+        {/* Post-disconnect summary (F-813) */}
+        {disconnectSummary && (
+          <div
+            data-testid="connection-disconnect-summary"
+            className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+            style={{ padding: "var(--space-4)" }}
+          >
+            <div className="dd-row dd-row--between">
+              <strong>&quot;{disconnectSummary.serviceName}&quot; 연결을 끊었어요</strong>
+              <button
+                type="button"
+                className="dd-btn dd-btn--ghost dd-btn--sm"
+                onClick={() => setDisconnectSummary(null)}
+              >
+                닫기
+              </button>
+            </div>
+            <div className="dd-help">
+              동기화된 자료 삭제: <strong>{disconnectSummary.result.deleted_docs}건</strong> · 기억 삭제:{" "}
+              <strong>{disconnectSummary.result.deleted_memories}건</strong>
+            </div>
+            {disconnectSummary.result.retained_notice && (
+              <div className="dd-help">{disconnectSummary.result.retained_notice}</div>
+            )}
+            {disconnectSummary.result.manual_revoke_notice && (
+              <div
+                style={{
+                  padding: "var(--space-2) var(--space-3)",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--status-warning-bg-subtle)",
+                  color: "var(--status-warning-text)",
+                  fontSize: 13,
+                  fontWeight: 600,
+                }}
+              >
+                직접 해제 안내: {disconnectSummary.result.manual_revoke_notice}
+              </div>
+            )}
+          </div>
+        )}
 
         {connections.length === 0 ? (
           <p className="dd-card__desc">아직 연결된 외부 계정이 없어요.</p>
         ) : (
           <div className="dd-stack dd-stack--sm">
             {connections.map((conn) => {
-              const delKey = `conn:${conn.id}`;
-              const confirming = confirmDeleteKey === delKey;
+              const st = formatConnectionStatus(conn.status);
+              const scopes = parseConnScopes(conn);
+              const testRes = connTestFeedback[conn.id];
+              const isEditingScopes = editingScopeConnId === conn.id;
+              const isPaused = (conn.status || "").toLowerCase() === "paused";
+              const willWiden = isEditingScopes && isScopeWidened(scopes, draftScopes);
+
               return (
                 <div
                   key={conn.id}
-                  className="dd-row dd-row--between"
-                  style={{
-                    padding: "var(--space-3) var(--space-4)",
-                    borderRadius: "var(--radius-md)",
-                    background: "var(--bg-sunken)",
-                  }}
+                  className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+                  style={{ padding: "var(--space-3) var(--space-4)" }}
                 >
-                  <div>
-                    <div className="dd-row" style={{ gap: 8 }}>
-                      <strong>{conn.service_name}</strong>
-                      <StatusBadge variant="success" label="연결됨" icon="lock" />
+                  <div className="dd-row dd-row--between" style={{ alignItems: "flex-start" }}>
+                    <div className="dd-stack" style={{ gap: 4 }}>
+                      <div className="dd-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <strong>{conn.service_name}</strong>
+                        <StatusBadge variant={st.variant} label={st.label} icon="lock" />
+                        <StatusBadge
+                          variant="neutral"
+                          label={conn.auth_method === "delegated_auth" ? "위임 인증 (OAuth)" : "API 키"}
+                        />
+                      </div>
+                      <div className="dd-help">
+                        호스트: <code className="dd-mono">{conn.host}</code> · 허용 범위:{" "}
+                        {scopes.map(formatScopeLabel).join(", ")} · 비밀번호/키: [보이지 않음]
+                      </div>
+                      {(conn.last_tested_at || conn.token_expires_at) && (
+                        <div className="dd-help">
+                          {conn.last_tested_at ? `최근 시험: ${formatTime(conn.last_tested_at)}` : ""}
+                          {conn.last_tested_at && conn.token_expires_at ? " · " : ""}
+                          {conn.token_expires_at ? `토큰 만료: ${formatTime(conn.token_expires_at)}` : ""}
+                        </div>
+                      )}
+                      {conn.last_test_error && !testRes && (
+                        <div style={{ color: "var(--status-danger-text)", fontSize: 13, fontWeight: 600 }}>
+                          최근 시험 오류: {conn.last_test_error}
+                        </div>
+                      )}
+                      {testRes && (
+                        <div
+                          role="status"
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: testRes.ok ? "var(--status-success-text)" : "var(--status-danger-text)",
+                          }}
+                        >
+                          {testRes.ok
+                            ? `연결 시험 통과 (HTTP ${testRes.status_code} · TLS ${testRes.tls_verified ? "검증됨" : "미검증"} · ${testRes.latency_ms}ms)`
+                            : testRes.error_summary || `연결 시험 실패 (HTTP ${testRes.status_code || "오류"})`}
+                        </div>
+                      )}
                     </div>
-                    <div className="dd-help">
-                      호스트: {conn.host} · 허용 범위: {conn.scope} · 비밀번호/키: [보이지 않음]
+
+                    <div className="dd-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      {onTestConnection && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--secondary dd-btn--sm"
+                          onClick={() => void handleTestConn(conn.id)}
+                          disabled={busyId !== null}
+                        >
+                          {busyId === `test:${conn.id}` ? "시험 중..." : "연결 시험"}
+                        </button>
+                      )}
+                      {onUpdateConnection && isPaused && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--primary dd-btn--sm"
+                          onClick={() => void handleResumeConn(conn)}
+                          disabled={busyId !== null || mfaMissing || inRecoveryCooldown}
+                        >
+                          {busyId === `resume:${conn.id}` ? "켜는 중..." : "다시 켜기"}
+                        </button>
+                      )}
+                      {onUpdateConnection && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--secondary dd-btn--sm"
+                          onClick={() => {
+                            if (isEditingScopes) {
+                              setEditingScopeConnId(null);
+                            } else {
+                              setEditingScopeConnId(conn.id);
+                              setDraftScopes(scopes);
+                            }
+                          }}
+                          disabled={busyId !== null}
+                        >
+                          {isEditingScopes ? "범위 닫기" : "범위 변경"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                        onClick={() => {
+                          setCascadeDeleteMem(false);
+                          setDisconnectModalConn(conn);
+                        }}
+                        disabled={busyId !== null}
+                      >
+                        <TrashIcon size={15} /> 연결 끊기
+                      </button>
                     </div>
                   </div>
-                  {confirming ? (
-                    <div className="dd-row" style={{ gap: 6 }}>
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--ghost dd-btn--sm"
-                        onClick={() => setConfirmDeleteKey(null)}
-                        disabled={busyId === delKey}
-                      >
-                        취소
-                      </button>
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--danger dd-btn--sm"
-                        onClick={() => void handleConfirmDeleteConnection(conn.id)}
-                        disabled={busyId === delKey}
-                      >
-                        {busyId === delKey ? "끊는 중..." : "연결 끊기 확인"}
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="dd-btn dd-btn--danger-outline dd-btn--sm"
-                      onClick={() => setConfirmDeleteKey(delKey)}
-                      disabled={busyId !== null}
+
+                  {/* Scope Narrow/Widen Editor */}
+                  {isEditingScopes && (
+                    <div
+                      className="dd-card dd-stack dd-stack--sm"
+                      style={{ padding: "var(--space-3) var(--space-4)", background: "var(--bg-surface)" }}
                     >
-                      <TrashIcon size={15} /> 연결 끊기
-                    </button>
+                      <strong style={{ fontSize: 14 }}>허용 범위 조정</strong>
+                      {CONNECTION_SCOPE_OPTIONS.map((opt) => (
+                        <label
+                          key={opt.id}
+                          style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 14, cursor: "pointer" }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={draftScopes.includes(opt.id)}
+                            onChange={() => setDraftScopes((prev) => toggleScopeInList(prev, opt.id))}
+                            style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                          />
+                          <span>
+                            <strong>{opt.label}</strong> — <span className="dd-help">{opt.desc}</span>
+                          </span>
+                        </label>
+                      ))}
+                      <div className="dd-row dd-row--between">
+                        <span className="dd-help">
+                          {willWiden
+                            ? "범위를 넓히려면 본인 재확인이 필요해요."
+                            : "범위를 좁히는 변경은 재확인 없이 바로 적용돼요."}
+                        </span>
+                        <div className="dd-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="dd-btn dd-btn--ghost dd-btn--sm"
+                            onClick={() => setEditingScopeConnId(null)}
+                          >
+                            취소
+                          </button>
+                          <button
+                            type="button"
+                            className="dd-btn dd-btn--primary dd-btn--sm"
+                            onClick={() => void handleSaveScopes(conn)}
+                            disabled={busyId === `scope:${conn.id}`}
+                          >
+                            {busyId === `scope:${conn.id}` ? "적용 중..." : "범위 저장"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               );
@@ -745,7 +1124,7 @@ export function SecurityCenterScreen({
         )}
       </section>
 
-      {/* Add External Connection Modal */}
+      {/* Add External Connection Modal (F-813) */}
       {connOpen && (
         <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-conn-title">
           <div className="dd-modal dd-stack">
@@ -753,7 +1132,8 @@ export function SecurityCenterScreen({
               외부 계정 연결 추가
             </h2>
             <p className="dd-help" style={{ margin: 0 }}>
-              <LockIcon size={14} style={{ verticalAlign: "middle" }} /> 입력한 비밀 값은 암호화 금고에 저장되고 이후 화면에는 보이지 않아요.
+              <LockIcon size={14} style={{ verticalAlign: "middle" }} /> 입력한 비밀 값은 암호화 금고에 저장되고 이후
+              화면에는 보이지 않아요. 연결 추가 시 본인 재확인을 거쳐요.
             </p>
             <form onSubmit={handleAddConnection} className="dd-stack">
               <div className="dd-field">
@@ -770,6 +1150,7 @@ export function SecurityCenterScreen({
                   required
                 />
               </div>
+
               <div className="dd-field">
                 <label htmlFor="conn-host" className="dd-label">
                   호스트 도메인
@@ -784,37 +1165,100 @@ export function SecurityCenterScreen({
                   required
                 />
               </div>
+
               <div className="dd-field">
-                <label htmlFor="conn-scope" className="dd-label">
-                  허용 범위
+                <label htmlFor="conn-auth-method" className="dd-label">
+                  인증 방식
                 </label>
-                <input
-                  id="conn-scope"
-                  type="text"
-                  className="dd-input"
-                  value={scope}
-                  onChange={(e) => setScope(e.target.value)}
-                />
+                <select
+                  id="conn-auth-method"
+                  className="dd-select"
+                  value={authMethod}
+                  onChange={(e) => setAuthMethod(e.target.value as "api_key" | "delegated_auth")}
+                >
+                  <option value="api_key">API 키 (api_key)</option>
+                  <option value="delegated_auth">위임 인증 (OAuth · delegated_auth)</option>
+                </select>
+                <span className="dd-help">
+                  브라우저 세션(쿠키·대리 로그인) 방식은 보안 정책상 지원하지 않아요.
+                </span>
               </div>
+
+              <fieldset
+                className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+                style={{ padding: "var(--space-3) var(--space-4)", border: "1px solid var(--border-default)", margin: 0 }}
+              >
+                <legend style={{ fontWeight: 700, fontSize: 14, padding: "0 4px" }}>
+                  허용 범위 (가장 좁은 읽기 전용이 기본이에요)
+                </legend>
+                {CONNECTION_SCOPE_OPTIONS.map((opt) => (
+                  <label
+                    key={opt.id}
+                    style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 14, cursor: "pointer" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedScopes.includes(opt.id)}
+                      onChange={() => setSelectedScopes((prev) => toggleScopeInList(prev, opt.id))}
+                      style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                    />
+                    <span>
+                      <strong>{opt.label}</strong>
+                      <div className="dd-help">{opt.desc}</div>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+
               <div className="dd-field">
                 <label htmlFor="conn-secret" className="dd-label">
-                  연결 키 / 토큰
+                  {authMethod === "delegated_auth" ? "위임 인증 토큰 (OAuth Access Token)" : "연결 키 / API 토큰"}
                 </label>
                 <input
                   id="conn-secret"
                   type="password"
                   className="dd-input"
-                  placeholder="비밀 토큰을 입력하세요"
+                  placeholder="비어 있지 않은 비밀 토큰을 입력하세요"
                   value={secretVal}
                   onChange={(e) => setSecretVal(e.target.value)}
+                  autoComplete="off"
                   required
                 />
               </div>
+
+              <div className="dd-field">
+                <label htmlFor="conn-test-url" className="dd-label">
+                  연결 시험 URL (선택 · HTTPS)
+                </label>
+                <input
+                  id="conn-test-url"
+                  type="url"
+                  className="dd-input"
+                  placeholder="https://api.example.com/health"
+                  value={testUrl}
+                  onChange={(e) => setTestUrl(e.target.value)}
+                />
+              </div>
+
+              {connections.length === 0 && (
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 10, fontSize: 14, cursor: "pointer" }}>
+                  <input
+                    id="conn-first-preview-ack"
+                    type="checkbox"
+                    checked={firstConnPreviewAck}
+                    onChange={(e) => setFirstConnPreviewAck(e.target.checked)}
+                    style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                  />
+                  <span>{OD121_PREVIEW_ACK_COPY}</span>
+                </label>
+              )}
+
               {connError && (
                 <p role="alert" style={{ margin: 0, color: "var(--status-danger-text)", fontSize: 14, fontWeight: 600 }}>
                   {connError}
                 </p>
               )}
+
               <div className="dd-row" style={{ justifyContent: "flex-end" }}>
                 <button
                   type="button"
@@ -828,10 +1272,63 @@ export function SecurityCenterScreen({
                   취소
                 </button>
                 <button type="submit" className="dd-btn dd-btn--primary" disabled={connBusy}>
-                  {connBusy ? "연결 중..." : "안전하게 연결하기"}
+                  {connBusy ? "연결 중..." : "본인 확인하고 안전하게 연결하기"}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Upgraded Disconnect Dialog (F-813 / OD-28) */}
+      {disconnectModalConn && (
+        <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="disconnect-conn-title">
+          <div className="dd-modal dd-stack">
+            <h2 id="disconnect-conn-title" style={{ margin: 0, fontSize: 20 }}>
+              &quot;{disconnectModalConn.service_name}&quot; 연결을 끊을까요?
+            </h2>
+
+            <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+              <div style={{ fontSize: 14 }}>
+                <strong>자동으로 지워지는 항목</strong>
+                <div className="dd-help" style={{ marginTop: 2 }}>
+                  저장된 API 키·토큰과 이 연결에서 동기화된 외부 자료는 즉시 자동으로 삭제돼요.
+                </div>
+              </div>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 14, cursor: "pointer" }}>
+                <input
+                  id="disconnect-delete-memories"
+                  type="checkbox"
+                  checked={cascadeDeleteMem}
+                  onChange={(e) => setCascadeDeleteMem(e.target.checked)}
+                  style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                />
+                <span>이 외부 계정에서 쌓인 에이전트 기억도 함께 지우기 (OD-28)</span>
+              </label>
+              <div className="dd-help">
+                연결을 끊은 뒤에도 외부 서비스({disconnectModalConn.host}) 쪽에서 직접 토큰·앱 권한을 폐기해야 완전히
+                해제되는 경우가 있어요.
+              </div>
+            </div>
+
+            <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary"
+                onClick={() => setDisconnectModalConn(null)}
+                disabled={busyId === `conn:${disconnectModalConn.id}`}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                className="dd-btn dd-btn--danger"
+                onClick={() => void handleConfirmDisconnect()}
+                disabled={busyId === `conn:${disconnectModalConn.id}`}
+              >
+                {busyId === `conn:${disconnectModalConn.id}` ? "끊는 중..." : "연결 끊기 확인"}
+              </button>
+            </div>
           </div>
         </div>
       )}

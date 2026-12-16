@@ -151,6 +151,9 @@ type StoreSecretReq struct {
 	WorkspaceID        string   `json:"workspace_id"`
 	SecretID           string   `json:"secret_id"`
 	Name               string   `json:"name"`
+	Kind               string   `json:"kind,omitempty"`          // oauth_token | api_key | provider_key | webhook_secret | plugin_secret | publisher_test (F-812)
+	IssuerDomain       string   `json:"issuer_domain,omitempty"` // F-812 OAuth issuer metadata
+	ExpiresAt          int64    `json:"expires_at,omitempty"`    // F-812 Unix timestamp (0 = non-expiring)
 	AllowedHosts       []string `json:"allowed_hosts"`
 	SecretValue        string   `json:"secret_value"`
 	IsPlatformProvider bool     `json:"is_platform_provider,omitempty"`
@@ -160,6 +163,7 @@ type StoreSecretResp struct {
 	SecretID    string `json:"secret_id"`
 	Fingerprint string `json:"fingerprint"`
 	KeyVersion  int    `json:"key_version"`
+	ExpiresAt   int64  `json:"expires_at,omitempty"`
 }
 
 type ReleaseSecretReq struct {
@@ -171,11 +175,42 @@ type ReleaseSecretReq struct {
 
 type ReleaseSecretResp struct {
 	SecretValue string `json:"secret_value"`
+	Kind        string `json:"kind,omitempty"`
+	ExpiresAt   int64  `json:"expires_at,omitempty"`
 }
 
 type DeleteSecretReq struct {
 	WorkspaceID string `json:"workspace_id"`
 	SecretID    string `json:"secret_id"`
+}
+
+// SetSecretStatusReq transitions a vault secret between active, paused (MFA-off), and revoking (disconnect retry) (F-812/F-813).
+type SetSecretStatusReq struct {
+	WorkspaceID string `json:"workspace_id"`
+	SecretID    string `json:"secret_id"`
+	Status      string `json:"status"` // active | paused | revoking
+}
+
+// SecretMetaResp returns non-secret metadata for a vault secret (NEVER plaintext).
+type SecretMetaResp struct {
+	SecretID   string `json:"secret_id"`
+	Kind       string `json:"kind,omitempty"`
+	Status     string `json:"status"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
+	LastUsedAt int64  `json:"last_used_at,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+}
+
+// IdentityRevokeReq revokes a peer role's service identity immediately across the mesh (F-828 TC-828-9).
+type IdentityRevokeReq struct {
+	Role   string `json:"role"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type IdentityRevokeResp struct {
+	Role      string    `json:"role"`
+	Revoked   bool      `json:"revoked"`
+	RevokedAt time.Time `json:"revoked_at"`
 }
 
 // --- Guard RPC (CP-23 / CP-24, ADR-015) ---
@@ -773,36 +808,64 @@ type AgentRuntimeSpec struct {
 	ApprovalWaitTimeoutSecs int                    `json:"approval_wait_timeout_secs,omitempty"` // F-104/F-314 (default 3600s, 300..86400)
 	TriggerWaitTimeoutSecs  int                    `json:"trigger_wait_timeout_secs,omitempty"`  // F-314 shorter-only trigger deadline
 	ChannelKind             string                 `json:"channel_kind,omitempty"`               // F-437 default in_app
+	Locale                  string                 `json:"locale,omitempty"`                     // F-521 workspace D-03 locale
+	Timezone                string                 `json:"timezone,omitempty"`                   // F-521 workspace D-03 timezone
 	Blocks                  []RuntimeBlock         `json:"blocks"`
 	KnowledgeSnippets       []ContextSnippet       `json:"knowledge_snippets,omitempty"`
 	MemorySnippets          []ContextSnippet       `json:"memory_snippets,omitempty"`
 	ChatHistory             []ChatMessage          `json:"chat_history,omitempty"`
 }
 
+// PluginSecretSlot describes a F-615/F-611 secret binding resolved by core for a single plugin block.
+type PluginSecretSlot struct {
+	SecretRef    string   `json:"secret_ref"`
+	SecretID     string   `json:"secret_id"`
+	Placement    string   `json:"placement,omitempty"`   // header | query | body
+	HeaderName   string   `json:"header_name,omitempty"` // default Authorization (Bearer)
+	QueryParam   string   `json:"query_param,omitempty"`
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+}
+
 type RuntimeBlock struct {
-	BlockID          string                 `json:"block_id"`
-	PluginID         string                 `json:"plugin_id"`
-	PluginDigest     string                 `json:"plugin_digest"`
-	Name             string                 `json:"name"`
-	Kind             manifest.BlockKind     `json:"kind"`
-	Slot             manifest.Slot          `json:"slot"`
-	Priority         int                    `json:"priority"`
-	Enabled          bool                   `json:"enabled"`
-	Runtime          manifest.PluginRuntime `json:"runtime"`
-	RiskTier         manifest.RiskTier      `json:"risk_tier"`
-	MaxAutonomy      manifest.AutonomyLevel `json:"max_autonomy"`
-	ActionKind       manifest.ActionKind    `json:"action_kind"`
-	Idempotent       bool                   `json:"idempotent,omitempty"`     // F-321/F-603 verification-confirmed idempotency support
-	DataGradeCap     manifest.DataClass     `json:"data_grade_cap,omitempty"` // F-434/F-604 plugin data grade cap
-	Endpoint         string                 `json:"endpoint,omitempty"`
-	AllowedDomains   []string               `json:"allowed_domains,omitempty"`
-	GuardPattern     string                 `json:"guard_pattern,omitempty"`
-	GuardAction      GuardVerdict           `json:"guard_action,omitempty"`
-	Provider         string                 `json:"provider,omitempty"`
-	Model            string                 `json:"model,omitempty"`
-	SecretID         string                 `json:"secret_id,omitempty"`
-	ContainerImage   string                 `json:"container_image,omitempty"`
-	ContainerCommand []string               `json:"container_command,omitempty"`
+	BlockID            string                 `json:"block_id"`
+	PluginID           string                 `json:"plugin_id"`
+	MarketName         string                 `json:"market_name,omitempty"`         // F-660/F-663 pinned market
+	PluginVersion      string                 `json:"plugin_version,omitempty"`      // F-660 pinned SemVer
+	PluginDigest       string                 `json:"plugin_digest"`
+	Name               string                 `json:"name"`
+	Kind               manifest.BlockKind     `json:"kind"`
+	Slot               manifest.Slot          `json:"slot"`
+	Priority           int                    `json:"priority"`
+	Enabled            bool                   `json:"enabled"`
+	Runtime            manifest.PluginRuntime `json:"runtime"`
+	RiskTier           manifest.RiskTier      `json:"risk_tier"`
+	MaxAutonomy        manifest.AutonomyLevel `json:"max_autonomy"`
+	ActionKind         manifest.ActionKind    `json:"action_kind"`
+	AlwaysApprove      bool                   `json:"always_approve,omitempty"`      // F-603/D-93
+	Idempotent         bool                   `json:"idempotent,omitempty"`          // F-321/F-603 verification-confirmed idempotency support
+	IdempotencyKeyArg  string                 `json:"idempotency_key_arg,omitempty"` // F-603 supported:<arg>
+	DryRunSupported    bool                   `json:"dry_run_supported,omitempty"`   // F-603 dry-run support
+	CompensationTool   string                 `json:"compensation_tool,omitempty"`   // F-603 reversible_write compensation tool
+	DataGradeCap       manifest.DataClass     `json:"data_grade_cap,omitempty"`      // F-434/F-604 plugin data grade cap
+	Endpoint           string                 `json:"endpoint,omitempty"`
+	HTTPMethod         string                 `json:"http_method,omitempty"`         // F-611 pinned declarative HTTP method
+	AllowedDomains     []string               `json:"allowed_domains,omitempty"`
+	ServiceDomains     []string               `json:"service_domains,omitempty"`     // F-603/OD-46 verified integration domains
+	PinnedDescription  string                 `json:"pinned_description,omitempty"`  // F-603/F-624 verification-pinned description
+	PinnedInputSchema  map[string]any         `json:"pinned_input_schema,omitempty"` // F-603 verification-pinned input schema
+	PinnedOutputSchema map[string]any         `json:"pinned_output_schema,omitempty"`
+	UsesPermissions    []string               `json:"uses_permissions,omitempty"`    // F-604 optional permissions used
+	ConnectionID       string                 `json:"connection_id,omitempty"`       // F-605 bound connection ID
+	RequiredScopes     []string               `json:"required_scopes,omitempty"`     // F-605 scopes granting this tool
+	BrowserMode        bool                   `json:"browser_mode,omitempty"`        // F-521 headless browser execution mode
+	GuardPattern       string                 `json:"guard_pattern,omitempty"`
+	GuardAction        GuardVerdict           `json:"guard_action,omitempty"`
+	Provider           string                 `json:"provider,omitempty"`
+	Model              string                 `json:"model,omitempty"`
+	SecretID           string                 `json:"secret_id,omitempty"`
+	SecretBindings     []PluginSecretSlot     `json:"secret_bindings,omitempty"` // F-611/F-615 per-plugin bindings
+	ContainerImage     string                 `json:"container_image,omitempty"`
+	ContainerCommand   []string               `json:"container_command,omitempty"`
 }
 
 type ContextSnippet struct {
@@ -890,6 +953,7 @@ type TriggerRunResp struct {
 	ExternalReadMark    bool             `json:"external_read_mark"`
 	SensitiveReadMark   bool             `json:"sensitive_read_mark"`
 	MemoryCandidates    []string         `json:"memory_candidates,omitempty"`
+	UsedPluginIDs       []string         `json:"used_plugin_ids,omitempty"` // F-670 numeric plugin run usage tracking
 }
 
 type ResumeRunReq struct {
@@ -952,13 +1016,19 @@ type PluginCheckReq struct {
 	WorkspaceID  string `json:"workspace_id"`
 	AgentID      string `json:"agent_id"`
 	PluginID     string `json:"plugin_id"`
+	MarketName   string `json:"market_name,omitempty"`
+	Version      string `json:"version,omitempty"`
 	PluginDigest string `json:"plugin_digest"`
+	ToolName     string `json:"tool_name,omitempty"`
 }
 
 type PluginCheckResp struct {
-	Allowed bool   `json:"allowed"`
-	Status  string `json:"status"` // active, deprecated, suspended, revoked, unconsented
-	Reason  string `json:"reason,omitempty"`
+	Allowed          bool     `json:"allowed"`
+	Status           string   `json:"status"` // active, deprecated, suspended, revoked, unconsented
+	Reason           string   `json:"reason,omitempty"`
+	GrantedScopes    []string `json:"granted_scopes,omitempty"`
+	EffectiveDomains []string `json:"effective_domains,omitempty"`
+	DeniedTools      []string `json:"denied_tools,omitempty"`
 }
 
 type AuditAppendReq struct {
@@ -1020,4 +1090,155 @@ type ModelProviderTestResp struct {
 	StatusCode   int    `json:"status_code"`
 	LatencyMs    int64  `json:"latency_ms"`
 	ErrorSummary string `json:"error_summary,omitempty"`
+}
+
+// --- PR-E Egress Market Fetch, External Connection Test & OAuth RPCs (F-663, F-813) ---
+
+type MarketFetchReq struct {
+	URL string `json:"url"`
+}
+
+type MarketFetchResp struct {
+	StatusCode  int    `json:"status_code"`
+	ContentType string `json:"content_type,omitempty"`
+	Body        []byte `json:"body"`
+}
+
+type ConnectionTestReq struct {
+	WorkspaceID  string   `json:"workspace_id"`
+	SecretID     string   `json:"secret_id"`
+	Method       string   `json:"method,omitempty"` // default GET
+	URL          string   `json:"url"`
+	AllowedHosts []string `json:"allowed_hosts"`
+	HeaderName   string   `json:"header_name,omitempty"`
+}
+
+type ConnectionTestResp struct {
+	OK           bool   `json:"ok"`
+	StatusCode   int    `json:"status_code"`
+	TLSVerified  bool   `json:"tls_verified"`
+	LatencyMs    int64  `json:"latency_ms"`
+	ErrorSummary string `json:"error_summary,omitempty"`
+}
+
+type OAuthExchangeReq struct {
+	TokenURL     string `json:"token_url"`
+	Code         string `json:"code"`
+	RedirectURI  string `json:"redirect_uri"`
+	ClientID     string `json:"client_id"`
+	CodeVerifier string `json:"code_verifier,omitempty"`
+}
+
+type OAuthRefreshReq struct {
+	WorkspaceID     string   `json:"workspace_id"`
+	TokenURL        string   `json:"token_url"`
+	RefreshSecretID string   `json:"refresh_secret_id"`
+	ClientID        string   `json:"client_id"`
+	AllowedHosts    []string `json:"allowed_hosts"`
+}
+
+type OAuthTokenResp struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	TokenType    string `json:"token_type,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	ExpiresIn    int64  `json:"expires_in,omitempty"`
+}
+
+type OAuthRevokeReq struct {
+	WorkspaceID  string   `json:"workspace_id"`
+	RevokeURL    string   `json:"revoke_url"`
+	SecretID     string   `json:"secret_id"`
+	ClientID     string   `json:"client_id,omitempty"`
+	AllowedHosts []string `json:"allowed_hosts"`
+}
+
+type OAuthRevokeResp struct {
+	Revoked      bool   `json:"revoked"`
+	StatusCode   int    `json:"status_code"`
+	ErrorSummary string `json:"error_summary,omitempty"`
+}
+
+// --- PR-E Sandboxd Dynamic Plugin Check (F-625 / F-663) ---
+
+type SandboxPluginCheckReq struct {
+	WorkspaceID    string            `json:"workspace_id"`
+	PluginID       string            `json:"plugin_id"`
+	Version        string            `json:"version"`
+	ContainerImage string            `json:"container_image,omitempty"`
+	Command        []string          `json:"command,omitempty"`
+	DeclaredHosts  []string          `json:"declared_hosts,omitempty"`
+	Canary         string            `json:"canary,omitempty"`
+}
+
+type SandboxPluginCheckResp struct {
+	Passed             bool               `json:"passed"`
+	ObservedHosts      []string           `json:"observed_hosts,omitempty"`
+	UndeclaredHosts    []string           `json:"undeclared_hosts,omitempty"`
+	CanaryLeaked       bool               `json:"canary_leaked,omitempty"`
+	BehaviorEvents     []BehaviorEventDTO `json:"behavior_events,omitempty"`
+	Detail             string             `json:"detail,omitempty"`
+	IsolationUsed      IsolationMode      `json:"isolation_used,omitempty"`
+}
+
+// --- PR-E Engine D-71 Isolated Plugin Storage (F-615 / F-652) ---
+
+type PluginStorageOpReq struct {
+	Op          string              `json:"op"` // get | put | delete | list
+	WorkspaceID string              `json:"workspace_id"`
+	PluginID    string              `json:"plugin_id"`
+	AgentID     string              `json:"agent_id"`
+	Key         string              `json:"key,omitempty"`
+	Value       string              `json:"value,omitempty"`
+	RunGrade    manifest.DataClass  `json:"run_grade,omitempty"`
+	QuotaMB     int                 `json:"quota_mb,omitempty"`
+}
+
+type PluginStorageItemDTO struct {
+	Key            string              `json:"key"`
+	Value          string              `json:"value,omitempty"`
+	WrittenByAgent string              `json:"written_by_agent"`
+	Grade          manifest.DataClass  `json:"grade"`
+	Provenance     manifest.Provenance `json:"provenance"`
+	SizeBytes      int                 `json:"size_bytes"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+}
+
+type PluginStorageOpResp struct {
+	OK        bool                   `json:"ok"`
+	Found     bool                   `json:"found,omitempty"`
+	Item      *PluginStorageItemDTO  `json:"item,omitempty"`
+	Items     []PluginStorageItemDTO `json:"items,omitempty"`
+	Withheld  bool                   `json:"withheld,omitempty"`
+	Error     string                 `json:"error,omitempty"`
+}
+
+type PluginStoragePurgeReq struct {
+	Scope       string `json:"scope"` // plugin | agent | workspace
+	WorkspaceID string `json:"workspace_id"`
+	PluginID    string `json:"plugin_id,omitempty"`
+	AgentID     string `json:"agent_id,omitempty"`
+}
+
+type PluginStoragePurgeResp struct {
+	PurgedCount int `json:"purged_count"`
+}
+
+// --- PR-E Internal Numeric-Only Usage Reporting (F-822) ---
+
+type UsageRecordReq struct {
+	EventID       string `json:"event_id"`
+	WorkspaceID   string `json:"workspace_id,omitempty"`
+	AgentID       string `json:"agent_id,omitempty"`
+	PluginID      string `json:"plugin_id,omitempty"`
+	PluginVersion string `json:"plugin_version,omitempty"`
+	Metric        string `json:"metric"`
+	Delta         int64  `json:"delta"`
+	IsTestRun     bool   `json:"is_test_run,omitempty"`
+}
+
+type UsageRecordResp struct {
+	Recorded     bool   `json:"recorded"`
+	Deduplicated bool   `json:"deduplicated,omitempty"`
+	ThresholdHit string `json:"threshold_hit,omitempty"`
 }

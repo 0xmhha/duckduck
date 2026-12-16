@@ -38,7 +38,7 @@ export interface AssemblyScreenProps {
   modelProviders?: ModelProvider[];
   triggers?: AgentTrigger[];
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
-  onGoMarket: () => void;
+  onGoMarket: (slot?: SlotName) => void;
   onGoSettings?: () => void;
   onSaveAssembly: (blocks: RuntimeBlock[], saveAsCandidate: boolean) => Promise<void>;
   onPromoteRevision: (targetRevisionId?: string) => Promise<void>;
@@ -838,7 +838,7 @@ export function AssemblyScreen({
         <aside className="dd-card dd-stack" aria-label="블록 서랍">
           <div className="dd-row dd-row--between">
             <h2 style={{ margin: 0, fontSize: 18 }}>블록 서랍</h2>
-            <button type="button" className="dd-btn dd-btn--ghost dd-btn--sm" onClick={onGoMarket}>
+            <button type="button" className="dd-btn dd-btn--ghost dd-btn--sm" onClick={() => onGoMarket()}>
               마켓에서 더 찾기
             </button>
           </div>
@@ -967,14 +967,24 @@ export function AssemblyScreen({
 
                   {slotBlocks.length === 0 ? (
                     <div
-                      className="dd-help"
+                      className="dd-row dd-row--between"
                       style={{
                         padding: "var(--space-3)",
                         borderRadius: "var(--radius-md)",
                         background: "var(--bg-sunken)",
                       }}
                     >
-                      꽂힌 블록이 없어요. 왼쪽 서랍에서 블록을 끌어다 놓거나 &quot;꽂기&quot; 버튼을 눌러 보세요.
+                      <span className="dd-help">
+                        꽂힌 블록이 없어요. 왼쪽 서랍에서 블록을 끌어다 놓거나 마켓에서 맞는 Plugin을 찾아보세요.
+                      </span>
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--secondary dd-btn--sm"
+                        onClick={() => onGoMarket(slot)}
+                        aria-label={`${slotMeta.title} 자리에 맞는 Plugin 마켓에서 찾기`}
+                      >
+                        <PlusIcon size={14} /> 마켓에서 찾기
+                      </button>
                     </div>
                   ) : (
                     <div className="dd-stack dd-stack--sm">

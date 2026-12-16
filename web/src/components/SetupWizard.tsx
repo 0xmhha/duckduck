@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, type FormEvent } from "react";
-import { DuckIcon, ShieldIcon } from "./Icons";
+import { useEffect, useState, type FormEvent } from "react";
+import { AlertTriangleIcon, DuckIcon, LockIcon, ShieldIcon } from "./Icons";
 import { StatusBadge } from "./StatusBadge";
 import { formatSandboxMode } from "../lib/format";
 import type { CreateModelProviderInput, SandboxStatus } from "../lib/types";
 
+export const OD121_PREVIEW_ACK_COPY =
+  "개발자 미리보기다. 실제 개인정보와 실제 계정을 연결하지 않는다";
+
 export interface SetupWizardProps {
   sandboxStatus: SandboxStatus;
+  setupCodeRequired?: boolean;
+  onRecheckSandbox?: () => Promise<SandboxStatus>;
   onComplete: (input: {
     email: string;
     password: string;
     display_name: string;
     workspace_name: string;
     preview_ack: true;
+    setup_code?: string;
+    official_market_enabled?: boolean;
+    official_mirror_url?: string;
+    signup_mode?: "invite_only";
     model_provider?: CreateModelProviderInput;
   }) => Promise<void>;
 }
@@ -37,12 +46,34 @@ const PROVIDER_DEFAULTS: Record<
   },
 };
 
-export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
+function isNoIsolationMode(mode: string): boolean {
+  const m = (mode || "").toLowerCase();
+  return m === "no_isolation" || m.includes("no_isolation") || m.includes("none") || m.includes("disabled");
+}
+
+export function SetupWizard({
+  sandboxStatus,
+  setupCodeRequired = false,
+  onRecheckSandbox,
+  onComplete,
+}: SetupWizardProps) {
+  const [currentSandbox, setCurrentSandbox] = useState<SandboxStatus>(sandboxStatus);
+  const [recheckingSandbox, setRecheckingSandbox] = useState(false);
+  const [recheckNotice, setRecheckNotice] = useState<string | null>(null);
+
+  // D-79 1-time setup code
+  const [setupCode, setSetupCode] = useState("");
+  const [showOptionalSetupCode, setShowOptionalSetupCode] = useState(false);
+
   const [email, setEmail] = useState("owner@example.com");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("덕덕 소유자");
   const [workspaceName, setWorkspaceName] = useState("내 개인 작업 공간");
   const [previewAck, setPreviewAck] = useState(false);
+
+  // F-824 / OD-145: Official Market opt-in (default OFF) + read-only recall list ON
+  const [officialMarketEnabled, setOfficialMarketEnabled] = useState(false);
+  const [officialMirrorUrl, setOfficialMirrorUrl] = useState("");
 
   // F-824 #4: Optional initial real LLM provider setup
   const [providerKind, setProviderKind] = useState<"local_mock" | "openai_compat" | "anthropic_compat">("local_mock");
@@ -58,7 +89,12 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const sandbox = formatSandboxMode(sandboxStatus.mode);
+  useEffect(() => {
+    setCurrentSandbox(sandboxStatus);
+  }, [sandboxStatus]);
+
+  const sandbox = formatSandboxMode(currentSandbox.mode);
+  const noIsolation = isNoIsolationMode(currentSandbox.mode);
 
   function handleProviderChange(next: "local_mock" | "openai_compat" | "anthropic_compat") {
     setProviderKind(next);
@@ -72,8 +108,28 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
     }
   }
 
+  async function handleRecheckSandbox() {
+    if (!onRecheckSandbox) return;
+    setRecheckingSandbox(true);
+    setRecheckNotice(null);
+    setError(null);
+    try {
+      const next = await onRecheckSandbox();
+      setCurrentSandbox(next);
+      setRecheckNotice(`격리 환경을 다시 확인했어요: ${formatSandboxMode(next.mode).label} (${next.mode})`);
+    } catch (err) {
+      setRecheckNotice(err instanceof Error ? err.message : "격리 환경 재확인을 완료하지 못했어요.");
+    } finally {
+      setRecheckingSandbox(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (setupCodeRequired && !setupCode.trim()) {
+      setError("서버의 0600 권한 로컬 파일에 기록된 1회용 설정 코드(setup_code)를 입력해 주세요.");
+      return;
+    }
     if (!email.trim() || !password.trim() || !displayName.trim() || !workspaceName.trim()) {
       setError("모든 항목을 입력해 주세요.");
       return;
@@ -81,6 +137,18 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
     if (password.length < 8) {
       setError("비밀번호는 8자 이상으로 설정해 주세요.");
       return;
+    }
+    if (officialMarketEnabled && officialMirrorUrl.trim()) {
+      try {
+        const parsed = new URL(officialMirrorUrl.trim());
+        if (parsed.protocol !== "https:") {
+          setError("공식 마켓 미러 주소는 https://로 시작해야 해요.");
+          return;
+        }
+      } catch {
+        setError("올바른 공식 마켓 미러 https:// 주소를 입력해 주세요.");
+        return;
+      }
     }
     if (!previewAck) {
       setError("개발자 미리보기 안내 확인에 체크해 주세요.");
@@ -104,7 +172,10 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
       modelProvider = {
         scope: "platform",
         kind: "llm",
-        display_name: providerKind === "openai_compat" ? `OpenAI (${modelName.trim() || "gpt-4o-mini"})` : `Anthropic (${modelName.trim() || "claude-sonnet-4-20250514"})`,
+        display_name:
+          providerKind === "openai_compat"
+            ? `OpenAI (${modelName.trim() || "gpt-4o-mini"})`
+            : `Anthropic (${modelName.trim() || "claude-sonnet-4-20250514"})`,
         provider: providerKind,
         default_model: modelName.trim(),
         endpoint_url: endpointUrl.trim(),
@@ -128,6 +199,10 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
         display_name: displayName.trim(),
         workspace_name: workspaceName.trim(),
         preview_ack: true,
+        setup_code: setupCode.trim() || undefined,
+        official_market_enabled: officialMarketEnabled,
+        official_mirror_url: officialMirrorUrl.trim() || undefined,
+        signup_mode: "invite_only",
         model_provider: modelProvider,
       });
     } catch (err) {
@@ -139,7 +214,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
 
   return (
     <main className="dd-auth-shell">
-      <section className="dd-auth-card" aria-labelledby="setup-heading" style={{ maxWidth: 560 }}>
+      <section className="dd-auth-card" aria-labelledby="setup-heading" style={{ maxWidth: 620 }}>
         <div className="dd-stack">
           <div className="dd-row">
             <span className="dd-brand__mark" style={{ width: 44, height: 44 }}>
@@ -150,24 +225,119 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
                 DuckDuck 처음 시작하기
               </h1>
               <p className="dd-help" style={{ margin: "2px 0 0" }}>
-                내 에이전트와 기본 보안 가드, AI 모델 연결을 한 번에 준비해요.
+                내 에이전트와 기본 보안 가드, 마켓 설정, AI 모델 연결을 한 번에 준비해요.
               </p>
             </div>
           </div>
 
-          <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-4)" }}>
+          {/* Sandbox Isolation Check & Prominent no_isolation Banner (F-824) */}
+          <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
             <div className="dd-row dd-row--between">
               <span style={{ fontWeight: 600, fontSize: 14, display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <ShieldIcon size={16} /> 현재 격리 환경
               </span>
-              <StatusBadge variant={sandbox.variant} label={sandbox.label} icon="shield" />
+              <div className="dd-row" style={{ gap: 8 }}>
+                <StatusBadge variant={sandbox.variant} label={sandbox.label} icon="shield" />
+                {onRecheckSandbox && (
+                  <button
+                    type="button"
+                    className="dd-btn dd-btn--secondary dd-btn--sm"
+                    onClick={() => void handleRecheckSandbox()}
+                    disabled={recheckingSandbox}
+                  >
+                    {recheckingSandbox ? "확인 중..." : "격리 확인 다시 돌리기"}
+                  </button>
+                )}
+              </div>
             </div>
-            <p className="dd-help" style={{ margin: "6px 0 0" }}>
-              {sandboxStatus.detail || sandbox.description}
+            <p className="dd-help" style={{ margin: 0 }}>
+              {currentSandbox.detail || sandbox.description}
             </p>
+            {recheckNotice && (
+              <div role="status" className="dd-help" style={{ fontWeight: 600 }}>
+                {recheckNotice}
+              </div>
+            )}
+            {noIsolation && (
+              <div
+                role="alert"
+                data-testid="setup-no-isolation-banner"
+                className="dd-card"
+                style={{
+                  padding: "var(--space-3) var(--space-4)",
+                  background: "var(--status-danger-bg-subtle)",
+                  borderColor: "var(--status-danger-text)",
+                  color: "var(--status-danger-text)",
+                }}
+              >
+                <div className="dd-row" style={{ gap: 8, alignItems: "flex-start" }}>
+                  <AlertTriangleIcon size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div style={{ fontSize: 14 }}>
+                    <strong>격리 실행 환경이 비활성화(no_isolation) 상태예요.</strong>
+                    <div style={{ marginTop: 4 }}>
+                      격리 공간이 준비될 때까지 <strong>외부 웹 검색</strong>과{" "}
+                      <strong>컨테이너·사용자 지정 마켓 Plugin</strong>은 비활성 상태로 유지돼요. 격리 환경을 켠 뒤
+                      &quot;격리 확인 다시 돌리기&quot;를 눌러 다시 점검할 수 있어요.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSubmit} className="dd-stack">
+            {/* D-79 1-time Setup Code */}
+            {setupCodeRequired ? (
+              <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+                <div className="dd-field">
+                  <label htmlFor="setup-code" className="dd-label">
+                    1회용 초기 설정 코드 (D-79 필수)
+                  </label>
+                  <input
+                    id="setup-code"
+                    type="text"
+                    className="dd-input dd-mono"
+                    placeholder="서버 로컬 파일에 기록된 1회용 설정 코드를 입력하세요"
+                    value={setupCode}
+                    onChange={(e) => setSetupCode(e.target.value)}
+                    autoComplete="off"
+                    required
+                  />
+                  <span className="dd-help">
+                    <LockIcon size={13} style={{ verticalAlign: "middle" }} /> 최초 실행 시 서버의 권한{" "}
+                    <code className="dd-mono">0600</code> 로컬 파일에 생성된 1회용 설정 코드를 입력해 주세요.
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--ghost dd-btn--sm"
+                  onClick={() => setShowOptionalSetupCode((v) => !v)}
+                  style={{ paddingLeft: 0 }}
+                >
+                  {showOptionalSetupCode ? "초기 설정 코드 입력 닫기" : "1회용 설정 코드(D-79) 직접 입력하기 (선택)"}
+                </button>
+                {showOptionalSetupCode && (
+                  <div className="dd-field" style={{ marginTop: 6 }}>
+                    <label htmlFor="setup-code" className="dd-label">
+                      1회용 초기 설정 코드 (선택)
+                    </label>
+                    <input
+                      id="setup-code"
+                      type="text"
+                      className="dd-input dd-mono"
+                      placeholder="서버의 0600 로컬 파일에 설정 코드가 있는 경우 입력"
+                      value={setupCode}
+                      onChange={(e) => setSetupCode(e.target.value)}
+                      autoComplete="off"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="dd-field">
               <label htmlFor="setup-email" className="dd-label">
                 소유자 이메일
@@ -227,6 +397,111 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
                 />
               </div>
             </div>
+
+            {/* Signup Mode Card (F-824) */}
+            <fieldset
+              className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+              style={{ padding: "var(--space-4)", border: "1px solid var(--border-default)", margin: 0 }}
+            >
+              <legend style={{ fontWeight: 700, fontSize: 15, padding: "0 4px" }}>가입 방식</legend>
+              <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 14 }}>
+                <input
+                  type="radio"
+                  name="setup-signup-mode"
+                  value="invite_only"
+                  checked
+                  readOnly
+                  style={{ width: 18, height: 18, accentColor: "var(--color-primary-600)" }}
+                />
+                <span>
+                  <strong>초대 링크 가입 (기본)</strong> — 설치 관리자가 만든 72시간 1회용 초대 링크로만 새 계정을 만들어요.
+                </span>
+              </label>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  fontSize: 14,
+                  opacity: 0.65,
+                  cursor: "not-allowed",
+                }}
+              >
+                <input
+                  type="radio"
+                  name="setup-signup-mode"
+                  value="open"
+                  disabled
+                  style={{ width: 18, height: 18 }}
+                />
+                <span>
+                  <strong>열린 가입</strong> —{" "}
+                  <span style={{ color: "var(--text-secondary)" }}>메일 채널이 없어 켤 수 없어요</span>
+                </span>
+              </label>
+            </fieldset>
+
+            {/* Official Market Opt-in & Recall List Notice (F-824 / OD-145) */}
+            <fieldset
+              className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+              style={{ padding: "var(--space-4)", border: "1px solid var(--border-default)", margin: 0 }}
+            >
+              <legend style={{ fontWeight: 700, fontSize: 15, padding: "0 4px" }}>
+                공식 마켓 및 보안 회수 목록 (OD-145)
+              </legend>
+
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 10, fontSize: 14, cursor: "pointer" }}>
+                <input
+                  id="setup-official-market"
+                  type="checkbox"
+                  checked={officialMarketEnabled}
+                  onChange={(e) => setOfficialMarketEnabled(e.target.checked)}
+                  style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                />
+                <span>
+                  <strong>공식 마켓 목록 받기 (선택 · 기본 꺼짐)</strong>
+                  <div className="dd-help" style={{ marginTop: 2 }}>
+                    켜면 공식 배포 주소로 DuckDuck 버전, 요청 목록 식별자, 접속 IP만 전달돼요. 계정·작업 공간·에이전트
+                    정보나 사용 내역은 전송하지 않아요.
+                  </div>
+                </span>
+              </label>
+
+              {officialMarketEnabled && (
+                <div className="dd-field">
+                  <label htmlFor="setup-mirror-url" className="dd-label">
+                    공식 마켓 미러 URL (선택 · 비우면 기본 공식 주소 사용)
+                  </label>
+                  <input
+                    id="setup-mirror-url"
+                    type="url"
+                    className="dd-input"
+                    placeholder="https://mirror.example.com/official/index.json"
+                    value={officialMirrorUrl}
+                    onChange={(e) => setOfficialMirrorUrl(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div
+                className="dd-row dd-row--between"
+                style={{
+                  padding: "var(--space-2) var(--space-3)",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-default)",
+                }}
+              >
+                <span style={{ fontSize: 14, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <LockIcon size={14} /> 공식 회수 목록 받기 (기본 켜짐)
+                </span>
+                <StatusBadge variant="success" label="초기 마법사에서 변경 불가" icon="lock" />
+              </div>
+              <p className="dd-help" style={{ margin: 0 }}>
+                위험하거나 서명이 폐기된 Plugin의 회수 소식을 받기 위해 기본으로 켜져 있어요. 초기 설정 마법사에서는 끌
+                수 없으며, 설치 후 관리자 마켓 설정에서만 본인 재확인을 거쳐 끌 수 있어요.
+              </p>
+            </fieldset>
 
             {/* F-824 #4: Model Provider Connection */}
             <fieldset
@@ -367,6 +642,7 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
               )}
             </fieldset>
 
+            {/* Exact OD-121 / OD-162 Developer Preview Ack */}
             <label
               style={{
                 display: "flex",
@@ -378,14 +654,13 @@ export function SetupWizard({ sandboxStatus, onComplete }: SetupWizardProps) {
               }}
             >
               <input
+                id="setup-preview-ack"
                 type="checkbox"
                 checked={previewAck}
                 onChange={(e) => setPreviewAck(e.target.checked)}
                 style={{ width: 20, height: 20, marginTop: 2, accentColor: "var(--color-primary-600)" }}
               />
-              <span>
-                개발자 미리보기(Developer Preview) 버전임을 확인했어요. 모든 기본 가드와 L1 승인 안전장치가 켜진 상태로 시작해요.
-              </span>
+              <span>{OD121_PREVIEW_ACK_COPY}</span>
             </label>
 
             {error && (

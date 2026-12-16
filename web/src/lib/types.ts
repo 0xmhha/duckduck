@@ -25,12 +25,103 @@ export interface User {
   email: string;
   display_name: string;
   role?: string;
+  is_inst_admin?: boolean;
+  mfa_enabled?: boolean;
+  email_verified?: boolean;
+  preview_ack_required?: boolean;
+  recovery_cooldown_until?: string;
+  phone?: string;
+  language?: string;
+  timezone?: string;
 }
 
 export interface Workspace {
   id: string;
   name: string;
   kind?: "personal" | "team";
+  role?: string;
+  status?: string;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  kind: "personal" | "team";
+  role: string;
+  status?: string;
+}
+
+export interface WorkspaceMember {
+  account_id: string;
+  display_name: string;
+  email: string;
+  role: "owner" | "admin" | "member" | "viewer" | string;
+}
+
+export interface InviteRecord {
+  id: string;
+  invite_token?: string;
+  invite_url?: string;
+  invited_email?: string;
+  created_by?: string;
+  created_at?: string;
+  expires_at: string;
+  used_at?: string;
+  revoked_at?: string;
+  status?: string;
+}
+
+export interface InviteInfo {
+  valid: boolean;
+  expired?: boolean;
+  invited_email?: string;
+  preview_required: boolean;
+}
+
+export interface SessionInfo {
+  id: string;
+  device_label: string;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface UsageLimits {
+  monthly_run_cap?: number;
+  daily_run_cap?: number;
+  monthly_token_cap?: number;
+  monthly_cost_cap?: number;
+  max_agents?: number;
+  monthly_sandbox_seconds_cap?: number;
+  monthly_external_requests_cap?: number;
+  [key: string]: number | undefined;
+}
+
+export interface UsageSummary {
+  period_day: string;
+  period_month: string;
+  daily_totals: Record<string, number>;
+  monthly_totals: Record<string, number>;
+  test_totals?: Record<string, number>;
+  agent_totals?: Record<string, Record<string, number>>;
+  limits: UsageLimits;
+  default_limits?: UsageLimits;
+  agent_count: number;
+  percent_used: number;
+  remaining_runs: number;
+  anonymous_rollup?: {
+    period_bucket: string;
+    totals: Record<string, number>;
+  };
+}
+
+export interface MarketSettings {
+  official_market_enabled: boolean;
+  official_mirror_url?: string;
+  official_recall_enabled: boolean;
+  recall_warning?: string;
+  last_synced_at?: string;
 }
 
 export interface SandboxStatus {
@@ -236,13 +327,122 @@ export interface ApprovalDecideResponse {
   pending_approval?: Approval;
 }
 
+export interface MarketPluginPermission {
+  id?: string;
+  name: string;
+  description: string;
+  reason?: string;
+  required: boolean;
+  risk_level?: "critical" | "high" | "medium" | "low" | string;
+  category?: string;
+  connection_service?: string;
+  scopes?: string[];
+}
+
+export interface MarketPluginReview {
+  id?: string;
+  account_id?: string;
+  author: string;
+  score: number;
+  review: string;
+  version?: string;
+  is_own?: boolean;
+  created_at: string;
+}
+
+export interface MarketPluginVerificationReport {
+  status?: string;
+  passed?: boolean;
+  verified_at?: string;
+  summary?: string;
+  report_digest?: string;
+  sections?: Array<{
+    title: string;
+    status: string;
+    detail: string;
+  }>;
+  stages?: Array<{
+    stage: string;
+    status: string;
+    findings?: Array<{
+      code: string;
+      severity: string;
+      field: string;
+      message: string;
+    }>;
+  }>;
+  not_checked?: string[];
+  signature_info?: string;
+  runtime_info?: string;
+  network_targets?: string[];
+  permission_summary?: string;
+  static_scan?: string;
+  text_scan?: string;
+  dynamic_scan?: string;
+  limitations?: string;
+}
+
+export interface MarketPluginUpdateInfo {
+  target_version: string;
+  published_at?: string;
+  publisher_changelog?: string;
+  expands_permissions?: boolean;
+  permission_diff?: Array<{
+    kind: "added" | "removed" | "changed" | string;
+    name: string;
+    description?: string;
+    risk_level?: string;
+  }>;
+  text_diff?: Array<{
+    field: string;
+    before?: string;
+    after?: string;
+  }>;
+  permission_summary_digest?: string;
+  major_change?: boolean;
+}
+
 export interface MarketPlugin {
   id: string;
+  canonical_id?: string;
   name: string;
   version: string;
   publisher: string;
+  license?: string;
+  published_at?: string;
+  verified_at?: string;
   market_name?: string;
   is_official?: boolean;
+  is_preview?: boolean;
+  runtime?: "wasm" | "container" | "builtin" | string;
+  requires_isolation?: boolean;
+  has_network?: boolean;
+  has_payment?: boolean;
+  has_external_operator?: boolean;
+  external_operator_name?: string;
+  unofficial_service_notice?: boolean | string;
+  connections?: Array<{
+    service_name: string;
+    scopes?: string[];
+    required?: boolean;
+    unofficial?: boolean;
+  }>;
+  data_handling?: string;
+  privacy_policy_url?: string;
+  custom_market_notice?: string;
+  similar_installed_conflict?:
+    | {
+        conflicting_plugin_id: string;
+        conflicting_name: string;
+        reason?: string;
+      }
+    | string;
+  dependencies?: Array<{
+    plugin_id: string;
+    name?: string;
+    version?: string;
+    installed?: boolean;
+  }>;
   description: string;
   flow_summary?: string;
   blocks: Array<{
@@ -253,29 +453,79 @@ export interface MarketPlugin {
     description?: string;
     requires_approval?: boolean;
   }>;
-  permissions: Array<{
-    name: string;
-    description: string;
-    required: boolean;
-  }>;
+  permissions: MarketPluginPermission[];
+  permission_summary_digest?: string;
   signature_verified: boolean;
   ed25519_key_id?: string;
   verification_status: "passed" | "caution" | "pending" | "failed" | string;
   verification_summary?: string;
+  verification_report?: MarketPluginVerificationReport;
   rating_average: number;
   rating_count: number;
-  reviews?: Array<{
-    author: string;
-    score: number;
-    review: string;
-    created_at: string;
-  }>;
+  rating_distribution?: Record<string, number>;
+  current_version_rating_average?: number;
+  current_version_rating_count?: number;
+  major_change_in_version?: boolean;
+  major_change_version?: string;
+  active_install_count?: number;
+  reviews?: MarketPluginReview[];
   installed?: boolean;
   installed_agent_ids?: string[];
+  consents_by_agent?: Record<
+    string,
+    {
+      granted_optional_perms: string[];
+      granted_connection_scopes?: Record<string, string[]> | string[];
+      consented_at?: string;
+      version?: string;
+    }
+  >;
+  version_history?: Array<{
+    version: string;
+    published_at?: string;
+    summary?: string;
+    major_change?: boolean;
+  }>;
+  available_update?: MarketPluginUpdateInfo;
+  deprecated?: boolean;
+  deprecation_notice?: string;
   revoked?: boolean;
   suspended?: boolean;
-  status?: "active" | "revoked" | "suspended" | string;
+  status?: "active" | "deprecated" | "revoked" | "suspended" | string;
   revocation_reason?: string;
+}
+
+export interface UninstallImpact {
+  plugin_id: string;
+  market_name?: string;
+  affected_agents: Array<{
+    agent_id: string;
+    agent_name: string;
+    has_active_run?: boolean;
+    block_names?: string[];
+  }>;
+  active_runs_count: number;
+  storage_items_count?: number;
+  storage_notice?: string;
+  cannot_delete_notice?: string;
+}
+
+export interface UninstallPluginResult {
+  uninstalled: boolean;
+  mode?: string;
+  affected_agents?: number;
+  deleted_storage?: boolean;
+  cannot_delete_items?: string[];
+  summary?: string;
+}
+
+export interface RatingEligibility {
+  eligible: boolean;
+  reason?: string;
+  installed?: boolean;
+  has_executed?: boolean;
+  min_usage_met?: boolean;
+  existing_review?: MarketPluginReview;
 }
 
 export interface CustomMarket {
@@ -283,7 +533,12 @@ export interface CustomMarket {
   name: string;
   url: string;
   public_key_hex: string;
+  fingerprint_hex?: string;
+  is_official?: boolean;
+  last_edition?: number;
+  last_synced_at?: string;
   verified?: boolean;
+  status?: string;
   created_at?: string;
 }
 
@@ -304,9 +559,40 @@ export interface Connection {
   id: string;
   service_name: string;
   host: string;
+  auth_method?: "api_key" | "delegated_auth";
   scope: string;
-  status?: "connected" | "expired" | "revoked" | string;
+  selected_scopes?: string[];
+  status?:
+    | "connected"
+    | "unverified"
+    | "reconnect_required"
+    | "paused"
+    | "disconnecting"
+    | "expired"
+    | "revoked"
+    | string;
+  last_tested_at?: string;
+  last_test_error?: string;
+  token_expires_at?: string;
   created_at?: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  status_code: number;
+  tls_verified: boolean;
+  latency_ms: number;
+  error_summary?: string;
+  connection_status: string;
+}
+
+export interface ConnectionDeleteResult {
+  deleted: boolean;
+  status?: string;
+  deleted_docs: number;
+  deleted_memories: number;
+  retained_notice: string;
+  manual_revoke_notice?: string;
 }
 
 export interface ModelProvider {
@@ -446,14 +732,19 @@ export interface BootstrapResponse {
   initialized: boolean;
   authenticated?: boolean;
   preview_mode: boolean;
+  setup_code_required?: boolean;
   user?: User;
   workspace?: Workspace;
+  workspaces?: WorkspaceSummary[];
+  usage?: UsageSummary;
+  market_settings?: MarketSettings;
   sandbox_status: SandboxStatus;
   agents: Agent[];
   notifications: Notification[];
   pending_approvals: Approval[];
   approvals?: Approval[];
   marketplace: MarketPlugin[];
+  installed_marketplace?: MarketPlugin[];
   custom_markets: CustomMarket[];
   guard_events: GuardEvent[];
   connections: Connection[];
@@ -463,6 +754,15 @@ export interface BootstrapResponse {
   audit_status: AuditStatus;
   settings?: UserSettings;
   runs?: Run[];
+}
+
+export interface SetupResponse extends Partial<BootstrapResponse> {
+  user?: User;
+  workspace?: Workspace;
+  access_token?: string;
+  refresh_token?: string;
+  recovery_codes?: string[];
+  official_recall_warning?: string;
 }
 
 export interface ChatMessage {
