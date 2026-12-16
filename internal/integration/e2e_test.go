@@ -157,6 +157,8 @@ func newSixRoleStack(t *testing.T) *sixRoleStack {
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:   egressID,
 		KeysClient: keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardUDS:   serviceauth.NewInProcessClient(egressID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:    serviceauth.NewInProcessClient(egressID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
 	})
 	if err != nil {
 		t.Fatalf("egress.NewServer: %v", err)
@@ -168,6 +170,10 @@ func newSixRoleStack(t *testing.T) *sixRoleStack {
 		Identity:   sandboxID,
 		KeysClient: keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
 		EgressUDS:  serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		GuardUDS:   serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:    serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
+		DataDir:    filepath.Join(baseDir, "sandboxd"),
+		Driver:     sandboxd.NewTestIsolatedDriver(nil),
 	})
 	if err != nil {
 		t.Fatalf("sandboxd.NewServer: %v", err)
@@ -1046,6 +1052,8 @@ func TestSixRolePRAEndToEnd(t *testing.T) {
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:        egressID,
 		KeysClient:      keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardUDS:        serviceauth.NewInProcessClient(egressID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:         serviceauth.NewInProcessClient(egressID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
 		ModelHTTPClient: mockOpenAIHTTP,
 	})
 	if err != nil {
@@ -1058,6 +1066,10 @@ func TestSixRolePRAEndToEnd(t *testing.T) {
 		Identity:   sandboxID,
 		KeysClient: keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
 		EgressUDS:  serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		GuardUDS:   serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:    serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleCore, "http://core.local", coreRT, 15*time.Second),
+		DataDir:    filepath.Join(baseDir, "sandboxd"),
+		Driver:     sandboxd.NewTestIsolatedDriver(nil),
 	})
 	if err != nil {
 		t.Fatalf("sandboxd.NewServer: %v", err)

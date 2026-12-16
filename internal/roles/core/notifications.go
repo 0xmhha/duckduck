@@ -312,6 +312,76 @@ func (nr *NotificationRouter) PublishSSE(eventType, workspaceID, accountID strin
 	return ev
 }
 
+// DeleteByRun physically deletes notifications coupled to a deleted Run (F-819 / F-821).
+func (nr *NotificationRouter) DeleteByRun(wsID, runID string) int {
+	if strings.TrimSpace(wsID) == "" || strings.TrimSpace(runID) == "" {
+		return 0
+	}
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	list := nr.byWorkspace[wsID]
+	kept := list[:0]
+	deleted := 0
+	for _, n := range list {
+		if n != nil && n.RunID == runID {
+			deleted++
+			continue
+		}
+		kept = append(kept, n)
+	}
+	nr.byWorkspace[wsID] = kept
+	return deleted
+}
+
+// PruneOlderThan removes notifications older than cutoff in wsID (F-821 1-year retention).
+func (nr *NotificationRouter) PruneOlderThan(wsID string, cutoff time.Time) int {
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	deleted := 0
+	pruneWS := func(id string) {
+		list := nr.byWorkspace[id]
+		kept := list[:0]
+		for _, n := range list {
+			if n == nil {
+				continue
+			}
+			if ts, err := time.Parse(time.RFC3339, n.CreatedAt); err == nil && ts.Before(cutoff) {
+				deleted++
+				continue
+			}
+			kept = append(kept, n)
+		}
+		nr.byWorkspace[id] = kept
+	}
+	if strings.TrimSpace(wsID) != "" {
+		pruneWS(wsID)
+	} else {
+		for id := range nr.byWorkspace {
+			pruneWS(id)
+		}
+	}
+	return deleted
+}
+
+// DeleteWorkspace physically deletes all notifications and outbox entries for wsID (F-819).
+func (nr *NotificationRouter) DeleteWorkspace(wsID string) int {
+	if strings.TrimSpace(wsID) == "" {
+		return 0
+	}
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	deleted := len(nr.byWorkspace[wsID])
+	delete(nr.byWorkspace, wsID)
+	keptOut := nr.outbox[:0]
+	for _, ev := range nr.outbox {
+		if ev.WorkspaceID != wsID {
+			keptOut = append(keptOut, ev)
+		}
+	}
+	nr.outbox = keptOut
+	return deleted
+}
+
 // ServeStream handles GET /api/v1/events/stream with Last-Event-ID replay (OD-168, M-03 §2.2).
 func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request, accountID, workspaceID string) {
 	flusher, ok := w.(http.Flusher)

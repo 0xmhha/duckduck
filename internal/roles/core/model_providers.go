@@ -12,6 +12,7 @@ import (
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
 	"github.com/0xmhha/duckduck/internal/roles/core/internal/audit"
+	"github.com/0xmhha/duckduck/internal/roles/core/internal/retention"
 )
 
 const (
@@ -865,15 +866,22 @@ func (s *Server) handleDeleteModelProvider(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	removed := cloneModelProvider(existing)
-	delete(s.modelProviders, mpID)
-	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
 
-	if s.keysClient != nil && removed.SecretID != "" {
-		_ = s.keysClient.DeleteSecret(r.Context(), rpc.DeleteSecretReq{
-			WorkspaceID: removed.WorkspaceID,
-			SecretID:    removed.SecretID,
-		})
+	targetWS := removed.WorkspaceID
+	if targetWS == "" {
+		targetWS = ra.wsID
+	}
+	if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
+		WorkspaceID: targetWS,
+		AssetKind:   "model_provider",
+		Table:       "app.model_provider",
+		RecordID:    mpID,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
+	if removed.SecretID != "" {
 		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 			EventKind:      "secret_destroyed",
 			WorkspaceID:    removed.WorkspaceID,

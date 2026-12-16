@@ -387,20 +387,65 @@ type EgressHTTPReq struct {
 	WorkspaceID    string            `json:"workspace_id"`
 	RunID          string            `json:"run_id"`
 	StepID         string            `json:"step_id"`
+	SandboxID      string            `json:"sandbox_id,omitempty"`      // F-504/F-510 sandbox attribution
+	ProfileName    string            `json:"profile_name,omitempty"`    // F-501 profile method/limit checks
+	PluginID       string            `json:"plugin_id,omitempty"`       // F-540/F-612 plugin attribution
+	PluginVersion  string            `json:"plugin_version,omitempty"`
 	Method         string            `json:"method"`
 	URL            string            `json:"url"`
 	Headers        map[string]string `json:"headers,omitempty"`
 	Body           string            `json:"body,omitempty"`
 	Allowlist      []string          `json:"allowlist"`
+	AllowedMethods []string          `json:"allowed_methods,omitempty"` // F-501/F-520 method allowlist (e.g. GET, HEAD)
 	SecretBindings map[string]string `json:"secret_bindings,omitempty"` // placeholder -> secret_id
 	IdempotencyKey string            `json:"idempotency_key,omitempty"` // F-321 platform-generated idempotency key
 	Proof          *VerdictProof     `json:"proof"`
 }
 
 type EgressHTTPResp struct {
-	StatusCode int               `json:"status_code"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Body       string            `json:"body"`
+	StatusCode         int               `json:"status_code"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	Body               string            `json:"body"`
+	FinalURL           string            `json:"final_url,omitempty"`           // F-520 redirect domain check
+	ResolvedIP         string            `json:"resolved_ip,omitempty"`         // F-510 pinned resolved IP
+	BytesSent          int64             `json:"bytes_sent,omitempty"`          // F-510 behavior log metrics
+	BytesReceived      int64             `json:"bytes_received,omitempty"`      // F-510 behavior log metrics
+	ContentType        string            `json:"content_type,omitempty"`        // F-510/F-520 download detection
+	ContentDisposition string            `json:"content_disposition,omitempty"` // F-510/F-520 download detection
+}
+
+// --- F-513 Egress Surrogate Map (D-58 / E-80) RPCs ---
+
+type IssueSurrogateReq struct {
+	WorkspaceID       string   `json:"workspace_id"`
+	RunID             string   `json:"run_id"`
+	SandboxID         string   `json:"sandbox_id"`
+	PluginID          string   `json:"plugin_id,omitempty"`
+	SecretID          string   `json:"secret_id"`
+	SecretKind        string   `json:"secret_kind,omitempty"`       // e.g. "api_key", "oauth_token" (non-secret label)
+	SecretScopeHosts  []string `json:"secret_scope_hosts"`          // F-615 secret allowed hosts
+	AllowlistHosts    []string `json:"allowlist_hosts"`             // F-440 allowlist hosts (intersected with SecretScopeHosts)
+	Placement         string   `json:"placement,omitempty"`         // header | query | body
+	UnverifiedDevMode bool     `json:"unverified_dev_mode,omitempty"` // OD-63: refuses issuance when true
+	TTLSeconds        int      `json:"ttl_seconds,omitempty"`       // defaults to 1800s (30m max sandbox lifetime)
+}
+
+type IssueSurrogateResp struct {
+	SurrogateToken string    `json:"surrogate_token"` // opaque __dd_secret_<32hex>__
+	BoundHosts     []string  `json:"bound_hosts"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+type RevokeSurrogateReq struct {
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	SandboxID   string `json:"sandbox_id,omitempty"`
+	SecretID    string `json:"secret_id,omitempty"`
+	PluginID    string `json:"plugin_id,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type RevokeSurrogateResp struct {
+	RevokedCount int `json:"revoked_count"`
 }
 
 type WebhookVerifyReq struct {
@@ -425,70 +470,252 @@ const (
 )
 
 type SandboxStatusResp struct {
-	Mode            IsolationMode `json:"mode"`
-	RuntimeName     string        `json:"runtime_name"`
-	KernelIsolated  bool          `json:"kernel_isolated"`
-	WarningBanner   string        `json:"warning_banner,omitempty"`
-	CheckedAt       time.Time     `json:"checked_at"`
+	Mode               IsolationMode          `json:"mode"`
+	RuntimeName        string                 `json:"runtime_name"`
+	RuntimeVersion     string                 `json:"runtime_version,omitempty"`
+	KernelIsolated     bool                   `json:"kernel_isolated"`
+	ReasonCode         string                 `json:"reason_code,omitempty"` // "", "no_runtime", "isolation_check_failed", "no_image", "dev_opt_in_runc"
+	SelfCheckPassed    bool                   `json:"self_check_passed"`
+	SelfCheckLatencyMs int64                  `json:"self_check_latency_ms,omitempty"`
+	MicroVMReady       bool                   `json:"microvm_ready,omitempty"`
+	WarningBanner      string                 `json:"warning_banner,omitempty"`
+	Profiles           []SandboxProfileDigest `json:"profiles,omitempty"`
+	CheckedAt          time.Time              `json:"checked_at"`
+}
+
+type SandboxProfileDigest struct {
+	Name        string `json:"name"`
+	Edition     int    `json:"edition"`
+	ContentHash string `json:"content_hash"`
+	Network     string `json:"network"`
+	ImageDigest string `json:"image_digest"`
+}
+
+// SandboxResourceLimits encodes tighten-only or manifest-requested container caps (F-501/F-503/F-540).
+type SandboxResourceLimits struct {
+	CPUs         float64 `json:"cpus,omitempty"`
+	MemoryMB     int     `json:"memory_mb,omitempty"`
+	TmpfsMB      int     `json:"tmpfs_mb,omitempty"`
+	MaxPIDs      int     `json:"max_pids,omitempty"`
+	MaxOpenFiles int     `json:"max_open_files,omitempty"`
+	OpTimeoutSec int     `json:"op_timeout_sec,omitempty"`
 }
 
 type WebReadReq struct {
 	WorkspaceID string        `json:"workspace_id"`
+	AgentID     string        `json:"agent_id,omitempty"`
 	RunID       string        `json:"run_id"`
 	StepID      string        `json:"step_id"`
 	URL         string        `json:"url"`
 	Allowlist   []string      `json:"allowlist"`
+	ProfileName string        `json:"profile_name,omitempty"` // fixed to web_read by platform (F-501)
+	BrowserMode bool          `json:"browser_mode,omitempty"` // F-521 isolated headless browser mode
+	Locale      string        `json:"locale,omitempty"`       // F-521 workspace locale (D-03)
+	Timezone    string        `json:"timezone,omitempty"`     // F-521 workspace timezone (D-03)
 	Proof       *VerdictProof `json:"proof"`
 }
 
 type WebReadResp struct {
-	URL              string   `json:"url"`
-	Title            string   `json:"title"`
-	CleanText        string   `json:"clean_text"`
-	StrippedScripts  int      `json:"stripped_scripts"`
-	HiddenTextFound  bool     `json:"hidden_text_found"`
-	ServiceBlocked   bool     `json:"service_blocked"`
-	BlockReason      string   `json:"block_reason,omitempty"`
-	IsolationUsed    IsolationMode `json:"isolation_used"`
+	URL             string        `json:"url"`
+	FinalURL        string        `json:"final_url,omitempty"`
+	Title           string        `json:"title"`
+	CleanText       string        `json:"clean_text"`
+	Links           []string      `json:"links,omitempty"`
+	Tables          [][]string    `json:"tables,omitempty"`
+	Truncated       bool          `json:"truncated,omitempty"`
+	StrippedScripts int           `json:"stripped_scripts"`
+	HiddenTextFound bool          `json:"hidden_text_found"`
+	HiddenSpans     []string      `json:"hidden_spans,omitempty"` // F-520 MUST 5 tagged hidden text for GP-6 F-414
+	ServiceBlocked  bool          `json:"service_blocked"`
+	BlockMethod     string        `json:"block_method,omitempty"` // block_screen | captcha | access_denied (OD-126)
+	BlockReason     string        `json:"block_reason,omitempty"`
+	UnopenedReason  string        `json:"unopened_reason,omitempty"` // download_attempt | cross_domain_redirect | execution_attempt | site_blocked
+	DetectedAt      time.Time     `json:"detected_at,omitempty"`
+	SandboxID       string        `json:"sandbox_id,omitempty"`
+	ScanID          string        `json:"scan_id,omitempty"`
+	ArtifactID      string        `json:"artifact_id,omitempty"`
+	Verdict         string        `json:"verdict,omitempty"` // safe | suspicious | dangerous | inconclusive
+	Checked         []string      `json:"checked,omitempty"`
+	Unchecked       []string      `json:"unchecked,omitempty"`
+	IsolationUsed   IsolationMode `json:"isolation_used"`
 }
 
 type FileInspectReq struct {
-	WorkspaceID string `json:"workspace_id"`
-	RunID       string `json:"run_id"`
-	Filename    string `json:"filename"`
-	Content     []byte `json:"content"`
+	WorkspaceID    string `json:"workspace_id"`
+	RunID          string `json:"run_id,omitempty"`
+	DocID          string `json:"doc_id,omitempty"`       // F-552 data_item correlation
+	SourceKind     string `json:"source_kind,omitempty"`  // knowledge_upload | chat_attachment | run
+	Filename       string `json:"filename"`
+	ContentType    string `json:"content_type,omitempty"` // declared MIME checked against extension & sniffed magic
+	UnpackArchives bool   `json:"unpack_archives,omitempty"` // F-530 default false
+	Content        []byte `json:"content"`
 }
 
 type FileInspectResp struct {
-	Safe            bool     `json:"safe"`
-	CleanText       string   `json:"clean_text"`
-	Warnings        []string `json:"warnings,omitempty"`
-	HiddenTextFound bool     `json:"hidden_text_found"`
-	BlockedReason   string   `json:"blocked_reason,omitempty"`
+	Safe             bool     `json:"safe"`
+	Verdict          string   `json:"verdict,omitempty"` // safe | rejected | dangerous | inconclusive (F-530)
+	CleanText        string   `json:"clean_text"`
+	SniffedMIME      string   `json:"sniffed_mime,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+	HiddenTextFound  bool     `json:"hidden_text_found"`
+	HiddenSpans      []string `json:"hidden_spans,omitempty"`
+	BlockedReason    string   `json:"blocked_reason,omitempty"`
+	SignatureEdition int      `json:"signature_edition,omitempty"` // D-62 malware bundle edition
+	SignatureStale   bool     `json:"signature_stale,omitempty"`   // >7d or expired ("서명 낡음")
+	Truncated        bool     `json:"truncated,omitempty"`
+	SandboxID        string   `json:"sandbox_id,omitempty"`
+	ScanID           string   `json:"scan_id,omitempty"`
+	ArtifactID       string   `json:"artifact_id,omitempty"`
+	Checked          []string `json:"checked,omitempty"`
+	Unchecked        []string `json:"unchecked,omitempty"`
 }
 
 type MCPExecReq struct {
-	WorkspaceID    string         `json:"workspace_id"`
-	RunID          string         `json:"run_id"`
-	StepID         string         `json:"step_id"`
-	Image          string         `json:"image"`
-	Command        []string       `json:"command"`
-	ToolName       string         `json:"tool_name"`
-	Arguments      map[string]any `json:"arguments"`
-	TimeoutSec     int            `json:"timeout_sec"`
-	IdempotencyKey string         `json:"idempotency_key,omitempty"` // F-321 platform-generated idempotency key
-	Proof          *VerdictProof  `json:"proof"`
+	WorkspaceID       string                 `json:"workspace_id"`
+	AgentID           string                 `json:"agent_id,omitempty"`
+	RunID             string                 `json:"run_id"`
+	StepID            string                 `json:"step_id"`
+	PluginID          string                 `json:"plugin_id,omitempty"`
+	PluginVersion     string                 `json:"plugin_version,omitempty"`
+	ProfileName       string                 `json:"profile_name,omitempty"` // fixed to plugin_run (F-540)
+	Image             string                 `json:"image"`                  // MUST be digest-pinned @sha256:... (F-540/F-612)
+	ImageSignature    string                 `json:"image_signature,omitempty"`
+	TargetArch        string                 `json:"target_arch,omitempty"` // x86_64 | arm64 (F-612 MUST 9)
+	Command           []string               `json:"command"`
+	ToolName          string                 `json:"tool_name"`
+	Arguments         map[string]any         `json:"arguments"`
+	AllowedDomains    []string               `json:"allowed_domains,omitempty"`
+	ResourceLimits    *SandboxResourceLimits `json:"resource_limits,omitempty"`
+	SecretRefs        []string               `json:"secret_refs,omitempty"` // F-513/F-540 secret IDs (never plaintext!)
+	OutputSchema      map[string]any         `json:"output_schema,omitempty"` // F-540/F-550/F-612 output validation
+	UnverifiedDevMode bool                   `json:"unverified_dev_mode,omitempty"` // OD-63: zero secrets
+	TimeoutSec        int                    `json:"timeout_sec"`
+	IdempotencyKey    string                 `json:"idempotency_key,omitempty"` // F-321 platform-generated idempotency key
+	Proof             *VerdictProof          `json:"proof"`
 }
 
 type MCPExecResp struct {
-	Output        string        `json:"output"`
-	IsError       bool          `json:"is_error"`
-	IsolationUsed IsolationMode `json:"isolation_used"`
+	Output        string                 `json:"output"`
+	IsError       bool                   `json:"is_error"`
+	Truncated     bool                   `json:"truncated,omitempty"`
+	StderrSummary string                 `json:"stderr_summary,omitempty"` // F-540/F-612 redacted external stderr
+	StorageLabels map[string]string      `json:"storage_labels,omitempty"` // OD-140 D-71 propagated labels
+	SandboxID     string                 `json:"sandbox_id,omitempty"`
+	ScanID        string                 `json:"scan_id,omitempty"`
+	IsolationUsed IsolationMode          `json:"isolation_used"`
 }
 
 type SandboxCleanupReq struct {
+	WorkspaceID   string     `json:"workspace_id"`
+	RunID         string     `json:"run_id,omitempty"`
+	Scope         string     `json:"scope,omitempty"`          // run | data_item | connection | workspace | expired
+	TargetID      string     `json:"target_id,omitempty"`      // docID / connectionID
+	ExpiredBefore *time.Time `json:"expired_before,omitempty"` // F-552 / F-821 daily retention cutoff
+}
+
+type SandboxCleanupResp struct {
+	Status       string    `json:"status"`
+	DeletedCount int       `json:"deleted_count"`
+	CleanedAt    time.Time `json:"cleaned_at"`
+	FailedScopes []string  `json:"failed_scopes,omitempty"`
+}
+
+// --- F-551 D-21 Sandbox Records, Scans, Alerts & Admin Control RPCs ---
+
+type BehaviorEventDTO struct {
+	Timestamp  time.Time `json:"timestamp"`
+	Category   string    `json:"category"` // dns | connect | download | block | limit_hit | file | exec | syscall | secret_mismatch
+	Target     string    `json:"target,omitempty"`
+	Verdict    string    `json:"verdict,omitempty"`
+	BytesSent  int64     `json:"bytes_sent,omitempty"`
+	BytesRecv  int64     `json:"bytes_recv,omitempty"`
+	Suspicious bool      `json:"suspicious,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+}
+
+type SandboxRecordDTO struct {
+	SandboxID       string                `json:"sandbox_id"`
+	WorkspaceID     string                `json:"workspace_id"`
+	RunID           string                `json:"run_id,omitempty"`
+	StepID          string                `json:"step_id,omitempty"`
+	ProfileName     string                `json:"profile_name"`
+	ProfileEdition  int                   `json:"profile_edition"`
+	IsolationMode   IsolationMode         `json:"isolation_mode"`
+	RuntimeVersion  string                `json:"runtime_version,omitempty"`
+	PluginID        string                `json:"plugin_id,omitempty"`
+	PluginVersion   string                `json:"plugin_version,omitempty"`
+	ImageDigest     string                `json:"image_digest,omitempty"`
+	EffectiveLimits SandboxResourceLimits `json:"effective_limits"`
+	LimitsClamped   bool                  `json:"limits_clamped,omitempty"`
+	PeakMemoryBytes int64                 `json:"peak_memory_bytes,omitempty"`
+	CreatedAt       time.Time             `json:"created_at"`
+	DestroyedAt     *time.Time            `json:"destroyed_at,omitempty"`
+	EndReason       string                `json:"end_reason,omitempty"`
+	SourceKind      string                `json:"source_kind,omitempty"` // run | knowledge_upload | plugin_check | escape_test
+	TargetID        string                `json:"target_id,omitempty"`   // docID / connectionID / pluginID
+	BehaviorEvents  []BehaviorEventDTO    `json:"behavior_events,omitempty"`
+}
+
+type IsolationScanDTO struct {
+	ScanID           string    `json:"scan_id"`
+	WorkspaceID      string    `json:"workspace_id"`
+	SandboxID        string    `json:"sandbox_id"`
+	RunOrCheckID     string    `json:"run_or_check_id,omitempty"`
+	SourceKind       string    `json:"source_kind"` // run | knowledge_upload | plugin_check | escape_test | connection
+	TargetID         string    `json:"target_id,omitempty"`
+	Target           string    `json:"target"` // redacted URL or metadata filename (F-439)
+	Verdict          string    `json:"verdict"` // safe | suspicious | dangerous | inconclusive
+	PassedToAgent    bool      `json:"passed_to_agent"`
+	Checked          []string  `json:"checked"`
+	Unchecked        []string  `json:"unchecked"`
+	SignatureEdition int       `json:"signature_edition,omitempty"`
+	SignatureStale   bool      `json:"signature_stale,omitempty"`
+	BlockedCount     int       `json:"blocked_count,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+type SandboxRecordsReq struct {
 	WorkspaceID string `json:"workspace_id"`
-	RunID       string `json:"run_id"`
+	Limit       int    `json:"limit,omitempty"`
+}
+
+type SandboxRecordsResp struct {
+	Records []SandboxRecordDTO `json:"records"`
+	Scans   []IsolationScanDTO `json:"scans"`
+}
+
+type SandboxRevokeDigestReq struct {
+	PluginID    string `json:"plugin_id,omitempty"`
+	ImageDigest string `json:"image_digest,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type SandboxRevokeDigestResp struct {
+	KilledSandboxes int `json:"killed_sandboxes"`
+}
+
+type SandboxLimitUpdateReq struct {
+	ProfileName string                `json:"profile_name"`
+	Limits      SandboxResourceLimits `json:"limits"`
+}
+
+type SandboxLimitUpdateResp struct {
+	Profile SandboxProfileDigest  `json:"profile"`
+	Limits  SandboxResourceLimits `json:"limits"`
+}
+
+type SandboxAlertReq struct {
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	AgentID     string `json:"agent_id,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	EventKind   string `json:"event_kind"` // sandbox_unavailable_features_disabled | sandbox_dangerous_behavior_killed
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	TargetRef   string `json:"target_ref,omitempty"`
+}
+
+type SandboxAlertResp struct {
+	Accepted bool `json:"accepted"`
 }
 
 // --- Engine RPC (CP-20 / CP-21 / CP-22) ---

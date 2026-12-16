@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,38 +74,48 @@ type KeysClient interface {
 
 // Config configures the isolated egress role server.
 type Config struct {
-	Identity         *serviceauth.Identity
-	KeysClient       KeysClient
-	SSRFBlocker      *ssrf.Blocker
-	Terms            *models.TermsRegistry
-	ModelProviders   map[string]models.Provider
-	ModelHTTPClient  *http.Client
-	RetryBaseDelay   time.Duration
-	MaxRetries       int
-	AllowInsecureURL bool // Tests only (local httptest model servers).
-	MaxProxyRespSize int64
-	RateLimitPerMin  int
-	Now              func() time.Time
-	Logger           *obs.Logger
+	Identity          *serviceauth.Identity
+	KeysClient        KeysClient
+	GuardClient       GuardChecker
+	GuardUDS          *serviceauth.UDSClient
+	CoreAuditClient   CoreAuditClient
+	CoreUDS           *serviceauth.UDSClient
+	SSRFBlocker       *ssrf.Blocker
+	Terms             *models.TermsRegistry
+	ModelProviders    map[string]models.Provider
+	ModelHTTPClient   *http.Client
+	RetryBaseDelay    time.Duration
+	MaxRetries        int
+	AllowInsecureURL  bool // Tests only (local httptest model servers).
+	MaxProxyRespSize  int64
+	RateLimitPerMin   int
+	DistinctHostLimit int // F-510/M-07 distinct hosts/min cap (default 50)
+	Now               func() time.Time
+	Logger            *obs.Logger
 }
 
 // Server serves egress role RPCs over an internal UDS (or in-process HTTP handler for tests).
 type Server struct {
-	id               *serviceauth.Identity
-	keys             KeysClient
-	ssrf             *ssrf.Blocker
-	models           *models.Service
-	maxProxyRespSize int64
-	now              func() time.Time
-	logger           *obs.Logger
-	mux              *http.ServeMux
+	id                *serviceauth.Identity
+	keys              KeysClient
+	guard             GuardChecker
+	coreAudit         CoreAuditClient
+	ssrf              *ssrf.Blocker
+	models            *models.Service
+	surrogates        *surrogateStore
+	maxProxyRespSize  int64
+	now               func() time.Time
+	logger            *obs.Logger
+	mux               *http.ServeMux
 
 	pubMu  sync.RWMutex
 	pubKey cachedPubKey
 
-	rateMu    sync.Mutex
-	rateLimit int
-	rates     map[string]*rateWindow
+	rateMu            sync.Mutex
+	rateLimit         int
+	distinctHostLimit int
+	rates             map[string]*rateWindow
+	hostRates         map[string]*hostRateWindow
 }
 
 type cachedPubKey struct {
@@ -145,15 +156,33 @@ func NewServer(cfg Config) (*Server, error) {
 		logger = obs.NewLogger(io.Discard, "egress", "egress")
 	}
 
+	guardClient := cfg.GuardClient
+	if guardClient == nil && cfg.GuardUDS != nil {
+		guardClient = NewUDSGuardClient(cfg.GuardUDS)
+	}
+	coreAudit := cfg.CoreAuditClient
+	if coreAudit == nil && cfg.CoreUDS != nil {
+		coreAudit = NewUDSCoreAuditClient(cfg.CoreUDS)
+	}
+	distinctHostLim := cfg.DistinctHostLimit
+	if distinctHostLim <= 0 {
+		distinctHostLim = DefaultDistinctHostsPerMin
+	}
+
 	s := &Server{
-		id:               cfg.Identity,
-		keys:             cfg.KeysClient,
-		ssrf:             blocker,
-		maxProxyRespSize: maxResp,
-		now:              nowFn,
-		logger:           logger,
-		rateLimit:        rateLim,
-		rates:            make(map[string]*rateWindow),
+		id:                cfg.Identity,
+		keys:              cfg.KeysClient,
+		guard:             guardClient,
+		coreAudit:         coreAudit,
+		ssrf:              blocker,
+		surrogates:        newSurrogateStore(),
+		maxProxyRespSize:  maxResp,
+		now:               nowFn,
+		logger:            logger,
+		rateLimit:         rateLim,
+		distinctHostLimit: distinctHostLim,
+		rates:             make(map[string]*rateWindow),
+		hostRates:         make(map[string]*hostRateWindow),
 	}
 
 	s.models = models.NewService(models.ServiceConfig{
@@ -177,6 +206,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.Handle("/egress/v1/model/test", serviceauth.RequireCaller(cfg.Identity, "model.test", http.HandlerFunc(s.handleModelTest)))
 	mux.Handle("/egress/v1/http/proxy", serviceauth.RequireCaller(cfg.Identity, "http.proxy", http.HandlerFunc(s.handleHTTPProxy)))
 	mux.Handle("/egress/v1/webhook/verify", serviceauth.RequireCaller(cfg.Identity, "webhook.verify", http.HandlerFunc(s.handleWebhookVerify)))
+	mux.Handle("/egress/v1/surrogate/issue", serviceauth.RequireCaller(cfg.Identity, "surrogate.issue", http.HandlerFunc(s.handleIssueSurrogate)))
+	mux.Handle("/egress/v1/surrogate/revoke", serviceauth.RequireCaller(cfg.Identity, "surrogate.revoke", http.HandlerFunc(s.handleRevokeSurrogate)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux = mux
 
@@ -598,6 +629,10 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %q", ErrInvalidProxyMethod, method), http.StatusBadRequest)
 		return
 	}
+	if len(req.AllowedMethods) > 0 && !slices.Contains(req.AllowedMethods, method) {
+		http.Error(w, fmt.Sprintf("%s: method %q forbidden by profile", ErrInvalidProxyMethod, method), http.StatusMethodNotAllowed)
+		return
+	}
 
 	// Gate 1: Verify GP-4 or GP-5 Ed25519 VerdictProof fail-closed (QA-02, QA-20).
 	candidates := httpProxyHashCandidates(method, req.URL, req.Body)
@@ -614,7 +649,13 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	parsedURL, normHost, _, err := s.ssrf.ValidateURL(req.URL, allowlist)
 	if err != nil {
+		s.auditUndeclaredDomainBlocked(r.Context(), req.WorkspaceID, req.RunID, req.PluginID, parsedHostOrRaw(req.URL))
 		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	// F-505 / F-510: Enforce 50 distinct hosts/min cap per workspace & sandbox in addition to 600 req/min!
+	if !s.allowRateAndHost("ws:"+req.WorkspaceID, normHost) || (req.SandboxID != "" && !s.allowRateAndHost("sbx:"+req.SandboxID, normHost)) {
+		http.Error(w, ErrRateLimited.Error(), http.StatusTooManyRequests)
 		return
 	}
 
@@ -698,6 +739,20 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Also resolve & enforce F-513 D-58 opaque surrogates (__dd_secret_<32hex>__)!
+	var opaquePairs []resolvedSecretPair
+	bodyStr, rawQuery, opaquePairs, err = s.resolveOpaqueSurrogates(r.Context(), req.WorkspaceID, req.SandboxID, normHost, headers, bodyStr, rawQuery)
+	for _, p := range opaquePairs {
+		releasedSecrets = append(releasedSecrets, p.rawBytes)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if len(opaquePairs) > 0 && secretBoundHost == "" {
+		secretBoundHost = normHost
+	}
+
 	// Reject fail-closed if any unbound {{SECRET:...}} placeholder remains anywhere in the request.
 	if hasUnresolvedPlaceholder(headers, bodyStr, rawQuery) {
 		http.Error(w, ErrSecretUnbound.Error()+": unresolved secret placeholder", http.StatusForbidden)
@@ -751,19 +806,30 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Scrub any accidental echoed secrets from both response headers and body (QA-12).
+	// Scrub any accidental echoed secrets from both response headers and body (QA-12, F-513).
+	// For F-513 opaque surrogates, swap echoed secrets back to their original surrogate token first.
 	respHeaders := make(map[string]string, len(resp.Header))
 	for k, vals := range resp.Header {
 		if len(vals) > 0 {
-			respHeaders[k] = scrubSecrets(strings.Join(vals, ", "), releasedSecrets)
+			v := swapEchoedSecretsToSurrogate(strings.Join(vals, ", "), opaquePairs)
+			respHeaders[k] = scrubSecrets(v, releasedSecrets)
 		}
 	}
-	cleanBody := scrubSecrets(string(respBytes), releasedSecrets)
+	cleanBody := scrubSecrets(swapEchoedSecretsToSurrogate(string(respBytes), opaquePairs), releasedSecrets)
+	finalURL := outURL.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 
 	writeJSON(w, http.StatusOK, rpc.EgressHTTPResp{
-		StatusCode: resp.StatusCode,
-		Headers:    respHeaders,
-		Body:       cleanBody,
+		StatusCode:         resp.StatusCode,
+		Headers:            respHeaders,
+		Body:               cleanBody,
+		FinalURL:           finalURL,
+		BytesSent:          int64(len(bodyStr)),
+		BytesReceived:      int64(len(respBytes)),
+		ContentType:        resp.Header.Get("Content-Type"),
+		ContentDisposition: resp.Header.Get("Content-Disposition"),
 	})
 }
 

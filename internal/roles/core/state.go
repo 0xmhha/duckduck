@@ -67,15 +67,50 @@ func Authorize(role Role, perm Permission) bool {
 	}
 }
 
+// WorkspaceRetentionPolicy holds optional workspace retention overrides (F-821).
+// AuditRetentionDays MUST NEVER be shorter than 365 days (F-815/F-821 floor).
+type WorkspaceRetentionPolicy struct {
+	AuditRetentionDays int `json:"audit_retention_days,omitempty"` // >= 365 (default 365)
+	ChatRetentionDays  int `json:"chat_retention_days,omitempty"`  // default 365
+	RunRetentionDays   int `json:"run_retention_days,omitempty"`   // default 365
+}
+
+// DeletionCompletionRecord is an immutable D-83 receipt proving workspace erasure without PII (F-819).
+type DeletionCompletionRecord struct {
+	WorkspaceID        string    `json:"workspace_id"`
+	RequestedByHash    string    `json:"requested_by_hash,omitempty"`
+	RequestedAt        time.Time `json:"requested_at"`
+	CompletedAt        time.Time `json:"completed_at"`
+	AssetsDeletedCount int       `json:"assets_deleted_count"`
+	KeysDestroyed      bool      `json:"keys_destroyed"`
+	AuditEventID       string    `json:"audit_event_id,omitempty"`
+}
+
+// RelaxApprovalRequest tracks a D-39 owner relax-approval request with 72-hour expiry (F-821).
+type RelaxApprovalRequest struct {
+	ID          string    `json:"id"`
+	WorkspaceID string    `json:"workspace_id"`
+	AgentID     string    `json:"agent_id,omitempty"`
+	RequestedBy string    `json:"requested_by"`
+	Reason      string    `json:"reason,omitempty"`
+	Status      string    `json:"status"` // pending | approved | rejected | expired
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
 // Workspace represents a tenant workspace (E-05).
 type Workspace struct {
-	ID            string                 `json:"id"`
-	Name          string                 `json:"name"`
-	Kind          string                 `json:"kind"` // "personal" | "team"
-	AutonomyCap   manifest.AutonomyLevel `json:"autonomy_cap,omitempty"`
-	OwnerID       string                 `json:"owner_id,omitempty"`
-	Status        string                 `json:"status,omitempty"` // "active" | "deleting"
-	CreatedAt     time.Time              `json:"created_at"`
+	ID                  string                    `json:"id"`
+	Name                string                    `json:"name"`
+	Kind                string                    `json:"kind"` // "personal" | "team"
+	AutonomyCap         manifest.AutonomyLevel    `json:"autonomy_cap,omitempty"`
+	OwnerID             string                    `json:"owner_id,omitempty"`
+	Status              string                    `json:"status,omitempty"` // "active" | "deleting"
+	DeletionScheduledAt *time.Time                `json:"deletion_scheduled_at,omitempty"`
+	DeletionGraceEndsAt *time.Time                `json:"deletion_grace_ends_at,omitempty"`
+	DeletionRequestedBy string                    `json:"deletion_requested_by,omitempty"`
+	RetentionOverrides  *WorkspaceRetentionPolicy `json:"retention_overrides,omitempty"`
+	CreatedAt           time.Time                 `json:"created_at"`
 }
 
 // Membership binds an account to a workspace with a CP-04 Role (E-06).
@@ -647,7 +682,12 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 			case manifest.BlockKindChannel:
 				rb.PluginID = "duckduck.platform/app-chat-channel"
 			case manifest.BlockKindTool:
-				rb.PluginID = "duckduck.platform/safe-web-read"
+				lowID := strings.ToLower(b.ID + " " + b.Name)
+				if strings.Contains(lowID, "web") || strings.Contains(lowID, "웹") {
+					rb.PluginID = "duckduck.platform/safe-web-read"
+				} else {
+					rb.PluginID = "duckduck.platform/builtin-tool"
+				}
 			}
 		} else if rb.Kind == manifest.BlockKindModel && rb.Provider == "" {
 			rb.Provider = "local_mock"
@@ -693,8 +733,8 @@ func blocksToRPC(wsID string, blocks []RuntimeBlock, mkt *marketplace.Service, c
 						}
 						if strings.TrimSpace(p.Manifest.Source) != "" {
 							rb.ContainerImage = strings.TrimSpace(p.Manifest.Source)
-						} else if rb.ContainerImage == "" {
-							rb.ContainerImage = p.Manifest.ID + ":" + p.Manifest.Version
+						} else if rb.ContainerImage == "" && len(p.DigestSHA256) == 64 {
+							rb.ContainerImage = p.Manifest.ID + "@sha256:" + strings.ToLower(p.DigestSHA256)
 						}
 					}
 				}
@@ -1008,6 +1048,9 @@ type persistedSnapshot struct {
 	TriggerSecrets         map[string]string                 `json:"trigger_secrets,omitempty"`
 	Settings               map[string]UserSettings           `json:"settings"`
 	ChatHistory            map[string][]ChatMessageRecord    `json:"chat_history,omitempty"`
+	CompareBatches         map[string]*storedCompareBatch    `json:"compare_batches,omitempty"`
+	RelaxApprovals         map[string]*RelaxApprovalRequest  `json:"relax_approvals,omitempty"`
+	DeletionCompletions    []DeletionCompletionRecord        `json:"deletion_completions,omitempty"`
 	IntakeRecords          []IntakeRecord                    `json:"intake_records,omitempty"`
 	ProcessedWebhookEvents map[string]map[string]time.Time   `json:"processed_webhook_events,omitempty"`
 	FiredScheduleKeys      map[string]time.Time              `json:"fired_schedule_keys,omitempty"`
@@ -1071,6 +1114,7 @@ func (s *Server) saveSnapshotLocked() error {
 			ModelProviders:        platformMPs,
 			ModelProviderSecrets:  platformMPSecrets,
 			FiredScheduleKeys:     s.firedScheduleKeys,
+			DeletionCompletions:   s.deletionCompletions,
 			Settings:              s.settingsByAcct,
 			Auth:                  s.authSvc.ExportSnapshot(),
 			Audit:                 s.auditSvc.ExportSnapshot(),
@@ -1109,6 +1153,9 @@ func (s *Server) saveSnapshotLocked() error {
 			TriggerSecrets:         s.triggerSecrets,
 			Settings:               s.settingsByAcct,
 			ChatHistory:            s.chatHistory,
+			CompareBatches:         s.compareBatches,
+			RelaxApprovals:         s.relaxApprovals,
+			DeletionCompletions:    s.deletionCompletions,
 			IntakeRecords:          s.intakeRecords,
 			ProcessedWebhookEvents: s.processedWebhooks,
 			FiredScheduleKeys:      s.firedScheduleKeys,
@@ -1213,6 +1260,15 @@ func (s *Server) applyInstallSnapshotLocked(snap *persistedSnapshot) {
 	}
 	if snap.ChatHistory != nil {
 		s.chatHistory = snap.ChatHistory
+	}
+	if snap.CompareBatches != nil {
+		s.compareBatches = snap.CompareBatches
+	}
+	if snap.RelaxApprovals != nil {
+		s.relaxApprovals = snap.RelaxApprovals
+	}
+	if snap.DeletionCompletions != nil {
+		s.deletionCompletions = snap.DeletionCompletions
 	}
 	if snap.IntakeRecords != nil {
 		s.intakeRecords = snap.IntakeRecords

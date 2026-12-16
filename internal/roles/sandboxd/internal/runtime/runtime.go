@@ -8,6 +8,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/exportgate"
+	"github.com/0xmhha/duckduck/internal/roles/sandboxd/internal/profile"
 	"github.com/0xmhha/duckduck/sdk/mcp"
 )
 
@@ -60,13 +63,31 @@ type ContainerExecResult struct {
 	IsolationUsed rpc.IsolationMode
 }
 
-// SandboxRuntime is the 3-tier isolation driver contract (ADR-004, OD-166).
+// MCPExecOptions passes internal sandboxd orchestration options (surrogates, proxy, limits, signature key)
+// without exposing arbitrary env overrides on the RPC wire.
+type MCPExecOptions struct {
+	SandboxID    string
+	Profile      *profile.Spec
+	Limits       *rpc.SandboxResourceLimits
+	Env          map[string]string
+	ProxyNetwork string
+	ProxyURL     string
+	VerifyPubKey ed25519.PublicKey
+}
+
+// SandboxRuntime is the 3-tier isolation driver contract (ADR-004, OD-166, F-502/F-504).
 type SandboxRuntime interface {
 	Mode() rpc.IsolationMode
 	Status() rpc.SandboxStatusResp
 	ExecContainer(ctx context.Context, spec ContainerExecSpec) (*ContainerExecResult, error)
+	ExecProfile(ctx context.Context, spec ProfileExecSpec) (*ContainerExecResult, error)
 	MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rpc.MCPExecResp, error)
+	MCPExecWithOptions(ctx context.Context, req rpc.MCPExecReq, opts MCPExecOptions) (*rpc.MCPExecResp, error)
+	SelfCheck(ctx context.Context) SelfCheckResult
 	CleanupRun(ctx context.Context, workspaceID, runID string) error
+	CleanupWorkspace(ctx context.Context, workspaceID string) (int, error)
+	KillByPluginOrDigest(ctx context.Context, pluginID, imageDigest string) int
+	ReapOrphans(ctx context.Context, maxAge time.Duration) (int, error)
 }
 
 // ProcessIO abstracts a running container child process's stdio pipes.
@@ -202,6 +223,7 @@ func DetectStatusAndBinWithRunner(ctx context.Context, devAllowRunc bool, docker
 			Mode:           rpc.IsolationDockerDevRunc,
 			RuntimeName:    "docker-runc-dev",
 			KernelIsolated: false,
+			ReasonCode:     "dev_opt_in_runc",
 			WarningBanner:  DevRuncWarningBanner,
 			CheckedAt:      now,
 		}, resolvedBin
@@ -212,6 +234,7 @@ func DetectStatusAndBinWithRunner(ctx context.Context, devAllowRunc bool, docker
 		Mode:           rpc.IsolationNone,
 		RuntimeName:    "none",
 		KernelIsolated: false,
+		ReasonCode:     "no_runtime",
 		WarningBanner:  NoIsolationWarningBanner,
 		CheckedAt:      now,
 	}, resolvedBin
@@ -282,12 +305,14 @@ func NewDriverFromStatus(status rpc.SandboxStatusResp, dockerBin string, runner 
 type containerTracker struct {
 	mu      sync.Mutex
 	byRun   map[string]map[string]struct{} // "ws/run" -> set of container names
+	meta    map[string]trackedContainer    // containerName -> metadata
 	workDir string
 }
 
 func newContainerTracker() *containerTracker {
 	return &containerTracker{
 		byRun:   make(map[string]map[string]struct{}),
+		meta:    make(map[string]trackedContainer),
 		workDir: filepath.Join(os.TempDir(), "duckduck-sandboxd"),
 	}
 }
@@ -341,21 +366,60 @@ type dockerDriverBase struct {
 	checkedAt     time.Time
 	runner        CommandRunner
 	tracker       *containerTracker
+	quota         *workspaceQuota
+
+	statusMu        sync.RWMutex
+	selfCheckFailed bool
+	selfCheckPassed bool
+	lastReasonCode  string
+	lastLatencyMs   int64
+	microVMReady    bool
 }
 
-func (d *dockerDriverBase) Mode() rpc.IsolationMode { return d.mode }
+func (d *dockerDriverBase) Mode() rpc.IsolationMode {
+	d.statusMu.RLock()
+	failed := d.selfCheckFailed
+	d.statusMu.RUnlock()
+	if failed {
+		return rpc.IsolationNone
+	}
+	return d.mode
+}
 
 func (d *dockerDriverBase) Status() rpc.SandboxStatusResp {
+	d.statusMu.RLock()
+	defer d.statusMu.RUnlock()
+	if d.selfCheckFailed {
+		return rpc.SandboxStatusResp{
+			Mode:               rpc.IsolationNone,
+			RuntimeName:        "none",
+			KernelIsolated:     false,
+			ReasonCode:         d.lastReasonCode,
+			SelfCheckPassed:    false,
+			SelfCheckLatencyMs: d.lastLatencyMs,
+			WarningBanner:      NoIsolationWarningBanner,
+			CheckedAt:          d.checkedAt,
+		}
+	}
+	reason := d.lastReasonCode
+	if reason == "" && d.mode == rpc.IsolationDockerDevRunc {
+		reason = "dev_opt_in_runc"
+	}
 	return rpc.SandboxStatusResp{
-		Mode:           d.mode,
-		RuntimeName:    d.runtimeName,
-		KernelIsolated: d.kernelIsol,
-		WarningBanner:  d.warningBanner,
-		CheckedAt:      d.checkedAt,
+		Mode:               d.mode,
+		RuntimeName:        d.runtimeName,
+		KernelIsolated:     d.kernelIsol,
+		ReasonCode:         reason,
+		SelfCheckPassed:    d.selfCheckPassed,
+		SelfCheckLatencyMs: d.lastLatencyMs,
+		MicroVMReady:       d.microVMReady,
+		WarningBanner:      d.warningBanner,
+		CheckedAt:          d.checkedAt,
 	}
 }
 
-// BuildRunArgs constructs the hardened docker run invocation flags (ADR-004, OD-166).
+// BuildRunArgs constructs hardened docker run flags (ADR-004, F-503, F-540, F-612).
+// Enforces @sha256: digest pinning, --memory-swap, --ulimit nofile, and --ipc=none.
 func (d *dockerDriverBase) BuildRunArgs(containerName, workspaceID, runID, image string, command []string, interactive bool) ([]string, error) {
 	if err := validateImage(image); err != nil {
 		return nil, err
@@ -372,12 +436,16 @@ func (d *dockerDriverBase) BuildRunArgs(containerName, workspaceID, runID, image
 		"--read-only",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
-		"--pids-limit=64",
-		"--memory=256m",
-		"--cpus=0.5",
+		"--ipc=none",
+		"--pids-limit=128",
+		"--memory=512m",
+		"--memory-swap=512m",
+		"--cpus=1",
+		"--ulimit=nofile=512:512",
 		"--user=65534:65534",
-		"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m",
+		"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m",
 		"--name="+containerName,
+		"--label=duckduck.sandbox="+sanitizeLabel(containerName),
 		"--label=duckduck.workspace="+sanitizeLabel(workspaceID),
 		"--label=duckduck.run="+sanitizeLabel(runID),
 		image,
@@ -454,9 +522,21 @@ func (d *dockerDriverBase) ExecContainer(ctx context.Context, spec ContainerExec
 }
 
 func (d *dockerDriverBase) MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rpc.MCPExecResp, error) {
+	return d.MCPExecWithOptions(ctx, req, MCPExecOptions{})
+}
+
+func (d *dockerDriverBase) MCPExecWithOptions(ctx context.Context, req rpc.MCPExecReq, opts MCPExecOptions) (*rpc.MCPExecResp, error) {
+	if d.Mode() == rpc.IsolationNone {
+		return nil, ErrIsolationUnavailable
+	}
 	if strings.TrimSpace(req.ToolName) == "" {
 		return nil, errors.New("sandboxd: mcp tool_name is required")
 	}
+	if !d.quota.acquire(req.WorkspaceID) {
+		return nil, ErrQuotaExceeded
+	}
+	defer d.quota.release(req.WorkspaceID)
+
 	timeout := DefaultExecTimeout
 	if req.TimeoutSec > 0 {
 		timeout = normalizeTimeout(time.Duration(req.TimeoutSec) * time.Second)
@@ -464,14 +544,61 @@ func (d *dockerDriverBase) MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rp
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Build hardened F-540/F-612 plugin_run args (enforcing @sha256: digest, host arch, clamped limits, none vs proxy_only).
+	var prof profile.Spec
+	if opts.Profile != nil {
+		prof = *opts.Profile
+	} else {
+		reg, _ := profile.NewDefaultRegistry(nil)
+		prof, _ = reg.Get(profile.NamePluginRun)
+	}
+	if len(req.AllowedDomains) == 0 {
+		prof.NetworkMode = profile.NetNone
+	}
+	var effLimits rpc.SandboxResourceLimits
+	if opts.Limits != nil {
+		effLimits = *opts.Limits
+	} else {
+		effLimits, _ = profile.TightenLimits(prof.Limits, req.ResourceLimits)
+	}
+
 	cName := makeContainerName(req.WorkspaceID, req.RunID)
-	args, err := d.BuildRunArgs(cName, req.WorkspaceID, req.RunID, req.Image, req.Command, true)
+	sandboxID := opts.SandboxID
+	if sandboxID == "" {
+		sandboxID = cName
+	}
+	args, err := d.BuildProfileRunArgs(cName, ProfileExecSpec{
+		SandboxID:      sandboxID,
+		WorkspaceID:    req.WorkspaceID,
+		RunID:          req.RunID,
+		StepID:         req.StepID,
+		PluginID:       req.PluginID,
+		ImageSignature: req.ImageSignature,
+		TargetArch:     req.TargetArch,
+		VerifyPubKey:   opts.VerifyPubKey,
+		Profile:        prof,
+		Limits:         effLimits,
+		Image:          req.Image,
+		Command:        req.Command,
+		Env:            opts.Env,
+		ProxyNetwork:   opts.ProxyNetwork,
+		ProxyURL:       opts.ProxyURL,
+	}, true)
 	if err != nil {
 		return nil, err
 	}
 
-	d.tracker.register(req.WorkspaceID, req.RunID, cName)
-	defer d.tracker.unregister(req.WorkspaceID, req.RunID, cName)
+	d.tracker.registerMeta(trackedContainer{
+		Name:        cName,
+		SandboxID:   sandboxID,
+		WorkspaceID: req.WorkspaceID,
+		RunID:       req.RunID,
+		PluginID:    req.PluginID,
+		ImageDigest: profile.ExtractDigest(req.Image),
+		ProfileName: profile.NamePluginRun,
+		CreatedAt:   time.Now().UTC(),
+	})
+	defer d.tracker.unregisterMeta(req.WorkspaceID, req.RunID, cName)
 
 	proc, err := d.runner.StartStdio(execCtx, d.dockerBin, args...)
 	if err != nil {
@@ -536,6 +663,8 @@ func (d *dockerDriverBase) MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rp
 	return &rpc.MCPExecResp{
 		Output:        flattenMCPContent(outcome.resp),
 		IsError:       outcome.resp != nil && outcome.resp.IsError,
+		StderrSummary: exportgate.RedactStderr(stderrBuf.Bytes(), exportgate.DefaultMaxStderrBytes),
+		SandboxID:     sandboxID,
 		IsolationUsed: d.mode,
 	}, nil
 }
@@ -548,7 +677,9 @@ func (d *dockerDriverBase) CleanupRun(ctx context.Context, workspaceID, runID st
 	// Remove any per-run temporary host workspace directory if present.
 	if workspaceID != "" && runID != "" {
 		runDir := filepath.Join(d.tracker.workDir, sanitizeLabel(workspaceID), sanitizeLabel(runID))
-		_ = os.RemoveAll(runDir)
+		if err := os.RemoveAll(runDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -588,6 +719,7 @@ func NewGVisorDriver(dockerBin string, runner CommandRunner, checkedAt time.Time
 			checkedAt:     checkedAt,
 			runner:        runner,
 			tracker:       newContainerTracker(),
+			quota:         newWorkspaceQuota(profile.DefaultWorkspaceConcCap),
 		},
 	}
 }
@@ -621,6 +753,7 @@ func NewDockerDevRuncDriver(dockerBin string, runner CommandRunner, checkedAt ti
 			checkedAt:     checkedAt,
 			runner:        runner,
 			tracker:       newContainerTracker(),
+			quota:         newWorkspaceQuota(profile.DefaultWorkspaceConcCap),
 		},
 	}
 }
@@ -651,6 +784,7 @@ func (d *NoIsolationDriver) Status() rpc.SandboxStatusResp {
 		Mode:           rpc.IsolationNone,
 		RuntimeName:    "none",
 		KernelIsolated: false,
+		ReasonCode:     "no_runtime",
 		WarningBanner:  NoIsolationWarningBanner,
 		CheckedAt:      d.checkedAt,
 	}
@@ -660,30 +794,62 @@ func (d *NoIsolationDriver) ExecContainer(ctx context.Context, spec ContainerExe
 	return nil, ErrIsolationUnavailable
 }
 
+func (d *NoIsolationDriver) ExecProfile(ctx context.Context, spec ProfileExecSpec) (*ContainerExecResult, error) {
+	return nil, ErrIsolationUnavailable
+}
+
 func (d *NoIsolationDriver) MCPExec(ctx context.Context, req rpc.MCPExecReq) (*rpc.MCPExecResp, error) {
 	return nil, ErrIsolationUnavailable
+}
+
+func (d *NoIsolationDriver) MCPExecWithOptions(ctx context.Context, req rpc.MCPExecReq, _ MCPExecOptions) (*rpc.MCPExecResp, error) {
+	return nil, ErrIsolationUnavailable
+}
+
+func (d *NoIsolationDriver) SelfCheck(ctx context.Context) SelfCheckResult {
+	return SelfCheckResult{
+		Passed:     false,
+		Mode:       rpc.IsolationNone,
+		ReasonCode: "no_runtime",
+		CheckedAt:  time.Now().UTC(),
+		Err:        ErrIsolationUnavailable,
+	}
 }
 
 func (d *NoIsolationDriver) CleanupRun(ctx context.Context, workspaceID, runID string) error {
 	if workspaceID != "" && runID != "" {
 		runDir := filepath.Join(d.workDir, sanitizeLabel(workspaceID), sanitizeLabel(runID))
-		_ = os.RemoveAll(runDir)
+		if err := os.RemoveAll(runDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
+}
+
+func (d *NoIsolationDriver) CleanupWorkspace(ctx context.Context, workspaceID string) (int, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return 0, nil
+	}
+	wsDir := filepath.Join(d.workDir, sanitizeLabel(workspaceID))
+	if err := os.RemoveAll(wsDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func (d *NoIsolationDriver) KillByPluginOrDigest(ctx context.Context, pluginID, imageDigest string) int {
+	return 0
+}
+
+func (d *NoIsolationDriver) ReapOrphans(ctx context.Context, maxAge time.Duration) (int, error) {
+	return 0, nil
 }
 
 // --- Helpers ---
 
 func validateImage(image string) error {
-	img := strings.TrimSpace(image)
-	if img == "" {
-		return fmt.Errorf("%w: empty image name", ErrInvalidImage)
-	}
-	if strings.HasPrefix(img, "-") {
-		return fmt.Errorf("%w: image name cannot begin with '-'", ErrInvalidImage)
-	}
-	if strings.ContainsAny(img, " \t\r\n;|&$`'\"\\") {
-		return fmt.Errorf("%w: invalid characters in image name", ErrInvalidImage)
+	if err := profile.ValidateImageDigest(image, "", nil); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidImage, err)
 	}
 	return nil
 }

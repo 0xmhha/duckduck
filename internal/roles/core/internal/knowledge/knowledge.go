@@ -33,8 +33,9 @@ const (
 	DefaultChunkRunes   = 400
 	DefaultChunkOverlap = 60
 
-	ExpiryExternalOrC3 = 30 * 24 * time.Hour  // OD-67: external provenance or D-C3 -> 30d
-	ExpiryOwnerDefault = 180 * 24 * time.Hour // OD-67: owner preference/fact -> 180d
+	ExpiryExternalOrC3   = 30 * 24 * time.Hour  // OD-67: external provenance or D-C3 -> 30d
+	ExpiryOwnerDefault   = 180 * 24 * time.Hour // OD-67: owner preference/fact -> 180d
+	ExpiryTempAttachment = 24 * time.Hour       // OD-162 / F-821: temporary chat attachment -> 24h
 
 	RetainedAuditNoticeKo = "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요."
 )
@@ -54,15 +55,43 @@ type KeysClient interface {
 var _ KeysClient = (*keyscore.Client)(nil)
 
 // Document represents an uploaded workspace knowledge file (always external provenance, OD-68).
+// Regular knowledge documents (Temporary == false) NEVER auto-expire (even D-C3, OD-144).
+// Temporary chat attachments (Temporary == true) expire 24 hours after last reference (OD-162).
 type Document struct {
-	ID          string              `json:"id"`
-	WorkspaceID string              `json:"workspace_id"`
-	Filename    string              `json:"filename"`
-	SizeBytes   int                 `json:"size_bytes"`
-	ChunkCount  int                 `json:"chunk_count"`
-	Provenance  manifest.Provenance `json:"provenance"` // ALWAYS "external" (OD-68)
-	DataClass   manifest.DataClass  `json:"data_class"`
-	CreatedAt   time.Time           `json:"created_at"`
+	ID             string              `json:"id"`
+	WorkspaceID    string              `json:"workspace_id"`
+	Filename       string              `json:"filename"`
+	SizeBytes      int                 `json:"size_bytes"`
+	ChunkCount     int                 `json:"chunk_count"`
+	Provenance     manifest.Provenance `json:"provenance"` // ALWAYS "external" (OD-68)
+	DataClass      manifest.DataClass  `json:"data_class"`
+	Temporary      bool                `json:"temporary,omitempty"`       // OD-162 temporary chat attachment
+	ConversationID string              `json:"conversation_id,omitempty"` // F-821 chat attachment link
+	ConnectionID   string              `json:"connection_id,omitempty"`   // OD-71 synced external connection source
+	LastUsedAt     time.Time           `json:"last_used_at,omitempty"`
+	ExpiresAt      *time.Time          `json:"expires_at,omitempty"` // nil for regular D-12 docs (OD-144)
+	CreatedAt      time.Time           `json:"created_at"`
+}
+
+// UploadOptions supplies optional correlation & temporary-attachment attributes for UploadDocumentWithOptions.
+type UploadOptions struct {
+	DocID          string
+	Temporary      bool
+	ConversationID string
+	ConnectionID   string
+}
+
+// DeletedDocRef identifies a document scheduled for deletion through CP-13 Deletion Coordinator.
+type DeletedDocRef struct {
+	WorkspaceID    string
+	DocID          string
+	ConversationID string
+}
+
+// DeletedMemRef identifies a memory scheduled for deletion through CP-13 Deletion Coordinator.
+type DeletedMemRef struct {
+	WorkspaceID string
+	MemoryID    string
 }
 
 // SearchHit is one decrypted hybrid vector+BM25 match from VectorIndex.
@@ -415,9 +444,15 @@ func (s *Service) VectorIndex() VectorIndex {
 	return s.index
 }
 
-// UploadDocument stores a knowledge document with mandatory external provenance (OD-68),
-// splits it into chunks, encrypts each chunk with envelope.EncryptBody, and indexes it in VectorIndex.
+// UploadDocument stores a regular knowledge document (never auto-expiring, OD-144) with mandatory
+// external provenance (OD-68), splits it into chunks, encrypts each chunk, and indexes it in VectorIndex.
 func (s *Service) UploadDocument(ctx context.Context, wsID, filename, content string) (*Document, error) {
+	return s.UploadDocumentWithOptions(ctx, wsID, filename, content, UploadOptions{})
+}
+
+// UploadDocumentWithOptions stores a knowledge document or 24h temporary chat attachment (OD-162)
+// with optional pre-assigned DocID and ConnectionID correlation (F-552/OD-71).
+func (s *Service) UploadDocumentWithOptions(ctx context.Context, wsID, filename, content string, opts UploadOptions) (*Document, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return nil, ErrEmptyContent
@@ -431,7 +466,10 @@ func (s *Service) UploadDocument(ctx context.Context, wsID, filename, content st
 		return nil, err
 	}
 
-	docID := newID("doc")
+	docID := strings.TrimSpace(opts.DocID)
+	if docID == "" {
+		docID = newID("doc")
+	}
 	chunksText := splitChunks(trimmed, DefaultChunkRunes, DefaultChunkOverlap)
 	dataClass := manifest.DataClassC1
 	if containsSensitivePII(trimmed) {
@@ -470,15 +508,26 @@ func (s *Service) UploadDocument(ctx context.Context, wsID, filename, content st
 		}
 	}
 
+	now := s.clock().UTC()
+	var expiresAt *time.Time
+	if opts.Temporary {
+		exp := now.Add(ExpiryTempAttachment)
+		expiresAt = &exp
+	}
 	doc := &Document{
-		ID:          docID,
-		WorkspaceID: wsID,
-		Filename:    filename,
-		SizeBytes:   len(content),
-		ChunkCount:  len(chunksText),
-		Provenance:  manifest.ProvenanceExternal, // OD-68
-		DataClass:   dataClass,
-		CreatedAt:   s.clock().UTC(),
+		ID:             docID,
+		WorkspaceID:    wsID,
+		Filename:       filename,
+		SizeBytes:      len(content),
+		ChunkCount:     len(chunksText),
+		Provenance:     manifest.ProvenanceExternal, // OD-68
+		DataClass:      dataClass,
+		Temporary:      opts.Temporary,
+		ConversationID: strings.TrimSpace(opts.ConversationID),
+		ConnectionID:   strings.TrimSpace(opts.ConnectionID),
+		LastUsedAt:     now,
+		ExpiresAt:      expiresAt,
+		CreatedAt:      now,
 	}
 
 	s.mu.Lock()
@@ -492,13 +541,48 @@ func (s *Service) UploadDocument(ctx context.Context, wsID, filename, content st
 	return &cp, nil
 }
 
-// SearchKnowledge performs encrypted app-side hybrid cosine + BM25 search scoped strictly to wsID.
+// SearchKnowledge performs encrypted app-side hybrid cosine + BM25 search scoped strictly to wsID,
+// immediately excluding expired 24h temporary attachments at read time (OD-162).
 func (s *Service) SearchKnowledge(ctx context.Context, wsID, query string, topK int) ([]SearchHit, error) {
 	dek, _, _, err := s.workspaceDEK(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
-	return s.index.Search(ctx, wsID, query, dek, topK)
+	now := s.clock().UTC()
+	s.mu.RLock()
+	expiredDocs := make(map[string]struct{})
+	for id, d := range s.docs[wsID] {
+		if d != nil && d.Temporary && d.ExpiresAt != nil && !now.Before(*d.ExpiresAt) {
+			expiredDocs[id] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+
+	fetchK := topK
+	if fetchK <= 0 {
+		fetchK = 5
+	}
+	hits, err := s.index.Search(ctx, wsID, query, dek, fetchK+len(expiredDocs)*4)
+	if err != nil {
+		return nil, err
+	}
+	if len(expiredDocs) == 0 {
+		if len(hits) > fetchK {
+			hits = hits[:fetchK]
+		}
+		return hits, nil
+	}
+	filtered := make([]SearchHit, 0, len(hits))
+	for _, h := range hits {
+		if _, isExp := expiredDocs[h.DocID]; isExp {
+			continue
+		}
+		filtered = append(filtered, h)
+		if len(filtered) >= fetchK {
+			break
+		}
+	}
+	return filtered, nil
 }
 
 // DeleteDocument immediately and physically removes a knowledge document and ALL its chunks from VectorIndex (QA-18).
@@ -517,17 +601,128 @@ func (s *Service) DeleteDocument(ctx context.Context, wsID, docID string) error 
 	return nil
 }
 
-// ListDocuments returns all knowledge documents in wsID ordered newest first.
+// ListDocuments returns all active knowledge documents in wsID ordered newest first,
+// immediately excluding expired 24h temporary attachments (OD-162).
 func (s *Service) ListDocuments(wsID string) []*Document {
+	now := s.clock().UTC()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]*Document, 0, len(s.docs[wsID]))
 	for _, d := range s.docs[wsID] {
+		if d.Temporary && d.ExpiresAt != nil && !now.Before(*d.ExpiresAt) {
+			continue
+		}
 		cp := *d
 		out = append(out, &cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
+}
+
+// ListExpiredTempAttachments returns expired temporary chat attachments (24h, OD-162) without deleting them,
+// so CP-13 routes each deletion through DeleteItem -> D-94 + sandboxd cleanup.
+// Regular knowledge documents (Temporary == false) are NEVER returned (OD-144).
+func (s *Service) ListExpiredTempAttachments(now time.Time) []DeletedDocRef {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var expired []DeletedDocRef
+	for wsID, docMap := range s.docs {
+		for id, d := range docMap {
+			if d != nil && d.Temporary && d.ExpiresAt != nil && !now.Before(*d.ExpiresAt) {
+				expired = append(expired, DeletedDocRef{
+					WorkspaceID:    wsID,
+					DocID:          id,
+					ConversationID: d.ConversationID,
+				})
+			}
+		}
+	}
+	return expired
+}
+
+// ListExpiredMemories returns expired memories (30d/180d, OD-67) without deleting them,
+// so CP-13 routes each deletion through DeleteItem -> D-94.
+func (s *Service) ListExpiredMemories(now time.Time) []DeletedMemRef {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var expired []DeletedMemRef
+	for wsID, wsMap := range s.memories {
+		for id, sm := range wsMap {
+			if sm != nil && !sm.Meta.ExpiresAt.IsZero() && !now.Before(sm.Meta.ExpiresAt) {
+				expired = append(expired, DeletedMemRef{WorkspaceID: wsID, MemoryID: id})
+			}
+		}
+	}
+	return expired
+}
+
+// DeleteDocumentsByConnection removes synced knowledge documents & chunks sourced from connID (OD-71).
+func (s *Service) DeleteDocumentsByConnection(ctx context.Context, wsID, connID string) []string {
+	if strings.TrimSpace(connID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	var deleted []string
+	for id, d := range s.docs[wsID] {
+		if d != nil && d.ConnectionID == connID {
+			delete(s.docs[wsID], id)
+			deleted = append(deleted, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range deleted {
+		s.index.DeleteByDocument(ctx, wsID, id)
+	}
+	return deleted
+}
+
+// DeleteWorkspace physically deletes all documents, vector chunks, memories, and cached DEKs for wsID (F-819).
+func (s *Service) DeleteWorkspace(ctx context.Context, wsID string) (docsDeleted int, memsDeleted int) {
+	s.mu.Lock()
+	var docIDs []string
+	for id := range s.docs[wsID] {
+		docIDs = append(docIDs, id)
+	}
+	docsDeleted = len(docIDs)
+	memsDeleted = len(s.memories[wsID])
+	delete(s.docs, wsID)
+	delete(s.memories, wsID)
+	if dek, ok := s.wsDEKs[wsID]; ok {
+		envelope.Zeroize(dek)
+		delete(s.wsDEKs, wsID)
+	}
+	delete(s.wsWrap, wsID)
+	s.mu.Unlock()
+
+	for _, id := range docIDs {
+		s.index.DeleteByDocument(ctx, wsID, id)
+	}
+	return docsDeleted, memsDeleted
+}
+
+// MatchMemoriesForForget finds memory IDs matching an F-913 forget request without deleting them,
+// allowing core to delete each ID through CP-13 retention.DeleteItem -> D-94.
+func (s *Service) MatchMemoriesForForget(ctx context.Context, wsID, agentID, rawMessage string) ([]string, error) {
+	items, err := s.ListMemories(ctx, wsID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	keywords := extractForgetKeywords(rawMessage)
+	var toDelete []string
+	if len(keywords) > 0 {
+		for _, item := range items {
+			lowContent := strings.ToLower(item.Content)
+			for _, kw := range keywords {
+				if strings.Contains(lowContent, kw) {
+					toDelete = append(toDelete, item.ID)
+					break
+				}
+			}
+		}
+	} else if len(items) > 0 {
+		toDelete = append(toDelete, items[0].ID)
+	}
+	return toDelete, nil
 }
 
 // GetDocument returns a document if it exists in wsID.

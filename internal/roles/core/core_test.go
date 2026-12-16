@@ -2059,8 +2059,8 @@ func TestFailClosedKnowledgeUploadAndCompare(t *testing.T) {
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
 
-	// 1. Knowledge upload > 10 MiB rejected with 400 file_too_large!
-	bigContent := strings.Repeat("a", (10<<20)+16)
+	// 1. Knowledge upload > 25 MiB rejected with 400 file_too_large (F-530 Step 1)!
+	bigContent := strings.Repeat("a", (25<<20)+16)
 	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
 		"filename": "huge.txt", "content": bigContent,
 	}, nil)

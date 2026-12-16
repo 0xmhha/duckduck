@@ -32,12 +32,16 @@ const (
 	ScopeWorkspace = "workspace"
 	ScopePlatform  = "platform"
 	ScopeScoped    = "scoped"
+
+	// MinRetentionDuration enforces the F-815/F-821 1-year minimum retention floor for audit logs.
+	MinRetentionDuration = 365 * 24 * time.Hour
 )
 
 var (
-	ErrInvalidScope       = errors.New("audit: invalid chain scope or missing workspace_id")
-	ErrPlaintextPersonRef = errors.New("audit: plaintext person account_id forbidden in audit body (N-10)")
-	ErrChainTampered      = errors.New("audit: hash chain integrity violation detected")
+	ErrInvalidScope        = errors.New("audit: invalid chain scope or missing workspace_id")
+	ErrPlaintextPersonRef  = errors.New("audit: plaintext person account_id forbidden in audit body (N-10)")
+	ErrChainTampered       = errors.New("audit: hash chain integrity violation detected")
+	ErrRetentionBelowFloor = errors.New("audit: audit log retention cannot be shorter than 365 days (F-815/F-821)")
 )
 
 // KeysClient captures the keysclient/core subset used by CP-10.
@@ -61,40 +65,47 @@ type AppendInput struct {
 	ActorAccountID  string   // pseudonymized when ActorKind is person/user
 	TargetRefs      []string // non-person target refs (e.g., "agent:...", "run:...")
 	PersonTargets   []string // person account IDs; always pseudonymized per chain (N-10)
-	RunID           string
-	Result          string // "ok" | "denied" | "error"
-	OccurredAt      time.Time
+	RunID                 string
+	Result                string // "ok" | "denied" | "error"
+	OccurredAt            time.Time
+	RetentionCutFirstSeq  int64
+	RetentionCutFirstHash string
+	RetentionCutLastSeq   int64
+	RetentionCutLastHash  string
 }
 
 // EntryBody is the encrypted payload stored inside Entry.CiphertextBody.
 type EntryBody struct {
-	ActorKind              string   `json:"actor_kind"`
-	TargetRefs             []string `json:"target_refs,omitempty"`
-	TargetPseudonymsHex    []string `json:"target_pseudonyms_hex,omitempty"`
-	RunID                  string   `json:"run_id,omitempty"`
-	Result                 string   `json:"result"`
-	RetentionCutFirstSeq   int64    `json:"retention_cut_first_seq,omitempty"`
-	RetentionCutLastSeq    int64    `json:"retention_cut_last_seq,omitempty"`
-	RetentionCutLastHash   string   `json:"retention_cut_last_hash,omitempty"`
+	ActorKind             string   `json:"actor_kind"`
+	TargetRefs            []string `json:"target_refs,omitempty"`
+	TargetPseudonymsHex   []string `json:"target_pseudonyms_hex,omitempty"`
+	RunID                 string   `json:"run_id,omitempty"`
+	Result                string   `json:"result"`
+	RetentionCutFirstSeq  int64    `json:"retention_cut_first_seq,omitempty"`
+	RetentionCutFirstHash string   `json:"retention_cut_first_hash,omitempty"`
+	RetentionCutLastSeq   int64    `json:"retention_cut_last_seq,omitempty"`
+	RetentionCutLastHash  string   `json:"retention_cut_last_hash,omitempty"`
 }
 
 // Entry represents a single stored audit row in a hash chain.
 // Hash verification operates strictly on metadata + CiphertextBody WITHOUT decryption keys (ADR-034, QA-17).
 type Entry struct {
-	ID             string    `json:"id"`
-	RawID          [16]byte  `json:"raw_id"`
-	ChainScope     string    `json:"chain_scope"` // "workspace" | "platform"
-	WorkspaceID    string    `json:"workspace_id,omitempty"`
-	RawWorkspaceID []byte    `json:"raw_workspace_id,omitempty"` // 16 bytes for workspace, 0 for platform
-	EventKind      string    `json:"event_kind"`
-	ActorPseudonym []byte    `json:"actor_pseudonym,omitempty"` // 32 bytes for person actor, 0 otherwise
-	OccurredAt     time.Time `json:"occurred_at"`
-	PrevHash       [32]byte  `json:"prev_hash"`
-	EntryHash      [32]byte  `json:"entry_hash"`
-	ChainSeq       int64     `json:"chain_seq"`
-	WrappedDEK     []byte    `json:"wrapped_dek"`
-	KeyVersion     int       `json:"key_version"`
-	CiphertextBody []byte    `json:"ciphertext_body"`
+	ID                   string    `json:"id"`
+	RawID                [16]byte  `json:"raw_id"`
+	ChainScope           string    `json:"chain_scope"` // "workspace" | "platform"
+	WorkspaceID          string    `json:"workspace_id,omitempty"`
+	RawWorkspaceID       []byte    `json:"raw_workspace_id,omitempty"` // 16 bytes for workspace, 0 for platform
+	EventKind            string    `json:"event_kind"`
+	ActorPseudonym       []byte    `json:"actor_pseudonym,omitempty"` // 32 bytes for person actor, 0 otherwise
+	OccurredAt           time.Time `json:"occurred_at"`
+	PrevHash             [32]byte  `json:"prev_hash"`
+	EntryHash            [32]byte  `json:"entry_hash"`
+	ChainSeq             int64     `json:"chain_seq"`
+	WrappedDEK           []byte    `json:"wrapped_dek"`
+	KeyVersion           int       `json:"key_version"`
+	CiphertextBody       []byte    `json:"ciphertext_body"`
+	RetentionCutFirstSeq int64     `json:"retention_cut_first_seq,omitempty"` // key-less verification anchor on retention_cut rows
+	RetentionCutLastSeq  int64     `json:"retention_cut_last_seq,omitempty"`  // key-less verification anchor on retention_cut rows
 }
 
 // SignedTip records an Ed25519 signature over the latest chain head from keys.SignAuditTip.
@@ -399,11 +410,15 @@ func (s *Service) Append(ctx context.Context, in AppendInput) ([]AppendResult, e
 		}
 
 		bodyObj := EntryBody{
-			ActorKind:           actorKind,
-			TargetRefs:          append([]string(nil), in.TargetRefs...),
-			TargetPseudonymsHex: targetPseuds,
-			RunID:               in.RunID,
-			Result:              resultVal,
+			ActorKind:             actorKind,
+			TargetRefs:            append([]string(nil), in.TargetRefs...),
+			TargetPseudonymsHex:   targetPseuds,
+			RunID:                 in.RunID,
+			Result:                resultVal,
+			RetentionCutFirstSeq:  in.RetentionCutFirstSeq,
+			RetentionCutFirstHash: in.RetentionCutFirstHash,
+			RetentionCutLastSeq:   in.RetentionCutLastSeq,
+			RetentionCutLastHash:  in.RetentionCutLastHash,
 		}
 
 		// Encrypt record body with per-record DEK & deterministic AAD (ADR-025).
@@ -453,19 +468,21 @@ func (s *Service) Append(ctx context.Context, in AppendInput) ([]AppendResult, e
 		}
 
 		entry := &Entry{
-			ID:             p.idStr,
-			RawID:          p.rawID,
-			ChainScope:     p.target.scope,
-			WorkspaceID:    p.target.wsID,
-			RawWorkspaceID: p.rawWSID,
-			EventKind:      in.EventKind,
-			ActorPseudonym: p.actorPseudonym,
-			OccurredAt:     occurredAt,
-			PrevHash:       prevHash,
-			ChainSeq:       nextSeq,
-			WrappedDEK:     p.wrappedDEK,
-			KeyVersion:     p.keyVersion,
-			CiphertextBody: p.ciphertextBody,
+			ID:                   p.idStr,
+			RawID:                p.rawID,
+			ChainScope:           p.target.scope,
+			WorkspaceID:          p.target.wsID,
+			RawWorkspaceID:       p.rawWSID,
+			EventKind:            in.EventKind,
+			ActorPseudonym:       p.actorPseudonym,
+			OccurredAt:           occurredAt,
+			PrevHash:             prevHash,
+			ChainSeq:             nextSeq,
+			WrappedDEK:           p.wrappedDEK,
+			KeyVersion:           p.keyVersion,
+			CiphertextBody:       p.ciphertextBody,
+			RetentionCutFirstSeq: in.RetentionCutFirstSeq,
+			RetentionCutLastSeq:  in.RetentionCutLastSeq,
 		}
 		entry.EntryHash = ComputeEntryHash(entry)
 
@@ -587,6 +604,16 @@ func (s *Service) VerifyChainReport(scope, wsID string) (VerifyReport, error) {
 	var expectedPrev [32]byte
 	var expectedSeq int64 = 1
 
+	// Locate the highest retention_cut boundary recorded on this chain (ADR-027 / F-815 #7).
+	// retention_cut is appended to the tail BEFORE pruning expired prefix 1..K, so after pruning,
+	// entries[0] legitimately begins at ChainSeq == latestCutLastSeq + 1!
+	var latestCutLastSeq int64
+	for _, e := range entries {
+		if e != nil && e.EventKind == "retention_cut" && e.RetentionCutLastSeq > latestCutLastSeq {
+			latestCutLastSeq = e.RetentionCutLastSeq
+		}
+	}
+
 	for i, e := range entries {
 		if e == nil {
 			rep.OK = false
@@ -594,10 +621,11 @@ func (s *Service) VerifyChainReport(scope, wsID string) (VerifyReport, error) {
 			rep.FailureReason = "nil audit entry"
 			return rep, nil
 		}
-		// Allow retention_cut boundary as the very first entry if prior entries were pruned.
-		if i == 0 && e.EventKind == "retention_cut" && e.ChainSeq > 1 {
-			expectedSeq = e.ChainSeq
-			expectedPrev = e.PrevHash
+		if i == 0 && e.ChainSeq > 1 {
+			if e.EventKind == "retention_cut" || (latestCutLastSeq > 0 && e.ChainSeq == latestCutLastSeq+1) {
+				expectedSeq = e.ChainSeq
+				expectedPrev = e.PrevHash
+			}
 		}
 
 		if e.ChainSeq != expectedSeq {
@@ -773,6 +801,107 @@ func (s *Service) StartHourlyTipSigner(ctx context.Context, interval time.Durati
 			}
 		}
 	}()
+}
+
+// PruneBefore deletes expired prefix audit entries older than cutoff AFTER appending a chained
+// `retention_cut` boundary event to the tail (ADR-027 / F-815 #7 / F-821).
+// Enforces the hard 365-day minimum retention floor (returns ErrRetentionBelowFloor if shorter).
+func (s *Service) PruneBefore(ctx context.Context, scope, wsID string, cutoff, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = s.clock().UTC()
+	}
+	if cutoff.After(now.Add(-MinRetentionDuration)) {
+		return 0, fmt.Errorf("%w: cutoff %s is within 365 days of %s", ErrRetentionBelowFloor, cutoff.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	cKey := chainKey(scope, wsID)
+
+	s.mu.RLock()
+	entries := s.chains[cKey]
+	cutCount := 0
+	for _, e := range entries {
+		if e != nil && e.OccurredAt.Before(cutoff) && e.EventKind != "retention_cut" {
+			cutCount++
+		} else {
+			break
+		}
+	}
+	var firstSeq, lastSeq int64
+	var firstHash, lastHash string
+	if cutCount > 0 {
+		firstSeq = entries[0].ChainSeq
+		firstHash = hex.EncodeToString(entries[0].EntryHash[:])
+		lastSeq = entries[cutCount-1].ChainSeq
+		lastHash = hex.EncodeToString(entries[cutCount-1].EntryHash[:])
+	}
+	_, hadTip := s.signedTips[cKey]
+	s.mu.RUnlock()
+
+	if cutCount == 0 {
+		return 0, nil
+	}
+
+	// Step 1: Append retention_cut to the tail BEFORE pruning expired prefix 1..K (ADR-027)!
+	_, err := s.Append(ctx, AppendInput{
+		EventKind:             "retention_cut",
+		ChainScope:            scope,
+		WorkspaceID:           wsID,
+		IncludePlatform:       scope == ScopePlatform,
+		ActorKind:             "system",
+		TargetRefs:            []string{fmt.Sprintf("retention_cut:%d..%d", firstSeq, lastSeq)},
+		Result:                "ok",
+		OccurredAt:            now,
+		RetentionCutFirstSeq:  firstSeq,
+		RetentionCutFirstHash: firstHash,
+		RetentionCutLastSeq:   lastSeq,
+		RetentionCutLastHash:  lastHash,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("audit: append retention_cut before prune: %w", err)
+	}
+
+	// Step 2: Physically drop expired prefix entries <= lastSeq now that retention_cut is chained.
+	s.mu.Lock()
+	chain := s.chains[cKey]
+	pruned := 0
+	kept := make([]*Entry, 0, len(chain))
+	for _, e := range chain {
+		if e != nil && e.ChainSeq <= lastSeq {
+			pruned++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.chains[cKey] = kept
+	s.mu.Unlock()
+
+	if hadTip {
+		_, _ = s.SignTip(ctx, scope, wsID)
+	}
+	return pruned, nil
+}
+
+// PurgeWorkspacePseudonyms removes the workspace pseudonym reverse-lookup map during F-819 crypto-shredding.
+func (s *Service) PurgeWorkspacePseudonyms(wsID string) {
+	if strings.TrimSpace(wsID) == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.pseudonymMap, chainKey(ScopeWorkspace, wsID))
+	s.mu.Unlock()
+}
+
+// ListWorkspaceIDs returns all workspace IDs currently having an audit chain.
+func (s *Service) ListWorkspaceIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var ids []string
+	for k := range s.chains {
+		if strings.HasPrefix(k, "workspace:") {
+			ids = append(ids, strings.TrimPrefix(k, "workspace:"))
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // Entries returns a shallow snapshot of entries in the given chain (without decrypting bodies).

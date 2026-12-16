@@ -2,12 +2,12 @@
 
 > 작성 원칙: **실제 `make dev` 런타임 종단간 경로(`UI -> core -> engine/guard/egress/sandboxd/keys -> 저장소`)에서 명세의 `MUST`/`MUST NOT` 요구사항을 충족하고 자동 검증·실측으로 확인된 항목만 `[x]`로 표시한다.** 코드 파일이나 단위 테스트만 존재하고 런타임에 연결되지 않은 항목은 절대 완료로 체크하지 않는다.
 
-## 1. 현재 진행 집계 (기준일: 2026-12-15, PR-C 검증 반영)
+## 1. 현재 진행 집계 (기준일: 2026-12-15, PR-D 검증 반영)
 
 - **전체 M0 대상 기능**: `162개` (순수 M0 `159개` + `OD-162` M0 선반영 보존·삭제 핵심 `3개`: `F-552`, `F-819`, `F-821`)
-- **검증 완료(`[x]`)**: `70개` (`43.2%`, PR-C에서 `+22개` 검증 완료)
-- **부분 구현(`[ ]`, 보완 필요)**: `84개` (`51.9%`)
-- **런타임 미구현(`[ ]`)**: `8개` (`4.9%`)
+- **검증 완료(`[x]`)**: `85개` (`52.5%`, PR-D에서 `+15개` 검증 완료)
+- **부분 구현(`[ ]`, 보완 필요)**: `72개` (`44.4%`, `F-521` 미구현에서 부분 승격 포함)
+- **런타임 미구현(`[ ]`)**: `5개` (`3.1%`)
 
 | 영역 | 전체 | 완료(`[x]`) | 부분(`[ ]`) | 미구현(`[ ]`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -15,10 +15,10 @@
 | F-200 Brain (편집, 검증, Assembler, Diff, 완화 확인) | 14 | 7 | 6 | 1 |
 | F-300 실행 엔진 (Trigger, Run 상태기계, 승인, 예산, 반복, 멱등) | 20 | 19 | 1 | 0 |
 | F-400 가드 (탐지, 결정표, GP-1~GP-9, 허용목록, 로그 가리기) | 27 | 26 | 1 | 0 |
-| F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) | 15 | 2 | 10 | 3 |
-| F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) | 22 | 3 | 16 | 3 |
+| F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) | 15 | 14 | 1 | 0 |
+| F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) | 22 | 4 | 15 | 3 |
 | F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) | 15 | 4 | 11 | 0 |
-| F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) | 17 | 4 | 13 | 0 |
+| F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) | 17 | 6 | 11 | 0 |
 | F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) | 12 | 0 | 12 | 0 |
 
 ## 2. 순차 마감 PR 계획 (`PR-A` ~ `PR-F`)
@@ -129,21 +129,21 @@
 
 ### F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) (15개)
 
-- [ ] **`F-501` Sandbox profile 규격과 profile 목록** (`M0`, `CP-25 (격리 실행 관리)`) [미구현 / 목표: `PR-D`]: Sandbox profile 규격·레지스트리(D-61)·버전/해시 및 4종 프로파일 미구현.
-- [ ] **`F-502` 격리 런타임과 교체 조건** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: web_read와 file_inspect가 s.driver를 우회해 호스트 인프로세스로 직접 실행됨.
-- [ ] **`F-503` 하드닝 기본값과 자원 한도** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: 컨테이너 하드닝 플래그가 MCPExec에만 적용되고 web_read/file_inspect는 무격리.
-- [ ] **`F-504` 격리 공간의 수명** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: 일회용 컨테이너 수명이 MCPExec에만 적용됨.
-- [ ] **`F-510` Egress proxy 단일 출구** (`M0`, `CP-26 (Egress proxy)`) [부분 / 목표: `PR-D`]: MCPExec 컨테이너가 --network=none 전용이라 egress 프록시 경로 부재.
+- [x] **`F-501` Sandbox profile 규격과 profile 목록** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(D-61 불변 4종 프로파일 `web_read`/`file_inspect`/`plugin_run`/`plugin_check`, 12필드 판번호·SHA-256 해시 검증, 플랫폼 고정 도구 매핑, 조이기 전용 클램핑 및 자가 호스팅 운영자 유한 한도 조정, `file_inspect`/`plugin_check` 완화 거부).
+- [x] **`F-502` 격리 런타임과 교체 조건** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(3단 드라이버 및 운영 환경 `--sandbox-dev-runc` 차단, `no_isolation` 시 `web_read`/`file_inspect`/`mcp_exec` 전면 503 장애 닫힘, 기동·1시간·수동 `POST /api/v1/security/sandbox/recheck` 자체 점검, 실패 시 활성 컨테이너 강제 종료·`isolation_runtime_changed` 감사·긴급 알림 `sandbox_unavailable_features_disabled`, microVM 4관문 검증기).
+- [x] **`F-503` 하드닝 기본값과 자원 한도** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(`--runtime=runsc`, `--network=none`/`proxy_only`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--ipc=none`, `--memory-swap`, `--ulimit nofile`, `--user=65534:65534`, `noexec/nosuid/nodev` tmpfs, `@sha256:` 고정, `:ro` 비소켓 마운트 제한 및 workspace 동시 실행 상한 `ERR_SANDBOX_QUOTA_EXCEEDED`).
+- [x] **`F-504` 격리 공간의 수명** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(3종 프로파일 전체 일회용 컨테이너 수명, 외부 타임아웃 워치독 강제 회수, 5분 주기 고아 컨테이너 리퍼, 30분 최대 수명 상한, 종료 6단계 대리 토큰 즉시 폐기 및 8단계 D-21 종료 시각 기록).
+- [x] **`F-510` Egress proxy 단일 출구** (`M0`, `CP-26 (Egress proxy)`): PR-D 검증 완료(TLS MITM 없는 CONNECT 터널 SNI 일치 검증·ECH `0xfe0d` 차단·IP 고정 SSRF 방어·실시간 GP-5 메타데이터 검사, 위임 HTTP 프로파일 메서드 제한, 분당 600건 및 50개 고유 호스트 제한, `plugin_undeclared_domain_blocked` 감사).
 - [x] **`F-511` 이름 해석 통제** (`M0`, `CP-26 (Egress proxy)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-512` 내부 주소와 리다이렉트 차단** (`M0`, `CP-26 (Egress proxy)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-513` Secret을 proxy에서 붙이기** (`M0`, `CP-26 (Egress proxy)`) [부분 / 목표: `PR-D`]: 선언형 도구·모델은 동작하나 컨테이너 플러그인의 proxy 대리 주입 경로 부재.
-- [ ] **`F-520` 웹 읽기 profile과 글자 꺼내기** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: web_read 호스트 인프로세스 실행(no_isolation 미차단), site_blocked 알림 미발송.
-- [ ] **`F-521` 브라우저 격리** (`M0`, `CP-25 (격리 실행 관리)`) [미구현 / 목표: `PR-D`]: 헤드리스 브라우저 격리 미구현(단순 HTTP GET 문자열 정제만 존재).
-- [ ] **`F-530` 파일 검사 profile과 검사 순서** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: file_inspect(ZIP/GZIP 해제 포함) 호스트 인프로세스 실행 및 PDF/DOCX 미추출.
-- [ ] **`F-540` container Plugin 실행 profile** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: @sha256: 이미지 다이제스트 고정 미강제, 컨테이너 플러그인/프로파일 부재.
-- [ ] **`F-550` 결과 반출 통로** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: web_read/file_inspect 인프로세스 실행으로 실질적 격리-호스트 반출 경계 부재.
-- [ ] **`F-551` 행위 기록과 격리 검사 기록** (`M0`, `CP-25 (격리 실행 관리)`) [미구현 / 목표: `PR-D`]: D-21 격리 검사·행위 기록 저장소 및 sandboxd -> core 감사 기록 경로 미구현.
-- [ ] **`F-552` 산출물 보관과 지우기** (`M2 (보존삭제 M0)`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-D`]: CP-13 삭제·일일 보존 정리가 sandboxd /cleanup을 호출하지 않음.
+- [x] **`F-513` Secret을 proxy에서 붙이기** (`M0`, `CP-26 (Egress proxy)`): PR-D 검증 완료(D-58 불투명 대리 토큰 `__dd_secret_<32hex>__`, `SecretScope ∩ Allowlist` 교집합 바인딩, `OD-63` 미검증 개발 플러그인 발급 거부, `keys.ReleaseSecret` JIT 주입 및 메모리 제로화, 응답 반사 원문 대리 토큰 치환, 다른 호스트 악용 시 `ERR_SECRET_HOST_MISMATCH` 차단 및 즉시 폐기).
+- [x] **`F-520` 웹 읽기 profile과 글자 꺼내기** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(격리 `web_read` 워커 실행 및 `no_isolation` 503 거부, GP-4 증명 검증, 조건 감시 `pollWatchTarget` GP-4 연동, 교차 등록 도메인 리다이렉트·다운로드 응답 즉시 폐기, 차단 화면 제목·본문 0바이트 비노출, 정규화 링크·숨은 글 태그 추출, 7단계 반출 통로·D-21 기록).
+- [ ] **`F-521` 브라우저 격리** (`M0`, `CP-25 (격리 실행 관리)`) [부분 / 목표: `PR-E`]: PR-D에서 F-521 `LaunchSpec`·11대 금지 기능·`127.0.0.1` 루프백 제어·엄격 TLS·정직한 `navigator.webdriver`·`ChromiumFlags`·`InterceptRequest` 및 `sandbox-worker browser-read` 격리 정책 경로를 구현·검증하였다. 실제 헤드리스 Chromium/CDP 프로세스를 구동해 동적 SPA JS를 렌더링하는 컨테이너 이미지 번들 연동이 잔여 과제이다.
+- [x] **`F-530` 파일 검사 profile과 검사 순서** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(`--network=none` 격리 `file_inspect` 워커 및 컴파일된 `duckduck sandbox-worker file-inspect` CLI 실행, 장애 시 1회 재시도 후 `inconclusive` 닫힘, 무작위 내부 파일명, 25 MiB 상한, 엄격 확장자 허용 목록·MIME/매직 일관성, 순수 Go PDF 텍스트 추출 및 `/JavaScript` 제거, 무매크로 DOCX/XLSX 추출 및 `vbaProject`/XXE 차단, 암호화 ZIP·3단계 초과 압축 폭탄 차단, Ed25519 서명 단조 증가 D-62 악성 서명 묶음·7일 `"서명 낡음"`·0판 `inconclusive`).
+- [x] **`F-540` container Plugin 실행 profile** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(고정 `plugin_run` 프로파일, `@sha256:` 다이제스트·호스트 아키텍처·Ed25519 서명 검증, 자원 상한 조이기 클램핑, F-513 대리 토큰 연동·종료 폐기, `output_schema` 7단계 반출 검증, `stderr` 정제, 회수 시 `sandboxd /revoke-digest` 활성 샌드박스 즉시 종료).
+- [x] **`F-550` 결과 반출 통로** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(단일 7단계 반출 통로 `exportgate.Evaluate`: 1 MiB/4 MiB 크기 제한 -> 봉투·`output_schema` -> 엄격 UTF-8 -> 제어 문자·ANSI 제거 -> 실행 매직 ELF/WASM/PE·shebang 및 4 KiB 초과 Base64 차단 -> `external` 출처·D-71 라벨 부여 -> 워크스페이스·Run 경로 바인딩 및 GP-6 가드 검사).
+- [x] **`F-551` 행위 기록과 격리 검사 기록** (`M0`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(워크스페이스 격리 암호화 D-21 저장소 `E-77`/`E-78`/`E-79`, F-439 URL 질의·PII 가리기, `dangerous`/`inconclusive` 시 `passed_to_agent=false` 강제, `sandboxd -> core` 긴급 알림 `/internal/v1/sandbox/alert`·감사 기록 및 `GET /api/v1/security/sandbox/records` API 실연동).
+- [x] **`F-552` 산출물 보관과 지우기** (`M2 (보존삭제 M0)`, `CP-25 (격리 실행 관리)`): PR-D 검증 완료(5대 정리 범위 `run`/`data_item`/`connection`/`workspace`/`expired` 구현 및 공개 `plugin_check` 검사 기록 보존 `AC-552-3`, Core CP-13 삭제 처리기·일일 보존 정리에서 `sandboxd /cleanup` 및 `sandbox_artifacts_deleted` 감사 전면 연동).
 
 ### F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) (22개)
 
@@ -154,7 +154,7 @@
 - [ ] **`F-605` 외부 서비스 연결 선언과 범위** (`M0`, `CP-31 (Plugin 규격)`) [미구현 / 목표: `PR-E`]: manifest connections[] 선언 및 연결 범위-동의 교집합 검증 미구현.
 - [x] **`F-610` Plugin 실행 전 확인** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-A 검증 완료(60초 `revocationFetchedAt` 갱신 루프로 5분 시한폭탄 해소, 제거·회수 즉시 엔진 캐시 무효화).
 - [ ] **`F-611` `declarative` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`) [부분 / 목표: `PR-E`]: 공식 선언형 플러그인 example.com 더미 주소, permissions.secrets 자동 연결 미지원.
-- [ ] **`F-612` `container` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`) [부분 / 목표: `PR-D`]: validateImage @sha256: 다이제스트 미강제, 조립 화면 컨테이너 이미지/명령 설정 부재.
+- [x] **`F-612` `container` runtime** (`M0`, `CP-27 (Plugin 실행 호스트)`): PR-D 검증 완료(`pluginhost` 및 `sandboxd` `@sha256:` 이미지 다이제스트·호스트 CPU 아키텍처 검증 강제, 고정 `plugin_run` 프로파일·MCP stdio 실행·F-513 대리 토큰·`output_schema` 7단계 반출 검증·`stderr` 정제·회수 시 활성 샌드박스 즉시 종료).
 - [ ] **`F-615` Plugin별 Secret 범위와 저장 영역** (`M0`, `CP-27 (Plugin 실행 호스트)`) [미구현 / 목표: `PR-E`]: 플러그인별 격리 저장 영역(D-71) 및 Secret 범위 분리 미구현.
 - [ ] **`F-623` Verification: 접수, 출처, 정적 검사** (`M0 (SBOM·CI M1)`, `CP-30 (Verification)`) [부분 / 목표: `PR-E`]: 공식 플러그인 설치 시 VerifyPlugin 건너뜀, 커스텀 플러그인 정적 검증 라우트 부재.
 - [ ] **`F-624` Verification: 글 검사** (`M0`, `CP-30 (Verification)`) [부분 / 목표: `PR-E`]: 실시간 HTTP 경로에서 GP-9 글 검증 미호출, 리뷰 GP-9 미연동.
@@ -202,8 +202,8 @@
 - [ ] **`F-813` 외부 서비스 계정 연결과 범위, 끊기** (`M0`, `CP-08 (외부 연결 관리)`) [부분 / 목표: `PR-E`]: 외부 연결 추가 시 MFA·재확인·연결 시험·OAuth delegated_auth·빈 시크릿 거부 누락.
 - [x] **`F-814` Model 제공자 연결** (`M0`, `CP-09 (Model 연결 층)`): PR-A 검증 완료(플랫폼/워크스페이스 LLM·임베딩 CRUD, D-85 조건 필수 검증 및 6개월 재확인, `egress` 엄격 TLS 연결 시험, `keys` 쓰기 전용 키 주입, 기본 모델 자동 상속, 설정·조립·대화 UI 전 경로 실연동).
 - [x] **`F-815` 감사 로그 기록과 무결성** (`M0`, `CP-10 (감사 로그)`): PR-A 검증 완료(`keys` `audit_pubkey.get` -> `audit.NewService` Ed25519 Tip 공개키 실연결, 워크스페이스+플랫폼 이중 사슬 검증 API).
-- [ ] **`F-819` 데이터 지우기** (`M2 (조정·장부 M0)`, `CP-13 (삭제, 보존, 내보내기)`) [부분 / 목표: `PR-D`]: 기억 삭제·잊어줘가 DeleteItem 대신 RecordLedgerOnly 우회, D-07/D-C3 처리기 누락.
-- [ ] **`F-821` 보존 기한 집행** (`M2 (보존정리 M0)`, `CP-13 (삭제, 보존, 내보내기)`) [부분 / 목표: `PR-D`]: D-C3 30일 곁 칸(E-118)·24시간 임시 첨부·1년 대화/실행/감사 보존 정리 미연동.
+- [x] **`F-819` 데이터 지우기** (`M2 (조정·장부 M0)`, `CP-13 (삭제, 보존, 내보내기)`): PR-D 검증 완료(단일 경로 `DeleteItem` 미등록 자산 거부 및 5회 재시도, 기억·잊어줘·대화 메시지·Run·트리거·모델 제공자·외부 연결·지식·에이전트·Brain F-214 톰스톤 전 경로 D-94 암호화 0600 fsync 장부 강제, 기동 복원 재생·재저장 및 재기동 후 35일 디스크 장부 정리 결함 수정, 워크스페이스 삭제 T1 즉시 정지·시크릿·대리 토큰 파기 -> 7일 유예 취소 -> T2 암호 파기 `DestroyWorkspaceKeys`·익명 `E-28` 보존·`D-83` 완료 기록).
+- [x] **`F-821` 보존 기한 집행** (`M2 (보존정리 M0)`, `CP-13 (삭제, 보존, 내보내기)`): PR-D 검증 완료(워크스페이스별 일일 보존 정리: 24시간 임시 첨부 즉시 읽기 배제 `OD-162` 및 물리 삭제·`"지워진 임시 자료"` 치환, 일반 `D-12`/`D-C3` 문서 비만료 보존 `OD-144`, 30일 `E-118` D-C3 곁 칸 만료 및 `"[만료로 삭제된 민감정보]"` 표시, 30/180일 기억, 72시간 D-39 완화 승인 만료, 7일 웹훅, 90일 비교·승인·접수·D-21 Run 산출물, 1년 대화·실행·알림, 365일 미만 감사 단축 거부 및 `retention_cut` 선기록 후 접두사 삭제 무키 사슬 검증 통과).
 - [ ] **`F-822` 사용량 계량과 workspace 한도** (`M0`, `CP-12 (사용량 계량)`) [부분 / 목표: `PR-E`]: 사용량 조회·workspace 한도 설정 API/UI 부재, 19종 중 3종 지표만 기록.
 - [ ] **`F-824` 설치 초기 설정과 안전한 기본값** (`M0`, `CP-14 (설치본 관리)`) [부분 / 목표: `PR-E`]: PR-A에서 초기 설정 마법사 Model 제공자 연결(#4) 완료. 1회용 설정 코드(D-79) 및 `no_isolation` 설치 제한 잔여.
 - [ ] **`F-828` 서비스 사이 인증** (`M0`, `CP-06 (키와 서비스 신원)`) [부분 / 목표: `PR-E`]: identity.revoke 미구현 및 /internal/v1/* 경로가 공개 HTTP 핸들러에도 마운트됨.

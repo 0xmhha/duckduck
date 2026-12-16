@@ -88,6 +88,15 @@ func main() {
 				fatalLog("up_failed", err)
 			}
 			return
+		case "sandbox-worker":
+			subcmd := ""
+			if len(args) > 1 {
+				subcmd = args[1]
+			}
+			if err := sandboxd.RunWorkerStdio(subcmd, os.Stdin, os.Stdout, nil); err != nil {
+				fatalLog("sandbox_worker_failed", err)
+			}
+			return
 		case "help", "--help", "-h":
 			printUsage()
 			return
@@ -350,6 +359,8 @@ func runSingleRole(args []string) error {
 		srv, err := egress.NewServer(egress.Config{
 			Identity:   id,
 			KeysClient: kc,
+			GuardUDS:   serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
+			CoreUDS:    serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 10*time.Second),
 			Logger:     roleLog,
 		})
 		if err != nil {
@@ -362,16 +373,21 @@ func runSingleRole(args []string) error {
 		kc := keyssandbox.New(serviceauth.NewUDSClient(id, serviceauth.RoleKeys, *keysSock, 10*time.Second))
 		egUDS := serviceauth.NewUDSClient(id, serviceauth.RoleEgress, *egressSock, 30*time.Second)
 		srv, err := sandboxd.NewServer(sandboxd.Config{
-			Identity:     id,
-			KeysClient:   kc,
-			EgressUDS:    egUDS,
-			DevAllowRunc: effectiveDevAllowRunc(*devAllowRunc),
-			DockerBin:    *dockerBin,
-			Logger:       roleLog,
+			Identity:      id,
+			KeysClient:    kc,
+			EgressUDS:     egUDS,
+			GuardUDS:      serviceauth.NewUDSClient(id, serviceauth.RoleGuard, *guardSock, 15*time.Second),
+			CoreUDS:       serviceauth.NewUDSClient(id, serviceauth.RoleCore, *coreSock, 10*time.Second),
+			DataDir:       filepath.Join(*dataDir, "sandboxd"),
+			ProfileImages: envProfileImages(),
+			DevAllowRunc:  effectiveDevAllowRunc(*devAllowRunc),
+			DockerBin:     *dockerBin,
+			Logger:        roleLog,
 		})
 		if err != nil {
 			return err
 		}
+		srv.StartBackgroundLoops(ctx)
 		roleLog.Info("role listening", "event", "role_started", "transport", "uds", "mode", string(srv.Driver().Mode()), "status", "ready")
 		return srv.ListenAndServeUDS(ctx, *socketPath)
 
@@ -626,6 +642,8 @@ func runUpUDS(
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:   egressID,
 		KeysClient: keysegress.New(serviceauth.NewUDSClient(egressID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		GuardUDS:   serviceauth.NewUDSClient(egressID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		CoreUDS:    serviceauth.NewUDSClient(egressID, serviceauth.RoleCore, sockCore, 10*time.Second),
 		Logger:     obs.NewLogger(os.Stderr, "egress", "egress"),
 	})
 	if err != nil {
@@ -634,12 +652,16 @@ func runUpUDS(
 
 	sandboxID := kb.IdentityFor(serviceauth.RoleSandboxd)
 	sandboxSrv, err := sandboxd.NewServer(sandboxd.Config{
-		Identity:     sandboxID,
-		KeysClient:   keyssandbox.New(serviceauth.NewUDSClient(sandboxID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
-		EgressUDS:    serviceauth.NewUDSClient(sandboxID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
-		DevAllowRunc: devAllowRunc,
-		DockerBin:    dockerBin,
-		Logger:       obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
+		Identity:      sandboxID,
+		KeysClient:    keyssandbox.New(serviceauth.NewUDSClient(sandboxID, serviceauth.RoleKeys, sockKeys, 10*time.Second)),
+		EgressUDS:     serviceauth.NewUDSClient(sandboxID, serviceauth.RoleEgress, sockEgress, 30*time.Second),
+		GuardUDS:      serviceauth.NewUDSClient(sandboxID, serviceauth.RoleGuard, sockGuard, 15*time.Second),
+		CoreUDS:       serviceauth.NewUDSClient(sandboxID, serviceauth.RoleCore, sockCore, 10*time.Second),
+		DataDir:       filepath.Join(dataDir, "sandboxd"),
+		ProfileImages: envProfileImages(),
+		DevAllowRunc:  devAllowRunc,
+		DockerBin:     dockerBin,
+		Logger:        obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
 	})
 	if err != nil {
 		return fmt.Errorf("init sandboxd: %w", err)
@@ -742,6 +764,7 @@ func runUpUDS(
 	}
 
 	launch("core-http", func() error { return coreSrv.ListenAndServe(listenAddr) })
+	sandboxSrv.StartBackgroundLoops(subCtx)
 
 	upLog.Info("DuckDuck ready",
 		"event", "supervisor_ready",
@@ -809,6 +832,8 @@ func runUpInProc(
 	egressSrv, err := egress.NewServer(egress.Config{
 		Identity:   egressID,
 		KeysClient: keysegress.New(serviceauth.NewInProcessClient(egressID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		GuardUDS:   serviceauth.NewInProcessClient(egressID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:    serviceauth.NewInProcessClient(egressID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second),
 		Logger:     obs.NewLogger(os.Stderr, "egress", "egress"),
 	})
 	if err != nil {
@@ -818,12 +843,16 @@ func runUpInProc(
 
 	sandboxID := kb.IdentityFor(serviceauth.RoleSandboxd)
 	sandboxSrv, err := sandboxd.NewServer(sandboxd.Config{
-		Identity:     sandboxID,
-		KeysClient:   keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
-		EgressUDS:    serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
-		DevAllowRunc: devAllowRunc,
-		DockerBin:    dockerBin,
-		Logger:       obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
+		Identity:      sandboxID,
+		KeysClient:    keyssandbox.New(serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleKeys, "http://keys.local", keysRT, 10*time.Second)),
+		EgressUDS:     serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleEgress, "http://egress.local", egressRT, 30*time.Second),
+		GuardUDS:      serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleGuard, "http://guard.local", guardRT, 15*time.Second),
+		CoreUDS:       serviceauth.NewInProcessClient(sandboxID, serviceauth.RoleCore, "http://core.local", coreRT, 10*time.Second),
+		DataDir:       filepath.Join(dataDir, "sandboxd"),
+		ProfileImages: envProfileImages(),
+		DevAllowRunc:  devAllowRunc,
+		DockerBin:     dockerBin,
+		Logger:        obs.NewLogger(os.Stderr, "sandboxd", "sandboxd"),
 	})
 	if err != nil {
 		return fmt.Errorf("init sandboxd: %w", err)
@@ -866,6 +895,7 @@ func runUpInProc(
 		return fmt.Errorf("init core: %w", err)
 	}
 	coreRT.set(coreSrv.Handler())
+	sandboxSrv.StartBackgroundLoops(ctx)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -993,11 +1023,32 @@ func defaultAuditRegistry() string {
 }
 
 func effectiveDevAllowRunc(flagVal bool) bool {
+	// F-502 MUST 5 / OD-166: NEVER allow --sandbox-dev-runc in production environments!
+	for _, envKey := range []string{"DUCKDUCK_ENV", "GO_ENV"} {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv(envKey)), "production") {
+			return false
+		}
+	}
 	if flagVal {
 		return true
 	}
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("DUCKDUCK_SANDBOX_DEV_RUNC")))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+func envProfileImages() map[string]string {
+	out := make(map[string]string)
+	for profName, envKey := range map[string]string{
+		"web_read":     "DUCKDUCK_SANDBOX_WEB_READ_IMAGE",
+		"file_inspect": "DUCKDUCK_SANDBOX_FILE_INSPECT_IMAGE",
+		"plugin_run":   "DUCKDUCK_SANDBOX_PLUGIN_RUN_IMAGE",
+		"plugin_check": "DUCKDUCK_SANDBOX_PLUGIN_CHECK_IMAGE",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			out[profName] = v
+		}
+	}
+	return out
 }
 
 func waitForUDSSockets(ctx context.Context, errCh <-chan error, paths []string, timeout time.Duration) error {

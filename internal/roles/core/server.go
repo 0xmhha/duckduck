@@ -106,9 +106,11 @@ type Server struct {
 	triggers       map[string]*AgentTrigger
 	triggerSecrets map[string]string // triggerID -> local HMAC secret (standalone tests when egressClient == nil)
 	settingsByAcct map[string]UserSettings
-	chatHistory       map[string][]ChatMessageRecord // wsID:agentID -> messages
-	compareBatches    map[string]*storedCompareBatch // batchID -> batch
-	localGuardEvs     map[string][]GuardEventDTO     // wsID -> fallback guard events
+	chatHistory         map[string][]ChatMessageRecord       // wsID:agentID -> messages
+	compareBatches      map[string]*storedCompareBatch       // batchID -> batch
+	relaxApprovals      map[string]*RelaxApprovalRequest     // id -> F-821 D-39 72h relax approval
+	deletionCompletions []DeletionCompletionRecord           // D-83 immutable workspace deletion receipts
+	localGuardEvs       map[string][]GuardEventDTO           // wsID -> fallback guard events
 	intakeRecords     []IntakeRecord                 // D-44 trigger intake log (F-305)
 	processedWebhooks map[string]map[string]time.Time // wsID -> triggerID:eventID -> expiresAt (F-303 7-day replay)
 	firedScheduleKeys map[string]time.Time            // triggerID:scheduledAt -> firedAt (F-302 dedupe)
@@ -258,6 +260,7 @@ func NewServer(cfg Config) (*Server, error) {
 		settingsByAcct: make(map[string]UserSettings),
 		chatHistory:       make(map[string][]ChatMessageRecord),
 		compareBatches:    make(map[string]*storedCompareBatch),
+		relaxApprovals:    make(map[string]*RelaxApprovalRequest),
 		localGuardEvs:     make(map[string][]GuardEventDTO),
 		processedWebhooks: make(map[string]map[string]time.Time),
 		firedScheduleKeys: make(map[string]time.Time),
@@ -312,8 +315,12 @@ func NewServer(cfg Config) (*Server, error) {
 	s.syncAllModelProvidersToEgress(context.Background())
 
 	// TC-819-11 Fail-closed D-94 restore replay gate BEFORE serving HTTP traffic.
-	if _, err := s.retentionSvc.ReplayLedgerBeforeServe(context.Background(), nil); err != nil {
+	replayed, err := s.retentionSvc.ReplayLedgerBeforeServe(context.Background(), nil)
+	if err != nil {
 		return nil, fmt.Errorf("core: D-94 replay gate failed (fail-closed): %w", err)
+	}
+	if replayed > 0 {
+		s.persistState()
 	}
 
 	// Start background hourly audit tip signer (ADR-034), 15s F-302 schedule loop,
@@ -424,10 +431,17 @@ func (s *Server) Close(ctx context.Context) error {
 func (s *Server) RevokePluginAndEnforce(ctx context.Context, entry manifest.RevocationEntry) error {
 	s.marketSvc.ApplyRevocation(entry)
 
-	// Immediately invalidate engine's plugin-check cache (QA-13, OD-160).
+	// Immediately invalidate engine's plugin-check cache (QA-13, OD-160),
+	// terminate active sandboxes for this plugin/digest (F-540 MUST 4),
+	// and revoke all egress surrogates bound to this plugin (F-513 / F-661).
 	if s.engineClient != nil {
 		_, _ = s.callEngineInvalidatePlugin(ctx, entry.ID)
 	}
+	_, _ = s.callSandboxRevokeDigest(ctx, entry.ID, entry.DigestSHA256, string(entry.ReasonCategory))
+	_, _ = s.callEgressRevokeSurrogates(ctx, rpc.RevokeSurrogateReq{
+		PluginID: entry.ID,
+		Reason:   string(entry.ReasonCategory),
+	})
 
 	s.mu.Lock()
 	type affectedAgent struct {
@@ -583,118 +597,6 @@ func (s *Server) startRetentionSweepLoop(ctx context.Context, interval time.Dura
 	}()
 }
 
-func (s *Server) registerRetentionHandlers() {
-	s.retentionSvc.RegisterHandler("agent", func(ctx context.Context, target retention.DeleteTarget) error {
-		var removedSecretIDs []string
-		s.mu.Lock()
-		delete(s.agents, target.RecordID)
-		delete(s.chatHistory, target.WorkspaceID+":"+target.RecordID)
-		for id, r := range s.runs {
-			if r.WorkspaceID == target.WorkspaceID && r.AgentID == target.RecordID {
-				delete(s.runs, id)
-			}
-		}
-		for id, a := range s.approvals {
-			if a.WorkspaceID == target.WorkspaceID && a.AgentID == target.RecordID {
-				delete(s.approvals, id)
-			}
-		}
-		for id, tr := range s.triggers {
-			if tr.WorkspaceID == target.WorkspaceID && tr.AgentID == target.RecordID {
-				if tr.SecretID != "" {
-					removedSecretIDs = append(removedSecretIDs, tr.SecretID)
-				}
-				delete(s.triggers, id)
-				delete(s.triggerSecrets, id)
-			}
-		}
-		s.mu.Unlock()
-		if s.keysClient != nil {
-			for _, secID := range removedSecretIDs {
-				_ = s.keysClient.DeleteSecret(ctx, rpc.DeleteSecretReq{
-					WorkspaceID: target.WorkspaceID,
-					SecretID:    secID,
-				})
-			}
-		}
-		s.brainStore.DeleteAgent(target.RecordID)
-		s.knowledgeSvc.DeleteByAgent(target.WorkspaceID, target.RecordID)
-		s.marketSvc.DeleteAgentConsents(target.WorkspaceID, target.RecordID)
-		return nil
-	})
-	s.retentionSvc.RegisterHandler("knowledge", func(ctx context.Context, target retention.DeleteTarget) error {
-		err := s.knowledgeSvc.DeleteDocument(ctx, target.WorkspaceID, target.RecordID)
-		if errors.Is(err, knowledge.ErrDocNotFound) {
-			return nil
-		}
-		return err
-	})
-	s.retentionSvc.RegisterHandler("memory", func(_ context.Context, target retention.DeleteTarget) error {
-		err := s.knowledgeSvc.DeleteMemory(target.WorkspaceID, target.RecordID)
-		if errors.Is(err, knowledge.ErrMemoryNotFound) {
-			return nil
-		}
-		return err
-	})
-	s.retentionSvc.RegisterHandler("run", func(_ context.Context, target retention.DeleteTarget) error {
-		s.mu.Lock()
-		delete(s.runs, target.RecordID)
-		s.mu.Unlock()
-		return nil
-	})
-	s.retentionSvc.RegisterHandler("connection", func(_ context.Context, target retention.DeleteTarget) error {
-		s.mu.Lock()
-		delete(s.connections, target.RecordID)
-		s.mu.Unlock()
-		return nil
-	})
-	s.retentionSvc.RegisterHandler("plugin_install", func(_ context.Context, target retention.DeleteTarget) error {
-		err := s.marketSvc.UninstallPlugin(target.WorkspaceID, target.RecordID)
-		if errors.Is(err, marketplace.ErrPluginNotInstalled) {
-			return nil
-		}
-		return err
-	})
-	s.retentionSvc.RegisterExpiryHook(func(ctx context.Context, now time.Time) (int, error) {
-		deleted := s.knowledgeSvc.PruneExpired(now)
-		c3Deleted, _ := s.DeleteExpiredC3SideValues(ctx, now)
-		expiredApprovals := 0
-		expiredWebhooks := 0
-		s.mu.Lock()
-		for _, appr := range s.approvals {
-			if appr != nil && appr.Status == "pending" && appr.ExpiresAt != "" {
-				if exp, err := time.Parse(time.RFC3339, appr.ExpiresAt); err == nil && !now.Before(exp) {
-					appr.Status = "expired"
-					appr.DecidedAt = now.UTC().Format(time.RFC3339)
-					expiredApprovals++
-				}
-			}
-		}
-		for wsID, evs := range s.processedWebhooks {
-			for k, exp := range evs {
-				if !now.Before(exp) {
-					delete(evs, k)
-					expiredWebhooks++
-				}
-			}
-			if len(evs) == 0 {
-				delete(s.processedWebhooks, wsID)
-			}
-		}
-		// Prune D-44 intake records older than 90 days (F-305).
-		cutoff := now.Add(-90 * 24 * time.Hour)
-		kept := s.intakeRecords[:0]
-		for _, rec := range s.intakeRecords {
-			if !rec.OccurredAt.Before(cutoff) {
-				kept = append(kept, rec)
-			}
-		}
-		s.intakeRecords = kept
-		s.mu.Unlock()
-		return len(deleted) + c3Deleted + expiredApprovals + expiredWebhooks, nil
-	})
-}
-
 func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -707,14 +609,17 @@ func (s *Server) buildHandler() http.Handler {
 	pluginCheckHandler := http.Handler(http.HandlerFunc(s.handleInternalPluginCheck))
 	auditAppendHandler := http.Handler(http.HandlerFunc(s.handleInternalAuditAppend))
 	runUpdateHandler := http.Handler(http.HandlerFunc(s.handleInternalRunUpdate))
+	sandboxAlertHandler := http.Handler(http.HandlerFunc(s.handleInternalSandboxAlert))
 	if s.id != nil {
 		pluginCheckHandler = serviceauth.RequireCaller(s.id, "plugin.check", pluginCheckHandler)
 		auditAppendHandler = serviceauth.RequireCaller(s.id, "audit.append", auditAppendHandler)
 		runUpdateHandler = serviceauth.RequireCaller(s.id, "run.update", runUpdateHandler)
+		sandboxAlertHandler = serviceauth.RequireCaller(s.id, "sandbox.alert", sandboxAlertHandler)
 	}
 	mux.Handle("/internal/v1/plugin/check", pluginCheckHandler)
 	mux.Handle("/internal/v1/audit/append", auditAppendHandler)
 	mux.Handle("/internal/v1/run/update", runUpdateHandler)
+	mux.Handle("/internal/v1/sandbox/alert", sandboxAlertHandler)
 
 	// Public / Authenticated REST + SSE API under /api/v1/
 	mux.HandleFunc("/api/v1/", s.handleAPIv1)
