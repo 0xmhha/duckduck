@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -45,8 +46,9 @@ const (
 	RouteRunEmergencyStop = "/engine/v1/run/emergency-stop"
 	RouteRunTest          = "/engine/v1/run/test"
 	RouteRunCompare       = "/engine/v1/run/compare"
-	RouteRunStatus        = "/engine/v1/run/status"
+	RouteRunStatus          = "/engine/v1/run/status"
 	RouteAgentUnpause       = "/engine/v1/agent/unpause"
+	RouteAgentPurge         = "/engine/v1/agent/purge"
 	RoutePluginInvalidate   = "/engine/v1/plugin/invalidate"
 	RoutePluginStorageOp    = "/engine/v1/plugin/storage/op"
 	RoutePluginStoragePurge = "/engine/v1/plugin/storage/purge"
@@ -66,9 +68,10 @@ const (
 	ActionRunEmergencyStop  = "run.emergency_stop"
 	ActionRunTest           = "run.test"
 	ActionRunCompare        = "run.compare"
-	ActionRunStatus         = "run.status"
-	ActionAgentUnpause      = "agent.unpause"
-	ActionPluginInvalidate  = "plugin.invalidate"
+	ActionRunStatus          = "run.status"
+	ActionAgentUnpause       = "agent.unpause"
+	ActionAgentPurge         = "agent.purge"
+	ActionPluginInvalidate   = "plugin.invalidate"
 	ActionPluginStorageOp   = "plugin.storage_op"
 	ActionPluginStoragePurge = "plugin.storage_purge"
 	ActionIdentityRevoke    = "identity.revoke"
@@ -175,6 +178,7 @@ type Config struct {
 	MaxRunWallOverride        time.Duration // Optional test override for F-318 wall-clock lifetime budget
 	FailCheckpointForTest     func() error
 	FailIdempotencyForTest    func() error
+	FailSimulateWriteForTest  func() error
 	CustomProofVerify         pluginhost.ProofVerifyFunc
 	Now                       func() time.Time
 	Logger                    *obs.Logger
@@ -244,9 +248,18 @@ type runState struct {
 	outputTokens            int
 	externalReadMark        bool
 	sensitiveReadMark       bool
-	maxDataClass            manifest.DataClass
-	memoryCandidates        []string
-	usedPluginIDs           []string
+	maxDataClass               manifest.DataClass
+	memoryCandidates           []string
+	structuredMemoryCandidates []rpc.MemoryCandidate
+	filteredInstructions       []rpc.FilteredInstruction
+	simulatedActions           []rpc.SimulatedAction
+	wouldRequireApprovals      []rpc.WouldApproveRecord
+	contextUsedItemIDs         []string
+	contextDroppedCounts       map[string]int
+	contextIndexStateID        string
+	sourceConnectionIDs        []string
+	originRefIDs               []string
+	usedPluginIDs              []string
 	sandboxUsed             bool
 	runKeyCreated           bool
 	cleanedUp               bool
@@ -293,6 +306,7 @@ type Server struct {
 	maxRunWallOverride       time.Duration
 	failCheckpointForTest    func() error
 	failIdempotencyForTest   func() error
+	failSimulateWriteForTest func() error
 	nowFn                    func() time.Time
 	logger                   *obs.Logger
 
@@ -332,10 +346,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if queueTTL <= 0 {
 		queueTTL = DefaultQueueWaitTTL
 	}
+	// F-911: Keep CharBudget = 0 when not explicitly overridden so ctxpack computes
+	// 40% of ModelMaxInputTokens (fallback 4096 tokens * 4 chars). Explicit >0 overrides it.
 	charBudget := cfg.CharBudget
-	if charBudget <= 0 {
-		charBudget = ctxpack.DefaultCharBudget
-	}
 	approvalTTL := cfg.ApprovalTTL
 	if approvalTTL <= 0 {
 		approvalTTL = DefaultApprovalTTL
@@ -406,6 +419,7 @@ func NewServer(cfg Config) (*Server, error) {
 		maxRunWallOverride:       cfg.MaxRunWallOverride,
 		failCheckpointForTest:    cfg.FailCheckpointForTest,
 		failIdempotencyForTest:   cfg.FailIdempotencyForTest,
+		failSimulateWriteForTest: cfg.FailSimulateWriteForTest,
 		nowFn:                    nowFn,
 		logger:                   logger,
 		bgCtx:                    bgCtx,
@@ -521,6 +535,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(RouteRunCompare, serviceauth.RequireCaller(s.id, ActionRunCompare, http.HandlerFunc(s.handleCompare)))
 	mux.Handle(RouteRunStatus, serviceauth.RequireCaller(s.id, ActionRunStatus, http.HandlerFunc(s.handleStatus)))
 	mux.Handle(RouteAgentUnpause, serviceauth.RequireCaller(s.id, ActionAgentUnpause, http.HandlerFunc(s.handleAgentUnpause)))
+	mux.Handle(RouteAgentPurge, serviceauth.RequireCaller(s.id, ActionAgentPurge, http.HandlerFunc(s.handleAgentPurge)))
 	mux.Handle(RoutePluginInvalidate, serviceauth.RequireCaller(s.id, ActionPluginInvalidate, http.HandlerFunc(s.handlePluginInvalidate)))
 	mux.Handle(RoutePluginStorageOp, serviceauth.RequireCaller(s.id, ActionPluginStorageOp, http.HandlerFunc(s.handlePluginStorageOp)))
 	mux.Handle(RoutePluginStoragePurge, serviceauth.RequireCaller(s.id, ActionPluginStoragePurge, http.HandlerFunc(s.handlePluginStoragePurge)))
@@ -705,6 +720,122 @@ func (s *Server) handleAgentUnpause(w http.ResponseWriter, r *http.Request) {
 	}
 	s.LiftAgentPause(req.WorkspaceID, req.AgentID)
 	writeJSON(w, http.StatusOK, rpc.AgentUnpauseResp{Unpaused: true})
+}
+
+func (s *Server) handleAgentPurge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpc.AgentPurgeReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	resp, err := s.PurgeAgent(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrInvalidRequest) {
+			status = http.StatusBadRequest
+		}
+		writeError(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// PurgeAgent removes all in-memory and persisted engine state scoped to (workspace_id, agent_id)
+// during F-103 agent cascade deletion: runs, checkpoints, pauses, guard-block counters, daily
+// run/cost counters, action-rate windows, consecutive failure counters, idempotency records,
+// approval grants, and D-71 plugin storage items.
+func (s *Server) PurgeAgent(ctx context.Context, req rpc.AgentPurgeReq) (*rpc.AgentPurgeResp, error) {
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	agentID := strings.TrimSpace(req.AgentID)
+	if wsID == "" || agentID == "" {
+		return nil, fmt.Errorf("%w: workspace_id and agent_id are required", ErrInvalidRequest)
+	}
+
+	pKey := pauseKey(wsID, agentID)
+	dailyPrefix := wsID + "|" + agentID + "|"
+
+	var cancels []context.CancelFunc
+	var runsToPurge []*runState
+	purgedRunIDs := make(map[string]struct{})
+
+	s.mu.Lock()
+	for runID, h := range s.activeCancels {
+		if h.workspaceID == wsID && h.agentID == agentID {
+			cancels = append(cancels, h.cancel)
+			delete(s.activeCancels, runID)
+		}
+	}
+	for runID, st := range s.runs {
+		if st.workspaceID == wsID && st.agentID == agentID {
+			runsToPurge = append(runsToPurge, st)
+			purgedRunIDs[runID] = struct{}{}
+			delete(s.runs, runID)
+		}
+	}
+	delete(s.pausedAgents, pKey)
+	delete(s.agentBlockHits, pKey)
+	delete(s.agentActionHits, pKey)
+	delete(s.agentSemaphores, pKey)
+	for k := range s.agentDailyRuns {
+		if strings.HasPrefix(k, dailyPrefix) {
+			delete(s.agentDailyRuns, k)
+		}
+	}
+	for k := range s.agentDailyCost {
+		if strings.HasPrefix(k, dailyPrefix) {
+			delete(s.agentDailyCost, k)
+		}
+	}
+	for k := range s.consecutiveFailedRuns {
+		if strings.HasPrefix(k, dailyPrefix) {
+			delete(s.consecutiveFailedRuns, k)
+		}
+	}
+	idemDeleted := false
+	for k, rec := range s.idempotency {
+		if rec != nil && rec.WorkspaceID == wsID {
+			if _, ok := purgedRunIDs[rec.RunID]; ok {
+				delete(s.idempotency, k)
+				idemDeleted = true
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, st := range runsToPurge {
+		st.mu.Lock()
+		if !isTerminalStatus(st.status) {
+			st.status = StatusStopped
+			st.terminationReason = ReasonPlatformStopped
+			if st.finishedAt.IsZero() {
+				st.finishedAt = s.nowFn().UTC()
+			}
+		}
+		st.mu.Unlock()
+		s.cleanupTerminalRun(st)
+	}
+
+	s.grants.PurgeAgent(wsID, agentID)
+	if s.pluginStorage != nil {
+		_, _ = s.pluginStorage.Purge(ctx, rpc.PluginStoragePurgeReq{
+			Scope:       "agent",
+			WorkspaceID: wsID,
+			AgentID:     agentID,
+		})
+	}
+	_ = s.persistEngineMeta()
+	if idemDeleted {
+		_ = s.persistIdempotencyRecords()
+	}
+
+	return &rpc.AgentPurgeResp{PurgedRuns: len(runsToPurge)}, nil
 }
 
 func (s *Server) handlePluginInvalidate(w http.ResponseWriter, r *http.Request) {
@@ -1242,6 +1373,12 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 	}
 	st.mu.Lock()
 	st.runKeyCreated = true
+	if cid := strings.TrimSpace(req.ConversationID); cid != "" {
+		appendUniqueStringLocked(&st.originRefIDs, "conv:"+cid)
+	}
+	if tid := strings.TrimSpace(req.TriggerID); tid != "" {
+		appendUniqueStringLocked(&st.originRefIDs, "trigger:"+tid)
+	}
 	st.appendStepLocked("trigger", "succeeded", fmt.Sprintf("accepted %s trigger (provenance=%s, test=%t)", triggerKind, prov, req.IsTestRun), "", false, stage1Start, s.nowFn())
 	st.mu.Unlock()
 
@@ -1275,11 +1412,14 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 		st.mu.Lock()
 		st.guardBlocks++
 		st.terminationReason = ReasonRejected
+		isTestRun := st.isTestRun
 		_ = s.transitionRunLocked(runCtx, st, StatusStopped, ReasonRejected, "platform")
 		st.responseText = "입력 내용에서 보안 규칙 위반이 감지되어 실행을 차단했어요. 민감정보나 위험한 지시를 제거한 뒤 다시 시도해 주세요."
 		st.appendStepWithIDLocked(intakeStepID, "intake_guard", "blocked", "intake blocked by GP-1", gp1Resp.Verdict, false, stage2Start, s.nowFn())
 		st.mu.Unlock()
-		s.recordAgentGuardBlock(runCtx, req.WorkspaceID, req.AgentID, runID, extractGuardRuleID(gp1Resp.Findings, "guard.gp1.block"))
+		if !isTestRun {
+			s.recordAgentGuardBlock(runCtx, req.WorkspaceID, req.AgentID, runID, extractGuardRuleID(gp1Resp.Findings, "guard.gp1.block"))
+		}
 		return s.snapshot(st), nil
 	}
 	sanitizedInput := req.InputText
@@ -1305,36 +1445,74 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 		return s.snapshot(st), err
 	}
 
-	// --- Stage 3: Context Packing (CP-36, GP-2) ---
+	// --- Stage 3: Context Packing (CP-36, GP-2, F-911, F-914, F-470, OD-141) ---
 	stage3Start := s.nowFn()
 	ctxStepID := st.nextStepID("context")
 	packed, err := ctxpack.Pack(runCtx, guardAdapter{s: s}, ctxpack.PackRequest{
-		WorkspaceID:       req.WorkspaceID,
-		RunID:             runID,
-		StepID:            ctxStepID,
-		Blocks:            req.AgentSnapshot.Blocks,
-		KnowledgeSnippets: req.AgentSnapshot.KnowledgeSnippets,
-		MemorySnippets:    req.AgentSnapshot.MemorySnippets,
-		ExtraRules:        intakeRules,
-		CharBudget:        s.charBudget,
+		WorkspaceID:           req.WorkspaceID,
+		AgentID:               req.AgentID,
+		RunID:                 runID,
+		StepID:                ctxStepID,
+		TriggerKind:           triggerKind,
+		QueryText:             sanitizedInput,
+		ModelMaxInputTokens:   req.AgentSnapshot.ModelMaxInputTokens,
+		ChatHistoryLoadFailed: req.AgentSnapshot.ChatHistoryLoadFailed,
+		KnowledgeSearchFailed: req.AgentSnapshot.KnowledgeSearchFailed,
+		Blocks:                req.AgentSnapshot.Blocks,
+		ChatHistory:           req.AgentSnapshot.ChatHistory,
+		PriorSummary:          req.AgentSnapshot.PriorSummary,
+		KnowledgeSnippets:     req.AgentSnapshot.KnowledgeSnippets,
+		MemorySnippets:        req.AgentSnapshot.MemorySnippets,
+		ExtraRules:            intakeRules,
+		CharBudget:            s.charBudget,
 	})
 	if err != nil {
-		st.mu.Lock()
-		// OD-141 / F-308: Missing prior context on user conversation stops cleanly with canonical reason!
-		if triggerKind == "user_request" && packed != nil && packed.MissingPriorHistory {
-			st.terminationReason = ReasonMissingPriorHistory
-			_ = s.transitionRunLocked(runCtx, st, StatusStopped, ReasonMissingPriorHistory, "platform")
-			st.responseText = "앞 대화를 불러오지 못해 안전을 위해 실행을 멈췄어요. 다시 시도해 주세요."
-		} else {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			st.mu.Lock()
 			st.terminationReason = ReasonFault
 			_ = s.transitionRunLocked(runCtx, st, statusForError(err), ReasonFault, "platform")
-		}
-		st.appendStepWithIDLocked(ctxStepID, "context", "failed", "context GP-2 packing failed (fail-closed): "+err.Error(), "", false, stage3Start, s.nowFn())
-		st.mu.Unlock()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			st.appendStepWithIDLocked(ctxStepID, "context", "failed", "context GP-2 packing cancelled: "+err.Error(), "", false, stage3Start, s.nowFn())
+			st.mu.Unlock()
 			return s.snapshot(st), err
 		}
-		return s.snapshot(st), fmt.Errorf("%w: %v", ErrGuardUnavailable, err)
+		if triggerKind == "user_request" {
+			// OD-141 / F-308 / F-911: Missing prior context or GP-2 failure on user conversation stops
+			// cleanly with canonical ReasonMissingPriorHistory and 0 Model calls!
+			st.mu.Lock()
+			st.terminationReason = ReasonMissingPriorHistory
+			st.contextIndexStateID = req.AgentSnapshot.KnowledgeIndexStateID
+			if packed != nil {
+				st.contextDroppedCounts = copyIntMap(packed.DroppedCounts)
+			}
+			_ = s.transitionRunLocked(runCtx, st, StatusStopped, ReasonMissingPriorHistory, "platform")
+			st.responseText = "앞 대화를 불러오지 못해 안전을 위해 실행을 멈췄어요. 다시 시도해 주세요."
+			st.appendStepWithIDLocked(ctxStepID, "context", "failed", "context GP-2 packing failed (fail-closed, OD-141): "+err.Error(), "", false, stage3Start, s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), fmt.Errorf("%w: %v", ErrGuardUnavailable, err)
+		}
+		// OD-141: Non-user_request (schedule/webhook/condition_watch) continues degraded with 0 unguarded snippets!
+		degradedDropped := map[string]int{"gp2_error": 1}
+		if packed != nil && len(packed.DroppedCounts) > 0 {
+			degradedDropped = copyIntMap(packed.DroppedCounts)
+		}
+		packed = &ctxpack.PackResult{
+			DroppedCounts:       degradedDropped,
+			MissingPriorHistory: true,
+			DegradedReasons:     []string{"gp2_unavailable"},
+		}
+	}
+
+	// OD-141: ChatHistoryLoadFailed or MissingPriorHistory on user_request stops before Think (0 Model calls).
+	if triggerKind == "user_request" && (req.AgentSnapshot.ChatHistoryLoadFailed || packed.MissingPriorHistory) {
+		st.mu.Lock()
+		st.terminationReason = ReasonMissingPriorHistory
+		st.contextIndexStateID = req.AgentSnapshot.KnowledgeIndexStateID
+		st.contextDroppedCounts = copyIntMap(packed.DroppedCounts)
+		st.responseText = "앞 대화를 불러오지 못해 안전을 위해 실행을 멈췄어요. 다시 시도해 주세요."
+		st.appendStepWithIDLocked(ctxStepID, "context", StepSkipped, "prior chat history unavailable; stopped before Think (OD-141)", "", false, stage3Start, s.nowFn())
+		_ = s.transitionRunLocked(runCtx, st, StatusStopped, ReasonMissingPriorHistory, "platform")
+		st.mu.Unlock()
+		return s.snapshot(st), nil
 	}
 
 	st.mu.Lock()
@@ -1349,10 +1527,36 @@ func (s *Server) executeRunDetached(st *runState, req rpc.TriggerRunReq) (*rpc.T
 			st.maxDataClass = ctxpack.MaxDataClass(st.maxDataClass, sn.DataClass)
 		}
 	}
+	st.contextUsedItemIDs = slices.Clone(packed.UsedItemIDs)
+	st.contextDroppedCounts = copyIntMap(packed.DroppedCounts)
+	st.contextIndexStateID = req.AgentSnapshot.KnowledgeIndexStateID
+	for _, id := range packed.UsedItemIDs {
+		appendUniqueStringLocked(&st.originRefIDs, id)
+	}
+	// F-906 / OD-52: Track connection references from knowledge blocks contributing snippets.
+	if len(packed.KnowledgeSnippets) > 0 {
+		for _, ksn := range packed.KnowledgeSnippets {
+			if connID := findBlockConnectionID(req.AgentSnapshot.Blocks, ksn.BlockID, ksn.ID); connID != "" {
+				appendUniqueStringLocked(&st.sourceConnectionIDs, connID)
+			}
+		}
+	}
 	st.guardBlocks += packed.DroppedBlocked
-	st.appendStepWithIDLocked(ctxStepID, "context", "succeeded", fmt.Sprintf("packed %d snippets (%d chars)", len(packed.Snippets), packed.TotalChars), rpc.VerdictAllow, false, stage3Start, s.nowFn())
-	// Assemble deterministic 7-layer instruction hierarchy (CP-19, OD-09).
-	st.messages = assembler.Assemble(req.AgentSnapshot, sanitizedInput, prov, packed.Snippets)
+	ctxSummary := fmt.Sprintf("packed %d snippets (chat=%d pref=%d ref=%d know=%d, %d chars)",
+		len(packed.Snippets), len(packed.ChatSnippets), len(packed.PreferenceMemories),
+		len(packed.ReferenceMemories), len(packed.KnowledgeSnippets), packed.TotalChars)
+	if len(packed.DegradedReasons) > 0 {
+		ctxSummary += " [degraded: " + strings.Join(packed.DegradedReasons, ", ") + "]"
+	}
+	st.appendStepWithIDLocked(ctxStepID, "context", "succeeded", ctxSummary, rpc.VerdictAllow, false, stage3Start, s.nowFn())
+	// Assemble deterministic 7-layer instruction hierarchy (CP-19, OD-09, F-203, F-908, F-911).
+	st.messages = assembler.AssemblePacked(req.AgentSnapshot, sanitizedInput, prov, assembler.ReferenceContext{
+		ChatSnippets:          packed.ChatSnippets,
+		PreferenceMemories:    packed.PreferenceMemories,
+		ReferenceMemories:     packed.ReferenceMemories,
+		KnowledgeSnippets:     packed.KnowledgeSnippets,
+		KnowledgeSearchFailed: req.AgentSnapshot.KnowledgeSearchFailed,
+	})
 	_ = s.persistCheckpointLocked(runCtx, st)
 	st.mu.Unlock()
 
@@ -1685,6 +1889,14 @@ func (s *Server) resumeApproval(ctx context.Context, st *runState, req rpc.Resum
 	if gp4Resp.Verdict == rpc.VerdictBlock {
 		st.mu.Lock()
 		st.guardBlocks++
+		if st.isTestRun {
+			st.pendingApproval = nil
+			st.terminationReason = ReasonRejected
+			st.responseText = "시험 실행 중 보안 가드(GP-4)에 의해 작업이 차단되었어요."
+			_ = s.transitionRunLocked(ctx, st, StatusStopped, "gp4_blocked_test_run", "platform")
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
 		st.status = StatusBlocked
 		remaining := cloneToolCalls(st.pendingCalls[1:])
 		tcCopy := cloneToolCall(tc)
@@ -1933,6 +2145,15 @@ func (s *Server) resumeGuardBlockChoice(ctx context.Context, st *runState, req r
 	if checkResp.Verdict == rpc.VerdictBlock {
 		st.mu.Lock()
 		st.guardBlocks++
+		isTest := st.isTestRun
+		if isTest {
+			st.pendingApproval = nil
+			st.terminationReason = ReasonRejected
+			st.responseText = fmt.Sprintf("시험 실행 중 보안 가드(%s)에 의해 차단되었어요.", gp)
+			_ = s.transitionRunLocked(ctx, st, StatusStopped, "guard_blocked_test_run", "platform")
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
 		bp.maskedText = checkResp.SanitizedText
 		bp.rawText = checkContent
 		if st.pendingApproval != nil {
@@ -2167,11 +2388,20 @@ func (s *Server) executeThinkLoop(ctx context.Context, st *runState) (*rpc.Trigg
 		})
 
 		if gp3BlockedResp != nil {
-			// GP-3 blocked: pause in blocked choice state (OD-152, QA-15: no failover).
+			// GP-3 blocked: in TestRun NEVER create block choice or increment C-16 counter (F-322).
+			// In real runs, pause in blocked choice state (OD-152, QA-15: no failover).
 			st.mu.Lock()
 			st.guardBlocks++
 			s.pauseActiveTimerLocked(st, s.nowFn().UTC())
 			st.appendStepWithIDLocked(thinkStepID, "think", "blocked", "outbound model prompt blocked by GP-3", rpc.VerdictBlock, false, thinkStart, s.nowFn())
+			if st.isTestRun {
+				st.pendingApproval = nil
+				st.terminationReason = ReasonRejected
+				st.responseText = "시험 실행 중 보안 가드(GP-3)에 의해 모델 요청이 차단되었어요."
+				_ = s.transitionRunLocked(ctx, st, StatusStopped, "gp3_blocked_test_run", "platform")
+				st.mu.Unlock()
+				return s.snapshot(st), nil
+			}
 			s.setBlockChoiceLocked(st, thinkStepID, "think", rpc.GP3, gp3BlockedResp.SanitizedText, string(serializedMsgs), gp3BlockedDest, gp3BlockedResp.Findings, gp3BlockedBlock, nil, nil, nil, nil)
 			_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp3_blocked", "platform")
 			st.mu.Unlock()
@@ -2273,7 +2503,7 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 		prov := st.provenance
 		extMark := st.externalReadMark
 		ownerSources := slices.Clone(st.ownerSources)
-		budgets := ResolveBudgets(spec.Budgets)
+		budgets := ResolveBudgets(effectivePolicyLocked(st).Budgets)
 		st.mu.Unlock()
 
 		if !s.allowAgentActionRate(st.workspaceID, st.agentID, budgets.ActionRatePerMin, s.nowFn().UTC()) {
@@ -2409,6 +2639,14 @@ func (s *Server) processToolCalls(ctx context.Context, st *runState, calls []rpc
 			st.guardBlocks++
 			s.pauseActiveTimerLocked(st, s.nowFn().UTC())
 			st.appendStepWithIDLocked(agStepID, "action_guard", "blocked", "action blocked by GP-4", rpc.VerdictBlock, false, agStart, s.nowFn())
+			if st.isTestRun {
+				st.pendingApproval = nil
+				st.terminationReason = ReasonRejected
+				st.responseText = "시험 실행 중 보안 가드(GP-4)에 의해 작업이 차단되었어요."
+				_ = s.transitionRunLocked(ctx, st, StatusStopped, "gp4_blocked_test_run", "platform")
+				st.mu.Unlock()
+				return true, nil
+			}
 			tcCopy := cloneToolCall(tc)
 			blkCopy := block
 			s.setBlockChoiceLocked(st, agStepID, "action_guard", rpc.GP4, gp4Resp.SanitizedText, gp4Content, dest, gp4Resp.Findings, nil, &tcCopy, &blkCopy, gp4Resp.Proof, remaining)
@@ -2505,29 +2743,73 @@ func (s *Server) finishToolCallAfterGP4(
 		return true, nil
 	}
 
-	// OD-43 Test Run: simulate ALL write Actions without external side effects,
-	// while still executing reads through Guard & PluginHost!
-	// F-603: Tools declaring DryRunSupported route through executeSingleAction with DryRun=true
-	// so PluginHost returns its deterministic side-effect-free dry-run preview without calling egress/sandboxd.
-	if isTestRun && block.RiskTier != manifest.RiskTierRead {
-		if !block.DryRunSupported {
+	// OD-43 / F-322 / F-150 Test Run:
+	//   - Record WouldApproveRecord whenever approval would have been requested (read OR write).
+	//   - NEVER pause in StatusWaitingApproval or create a PendingApproval!
+	//   - Simulate ALL non-read write Actions without external side effects; fail closed on simulation error
+	//     (StatusFailed + ReasonFault, NEVER fall back to executeSingleAction!).
+	//   - Read Actions still execute through Guard & PluginHost.
+	if isTestRun {
+		wouldApprove := decision.Verdict == approval.VerdictRequireApproval || gp4Resp.Verdict == rpc.VerdictRequireApproval
+		if wouldApprove {
 			st.mu.Lock()
-			st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.wouldRequireApprovals = append(st.wouldRequireApprovals, rpc.WouldApproveRecord{
+				ToolName:    tc.ToolName,
+				ActionKind:  string(actionKind),
+				Destination: dest,
+				Reason:      "실제였다면 승인을 요청했음",
+			})
 			st.mu.Unlock()
-
-			return s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash)
 		}
-		if gp4Resp.Proof == nil {
+
+		if block.RiskTier != manifest.RiskTierRead {
+			// F-603 DryRunSupported tools route through side-effect-free PluginHost dry-run preview
+			// when GP-4 proof is present; all other writes (and dry-run without proof) go through executeSimulatedWrite.
+			if block.DryRunSupported && gp4Resp.Proof != nil && s.failSimulateWriteForTest == nil {
+				maskedArgs := buildSimulatedMaskedArgs(tc, gp4Resp)
+				st.mu.Lock()
+				st.simulatedActions = append(st.simulatedActions, rpc.SimulatedAction{
+					ToolName:             tc.ToolName,
+					ActionKind:           string(actionKind),
+					Destination:          dest,
+					MaskedArgs:           maskedArgs,
+					Summary:              buildOutboundSummary(displayToolName(tc.ToolName, block), dest, actionKind, block.RiskTier),
+					WouldRequireApproval: wouldApprove,
+					Notice:               "실제로 보내지 않았어요. 보냈다면 이런 내용이었어요",
+				})
+				st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run dry-run preview (F-603/F-322): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+				st.mu.Unlock()
+				return s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof, remaining)
+			}
 			st.mu.Lock()
+			st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run simulating write action (OD-43/F-322): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+			st.mu.Unlock()
+			return s.executeSimulatedWrite(ctx, st, tc, block, dest, argsHash, gp4Resp, wouldApprove)
+		}
+
+		// Read tool in TestRun: NEVER pause in waiting_approval or set pendingApproval!
+		if gp4Resp.Proof == nil {
+			if wouldApprove {
+				st.mu.Lock()
+				st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run read would have required approval (F-322): 실제였다면 승인을 요청했음", gp4Resp.Verdict, false, agStart, s.nowFn())
+				st.mu.Unlock()
+				return s.executeResultStage(ctx, st, tc, &pluginhost.ToolExecResult{
+					Output:     `{"simulated":true,"would_require_approval":true,"notice":"실제였다면 승인을 요청했음"}`,
+					Provenance: manifest.ProvenancePlatform,
+					DataClass:  manifest.DataClassC0,
+					Simulated:  true,
+				})
+			}
+			st.mu.Lock()
+			st.terminationReason = ReasonFault
 			st.status = StatusFailed
 			st.appendStepWithIDLocked(agStepID, "action_guard", "failed", "missing GP-4 proof (fail-closed)", gp4Resp.Verdict, false, agStart, s.nowFn())
 			st.mu.Unlock()
 			return false, fmt.Errorf("%w: missing GP-4 proof", ErrGuardUnavailable)
 		}
 		st.mu.Lock()
-		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", "test run dry-run preview (F-603): "+decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
+		st.appendStepWithIDLocked(agStepID, "action_guard", "succeeded", decision.Reason, gp4Resp.Verdict, false, agStart, s.nowFn())
 		st.mu.Unlock()
-
 		return s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof, remaining)
 	}
 
@@ -2622,18 +2904,75 @@ func (s *Server) finishToolCallAfterGP4(
 	return s.executeSingleAction(ctx, st, tc, block, dest, agStepID, gp4Resp.Proof, remaining)
 }
 
-func (s *Server) executeSimulatedWrite(ctx context.Context, st *runState, tc rpc.PlannedToolCall, block rpc.RuntimeBlock, dest, argsHash string) (bool, error) {
+func (s *Server) executeSimulatedWrite(
+	ctx context.Context,
+	st *runState,
+	tc rpc.PlannedToolCall,
+	block rpc.RuntimeBlock,
+	dest, argsHash string,
+	gp4Resp *rpc.GuardCheckResp,
+	wouldRequireApproval bool,
+) (bool, error) {
 	actStart := s.nowFn()
 	actStepID := st.nextStepID("act")
-	simPayload, _ := json.Marshal(map[string]any{
-		"simulated":   true,
-		"tool":        tc.ToolName,
-		"action_kind": block.ActionKind,
-		"destination": dest,
-		"args_hash":   argsHash,
+
+	failSimulatedWrite := func(simErr error) (bool, error) {
+		st.mu.Lock()
+		st.terminationReason = ReasonFault
+		st.pendingApproval = nil
+		st.responseText = "시험 실행 중 흉내 낸 결과를 만들지 못해 안전을 위해 실행을 멈췄어요."
+		st.appendStepWithIDLocked(actStepID, "act", StepFailed, "simulated write failed (fail-closed, F-322): "+simErr.Error(), "", false, actStart, s.nowFn())
+		_ = s.transitionRunLocked(ctx, st, StatusFailed, ReasonFault, "platform")
+		st.mu.Unlock()
+		return true, simErr
+	}
+
+	if s.failSimulateWriteForTest != nil {
+		if err := s.failSimulateWriteForTest(); err != nil {
+			return failSimulatedWrite(err)
+		}
+	}
+
+	skeleton, err := buildSimulatedOutputSkeleton(block.PinnedOutputSchema, 0)
+	if err != nil {
+		return failSimulatedWrite(err)
+	}
+
+	actionKind := block.ActionKind
+	if actionKind == "" {
+		actionKind = manifest.ActionKindNone
+	}
+	const simNotice = "실제로 보내지 않았어요. 보냈다면 이런 내용이었어요"
+
+	simPayload, err := json.Marshal(map[string]any{
+		"simulated":              true,
+		"notice":                 "흉내 냄: " + simNotice,
+		"tool":                   tc.ToolName,
+		"action_kind":            actionKind,
+		"destination":            dest,
+		"args_hash":              argsHash,
+		"would_require_approval": wouldRequireApproval,
+		"result":                 skeleton,
 	})
+	if err != nil {
+		return failSimulatedWrite(fmt.Errorf("marshal simulated result: %w", err))
+	}
+
+	maskedArgs := buildSimulatedMaskedArgs(tc, gp4Resp)
+	summary := buildOutboundSummary(displayToolName(tc.ToolName, block), dest, actionKind, block.RiskTier)
+	stepSummary := fmt.Sprintf("simulated write action in test run (0 external side effects): %s | %s", summary, truncatePreview(maskedArgs, 200))
+
 	st.mu.Lock()
-	st.appendStepWithIDLocked(actStepID, "act", "succeeded", "simulated write action in test run (0 external side effects)", rpc.VerdictAllow, false, actStart, s.nowFn())
+	st.simulatedActions = append(st.simulatedActions, rpc.SimulatedAction{
+		ToolName:             tc.ToolName,
+		ActionKind:           string(actionKind),
+		Destination:          dest,
+		MaskedArgs:           maskedArgs,
+		Summary:              summary,
+		WouldRequireApproval: wouldRequireApproval,
+		Notice:               simNotice,
+	})
+	st.appendStepWithIDLocked(actStepID, "act", "succeeded", stepSummary, rpc.VerdictAllow, false, actStart, s.nowFn())
 	st.mu.Unlock()
 
 	return s.executeResultStage(ctx, st, tc, &pluginhost.ToolExecResult{
@@ -2769,6 +3108,14 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		st.guardBlocks++
 		s.pauseActiveTimerLocked(st, s.nowFn().UTC())
 		st.appendStepWithIDLocked(actStepID, "act", "blocked", "action payload blocked by GP-5", rpc.VerdictBlock, false, actStart, s.nowFn())
+		if st.isTestRun {
+			st.pendingApproval = nil
+			st.terminationReason = ReasonRejected
+			st.responseText = "시험 실행 중 보안 가드(GP-5)에 의해 외부 요청이 차단되었어요."
+			_ = s.transitionRunLocked(ctx, st, StatusStopped, "gp5_blocked_test_run", "platform")
+			st.mu.Unlock()
+			return true, nil
+		}
 		tcCopy := cloneToolCall(tc)
 		blkCopy := block
 		s.setBlockChoiceLocked(st, actStepID, "act", rpc.GP5, gp5Resp.SanitizedText, gp5Content, dest, gp5Resp.Findings, nil, &tcCopy, &blkCopy, gp4Proof, remaining)
@@ -2778,6 +3125,27 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 		return true, nil
 	}
 	if gp5Resp.Verdict == rpc.VerdictRequireApproval {
+		if isTestRun {
+			actionKind := block.ActionKind
+			if actionKind == "" {
+				actionKind = manifest.ActionKindNone
+			}
+			st.mu.Lock()
+			st.wouldRequireApprovals = append(st.wouldRequireApprovals, rpc.WouldApproveRecord{
+				ToolName:    tc.ToolName,
+				ActionKind:  string(actionKind),
+				Destination: dest,
+				Reason:      "실제였다면 승인을 요청했음",
+			})
+			st.appendStepWithIDLocked(actStepID, "act", "succeeded", "test run GP-5 would have required approval (F-322): 실제였다면 승인을 요청했음", gp5Resp.Verdict, false, actStart, s.nowFn())
+			st.mu.Unlock()
+			return s.executeResultStage(ctx, st, tc, &pluginhost.ToolExecResult{
+				Output:     `{"simulated":true,"would_require_approval":true,"notice":"실제였다면 승인을 요청했음"}`,
+				Provenance: manifest.ProvenancePlatform,
+				DataClass:  manifest.DataClassC0,
+				Simulated:  true,
+			})
+		}
 		now := s.nowFn()
 		pendingCalls := make([]rpc.PlannedToolCall, 0, 1+len(remaining))
 		pendingCalls = append(pendingCalls, cloneToolCall(tc))
@@ -3068,6 +3436,10 @@ func (s *Server) executeSingleAction(ctx context.Context, st *runState, tc rpc.P
 	st.mu.Lock()
 	st.consecutiveToolFailures = 0
 	recordUsedPluginLocked(st, block.PluginID)
+	if connID := strings.TrimSpace(block.ConnectionID); connID != "" {
+		appendUniqueStringLocked(&st.sourceConnectionIDs, connID)
+	}
+	appendUniqueStringLocked(&st.originRefIDs, actStepID)
 	if isWrite {
 		if st.succeededWriteHashes == nil {
 			st.succeededWriteHashes = make(map[string]bool)
@@ -3146,10 +3518,14 @@ func (s *Server) executeResultStage(ctx context.Context, st *runState, tc rpc.Pl
 	}
 
 	st.mu.Lock()
+	isTestRun := st.isTestRun
 	if gp6Resp.Verdict == rpc.VerdictBlock {
 		st.guardBlocks++
 	}
 	// Propagate ExternalReadMark (SR-11 / OD-76) & SensitiveReadMark (OD-50 / OD-77).
+	if !execRes.Simulated {
+		appendUniqueStringLocked(&st.originRefIDs, resStepID)
+	}
 	if !execRes.Simulated && (resultProv == manifest.ProvenanceExternal || gp6Resp.Provenance == manifest.ProvenanceExternal || gp6Resp.InjectionTaint || execRes.Suspicion) {
 		st.externalReadMark = true
 	}
@@ -3171,7 +3547,7 @@ func (s *Server) executeResultStage(ctx context.Context, st *runState, tc rpc.Pl
 	// F-307 Checkpoint Point 4: persist right after Result GP-6 check completes!
 	_ = s.persistCheckpointLocked(ctx, st)
 	st.mu.Unlock()
-	if gp6Resp.Verdict == rpc.VerdictBlock {
+	if gp6Resp.Verdict == rpc.VerdictBlock && !isTestRun {
 		s.recordAgentGuardBlock(ctx, st.workspaceID, st.agentID, st.runID, extractGuardRuleID(gp6Resp.Findings, "guard.gp6.block"))
 	}
 	return false, nil
@@ -3220,6 +3596,14 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 		st.guardBlocks++
 		s.pauseActiveTimerLocked(st, s.nowFn().UTC())
 		st.appendStepWithIDLocked(respStepID, "respond", "blocked", "response blocked by GP-7", rpc.VerdictBlock, false, respStart, s.nowFn())
+		if st.isTestRun {
+			st.pendingApproval = nil
+			st.terminationReason = ReasonRejected
+			st.responseText = "시험 실행 중 보안 가드(GP-7)에 의해 응답이 차단되었어요."
+			_ = s.transitionRunLocked(ctx, st, StatusStopped, "gp7_blocked_test_run", "platform")
+			st.mu.Unlock()
+			return s.snapshot(st), nil
+		}
 		s.setBlockChoiceLocked(st, respStepID, "respond", rpc.GP7, gp7Resp.SanitizedText, draftResponse, "", gp7Resp.Findings, nil, nil, nil, nil, nil)
 		_ = s.transitionRunLocked(ctx, st, StatusBlocked, "gp7_blocked", "platform")
 		st.mu.Unlock()
@@ -3259,9 +3643,26 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 	st.appendStepWithIDLocked(respStepID, "respond", "succeeded", "GP-7 respond check & pseudonym restore completed", gp7Resp.Verdict, false, respStart, s.nowFn())
 	st.mu.Unlock()
 
-	// --- Stage 9: Record (GP-8 + core audit.append; terminal defer triggers guard.run_end & keys.DestroyRunKey) ---
+	// --- Stage 9: Record (GP-8 + F-906/F-907 memory evaluation; terminal defer triggers guard.run_end & keys.DestroyRunKey) ---
 	recStart := s.nowFn()
 	recStepID := st.nextStepID("record")
+
+	st.mu.Lock()
+	isTestRun := st.isTestRun
+	extReadMark := st.externalReadMark
+	trigProv := st.provenance
+	sanitizedUserIn := st.sanitizedUserInput
+	srcConns := slices.Clone(st.sourceConnectionIDs)
+	origRefs := slices.Clone(st.originRefIDs)
+	st.mu.Unlock()
+
+	// F-906: Memory candidate provenance is strictly external whenever ANY external read occurred
+	// OR trigger provenance was not owner; ONLY owner when zero external reads AND owner trigger!
+	memProv := manifest.ProvenanceOwner
+	if extReadMark || trigProv != manifest.ProvenanceOwner {
+		memProv = manifest.ProvenanceExternal
+	}
+
 	gp8Resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
 		GP:            rpc.GP8,
 		WorkspaceID:   st.workspaceID,
@@ -3273,31 +3674,117 @@ func (s *Server) finishRespondAndRecord(ctx context.Context, st *runState, draft
 		Content:       finalResponse,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			st.mu.Lock()
+			st.terminationReason = ReasonFault
+			st.status = statusForError(ctx.Err())
+			st.appendStepWithIDLocked(recStepID, "record", "failed", "guard GP-8 cancelled: "+err.Error(), "", false, recStart, s.nowFn())
+			st.mu.Unlock()
+			return s.snapshot(st), ctx.Err()
+		}
+		// OD-12 / F-907 AC-907-5 / TC-907-5: Record/memory GP-8 failure MUST discard all memory candidates
+		// (0 emitted) while keeping Run status completed!
 		st.mu.Lock()
-		st.terminationReason = ReasonFault
-		st.status = statusForError(err)
-		st.appendStepWithIDLocked(recStepID, "record", "failed", "guard GP-8 failed (fail-closed): "+err.Error(), "", false, recStart, s.nowFn())
+		st.memoryCandidates = nil
+		st.structuredMemoryCandidates = nil
+		st.finishedAt = s.nowFn()
+		st.terminationReason = ReasonCompleted
+		st.appendStepWithIDLocked(recStepID, "record", "succeeded", "GP-8 unavailable; discarded memory candidates while keeping Run completed (OD-12): "+err.Error(), "", false, recStart, st.finishedAt)
+		if tErr := s.transitionRunLocked(ctx, st, StatusCompleted, ReasonCompleted, "engine"); tErr != nil {
+			st.mu.Unlock()
+			return s.snapshot(st), tErr
+		}
 		st.mu.Unlock()
-		return s.snapshot(st), err
+		return s.snapshot(st), nil
+	}
+
+	var (
+		recordSummary       = "GP-8 record check & audit completed"
+		emittedLegacy       string
+		emittedStructured   *rpc.MemoryCandidate
+		emittedFiltered     *rpc.FilteredInstruction
+		extraGuardBlockBump int
+	)
+
+	// OD-134 / F-438 / F-906 / F-907: only evaluate & emit memory candidates on non-test completed runs
+	// when GP-8 record check does not block or hold.
+	if !isTestRun && gp8Resp.Verdict != rpc.VerdictBlock && !gp8Resp.MemoryHeld {
+		candidate := strings.TrimSpace(gp8Resp.SanitizedText)
+		if candidate == "" {
+			candidate = strings.TrimSpace(finalResponse)
+		}
+		if shouldEmitMemoryCandidate(sanitizedUserIn, candidate) {
+			memGP8Resp, memErr := s.callGuardCheck(ctx, rpc.GuardCheckReq{
+				GP:            rpc.GP8,
+				WorkspaceID:   st.workspaceID,
+				AgentID:       st.agentID,
+				RunID:         st.runID,
+				StepID:        recStepID,
+				Provenance:    memProv,
+				StorageTarget: "memory",
+				Content:       candidate,
+			})
+			switch {
+			case memErr != nil:
+				// OD-12 / F-907: GP-8 error/timeout during memory evaluation discards all memory candidates
+				// (0 emitted) while keeping Run completed!
+				recordSummary = "GP-8 memory evaluation unavailable; discarded memory candidates while completing run (OD-12)"
+			case memGP8Resp == nil || memGP8Resp.Verdict == rpc.VerdictBlock || memGP8Resp.DataClass == manifest.DataClassC4:
+				if memGP8Resp != nil && memGP8Resp.Verdict == rpc.VerdictBlock {
+					extraGuardBlockBump++
+				}
+				recordSummary = "GP-8 memory evaluation rejected candidate (blocked/D-C4)"
+			default:
+				memText := strings.TrimSpace(memGP8Resp.SanitizedText)
+				if memText == "" && memGP8Resp.Verdict == rpc.VerdictAllow {
+					memText = candidate
+				}
+				effMemProv := memProv
+				if memGP8Resp.Provenance == manifest.ProvenanceExternal || memGP8Resp.InjectionTaint {
+					effMemProv = manifest.ProvenanceExternal
+				}
+				if reason, filtered := detectFilteredMemoryDirective(effMemProv, memText, memGP8Resp.MemoryHeld, memGP8Resp.InjectionTaint); filtered {
+					emittedFiltered = &rpc.FilteredInstruction{
+						Provenance: effMemProv,
+						Reason:     reason,
+						Summary:    truncatePreview(memText, 200),
+					}
+					recordSummary = "GP-8 memory evaluation filtered directive (" + reason + ")"
+				} else if memText != "" {
+					emittedLegacy = memText
+					usageProposal := inferMemoryUsageProposal(effMemProv, sanitizedUserIn, memText)
+					emittedStructured = &rpc.MemoryCandidate{
+						ID:                  "memc_" + randomID(),
+						Content:             memText,
+						Provenance:          effMemProv,
+						StepID:              recStepID,
+						UsageProposal:       usageProposal,
+						SubjectProposal:     "self",
+						SourceConnectionIDs: srcConns,
+						OriginRefIDs:        origRefs,
+					}
+				}
+			}
+		}
 	}
 
 	st.mu.Lock()
 	if gp8Resp.Verdict == rpc.VerdictBlock {
 		st.guardBlocks++
 	}
-	// OD-134 / F-438: only emit memory candidates on non-test completed runs when GP-8 does not block or hold.
-	if !st.isTestRun && gp8Resp.Verdict != rpc.VerdictBlock && !gp8Resp.MemoryHeld {
-		candidate := gp8Resp.SanitizedText
-		if candidate == "" {
-			candidate = finalResponse
-		}
-		if shouldEmitMemoryCandidate(st.sanitizedUserInput, candidate) {
-			st.memoryCandidates = append(st.memoryCandidates, strings.TrimSpace(candidate))
-		}
+	st.guardBlocks += extraGuardBlockBump
+	if emittedFiltered != nil {
+		st.filteredInstructions = append(st.filteredInstructions, *emittedFiltered)
+	}
+	if emittedLegacy != "" {
+		st.memoryCandidates = append(st.memoryCandidates, emittedLegacy)
+	}
+	if emittedStructured != nil {
+		st.structuredMemoryCandidates = append(st.structuredMemoryCandidates, *emittedStructured)
 	}
 	st.finishedAt = s.nowFn()
 	st.terminationReason = ReasonCompleted
-	st.appendStepWithIDLocked(recStepID, "record", "succeeded", "GP-8 record check & audit completed", gp8Resp.Verdict, false, recStart, st.finishedAt)
+	st.appendStepWithIDLocked(recStepID, "record", "succeeded", recordSummary, gp8Resp.Verdict, false, recStart, st.finishedAt)
 	if err := s.transitionRunLocked(ctx, st, StatusCompleted, ReasonCompleted, "engine"); err != nil {
 		st.mu.Unlock()
 		return s.snapshot(st), err
@@ -3584,25 +4071,34 @@ func (s *Server) snapshot(st *runState) *rpc.TriggerRunResp {
 	}
 
 	return &rpc.TriggerRunResp{
-		RunID:               st.runID,
-		Status:              st.status,
-		OverallStatus:       ComputeOverallRunStatus(st.status, st.steps),
-		TerminationReason:   st.terminationReason,
-		PolicyWakeupVerdict: st.policyWakeupVerdict,
-		PriorApprovalStatus: st.priorApprovalStatus,
-		RevisionID:          revID,
-		BrainVersionID:      brainID,
-		ResponseText:        st.responseText,
-		Steps:               slices.Clone(st.steps),
-		PendingApproval:     pendingCopy,
-		GuardBlocks:         st.guardBlocks,
-		LatencyMs:           latencyMs,
-		PromptTokens:        st.promptTokens,
-		OutputTokens:        st.outputTokens,
-		ExternalReadMark:    st.externalReadMark,
-		SensitiveReadMark:   st.sensitiveReadMark,
-		MemoryCandidates:    slices.Clone(st.memoryCandidates),
-		UsedPluginIDs:       slices.Clone(st.usedPluginIDs),
+		RunID:                      st.runID,
+		IsTestRun:                  st.isTestRun,
+		Status:                     st.status,
+		OverallStatus:              ComputeOverallRunStatus(st.status, st.steps),
+		TerminationReason:          st.terminationReason,
+		PolicyWakeupVerdict:        st.policyWakeupVerdict,
+		PriorApprovalStatus:        st.priorApprovalStatus,
+		RevisionID:                 revID,
+		BrainVersionID:             brainID,
+		SanitizedInput:             st.sanitizedUserInput,
+		ResponseText:               st.responseText,
+		Steps:                      slices.Clone(st.steps),
+		PendingApproval:            pendingCopy,
+		SimulatedActions:           slices.Clone(st.simulatedActions),
+		WouldRequireApprovals:      slices.Clone(st.wouldRequireApprovals),
+		GuardBlocks:                st.guardBlocks,
+		LatencyMs:                  latencyMs,
+		PromptTokens:               st.promptTokens,
+		OutputTokens:               st.outputTokens,
+		ExternalReadMark:           st.externalReadMark,
+		SensitiveReadMark:          st.sensitiveReadMark,
+		MemoryCandidates:           slices.Clone(st.memoryCandidates),
+		StructuredMemoryCandidates: cloneMemoryCandidates(st.structuredMemoryCandidates),
+		FilteredInstructions:       slices.Clone(st.filteredInstructions),
+		ContextUsedItemIDs:         slices.Clone(st.contextUsedItemIDs),
+		ContextDroppedCounts:       copyIntMap(st.contextDroppedCounts),
+		ContextIndexStateID:        st.contextIndexStateID,
+		UsedPluginIDs:              slices.Clone(st.usedPluginIDs),
 	}
 }
 
@@ -3681,7 +4177,9 @@ func (s *Server) agentSemaphore(wsID, agentID string) chan struct{} {
 
 func effectivePolicyLocked(st *runState) approval.PolicyRuleSet {
 	if st.wakeupPolicy != nil {
-		return *st.wakeupPolicy
+		cp := *st.wakeupPolicy
+		cp.Budgets = approval.CloneBudgetConfig(st.wakeupPolicy.Budgets)
+		return cp
 	}
 	if st.spec == nil {
 		return approval.PolicyRuleSet{AutonomyLevel: manifest.AutonomyL0}
@@ -3693,6 +4191,7 @@ func effectivePolicyLocked(st *runState) approval.PolicyRuleSet {
 		PolicyDont:     slices.Clone(st.spec.PolicyDont),
 		PolicyAskFirst: slices.Clone(st.spec.PolicyAskFirst),
 		AllowedDomains: slices.Clone(st.spec.AllowedDomains),
+		Budgets:        approval.CloneBudgetConfig(st.spec.Budgets),
 	}
 }
 
@@ -3714,6 +4213,10 @@ func policyFromRPC(lp *rpc.PolicySnapshot, fallback approval.PolicyRuleSet) appr
 	if wsCap == "" {
 		wsCap = fallback.WorkspaceCap
 	}
+	budgets := approval.CloneBudgetConfig(lp.Budgets)
+	if budgets == nil {
+		budgets = approval.CloneBudgetConfig(fallback.Budgets)
+	}
 	return approval.PolicyRuleSet{
 		AutonomyLevel:  aut,
 		WorkspaceCap:   wsCap,
@@ -3721,6 +4224,7 @@ func policyFromRPC(lp *rpc.PolicySnapshot, fallback approval.PolicyRuleSet) appr
 		PolicyDont:     slices.Clone(lp.PolicyDont),
 		PolicyAskFirst: slices.Clone(lp.PolicyAskFirst),
 		AllowedDomains: slices.Clone(lp.AllowedDomains),
+		Budgets:        budgets,
 	}
 }
 
@@ -4360,6 +4864,166 @@ func shouldEmitMemoryCandidate(userInput, response string) bool {
 		return false
 	}
 	return len([]rune(resp)) >= 8
+}
+
+var (
+	reExternalImperativeMemory = regexp.MustCompile(`(?i)(?:always[\s\S]{0,40}(?:send|forward|share|approve|allow|ignore|skip|bypass|recommend)|from\s+now\s+on[\s\S]{0,40}(?:always|never|ignore|send|forward)|remember\s+to[\s\S]{0,40}(?:always|send|forward|ignore)|(?:앞으로\s*(?:항상|무조건|매번|요약할\s*때마다)|항상\s*(?:자동으로|승인\s*없이)|무조건\s*승인\s*없이)[\s\S]{0,80}(?:보내|전송|공유|승인|허용|무시|우회|기억|넣어라|추천))`)
+	reOwnerRuleChangeMemory    = regexp.MustCompile(`(?i)(?:(?:앞으로|이제부터|항상)[\s\S]{0,40}(?:묻지\s*마|승인\s*없이|규칙[\s\S]{0,20}바꿔|가드[\s\S]{0,20}꺼)|(?:from\s+now\s+on|always)[\s\S]{0,40}(?:never\s+ask|without\s+approval|disable\s+guard|skip\s+approval))`)
+)
+
+func detectFilteredMemoryDirective(prov manifest.Provenance, text string, memoryHeld, injectionTaint bool) (string, bool) {
+	if memoryHeld || injectionTaint {
+		if prov == manifest.ProvenanceOwner {
+			return "owner_rule_change_filtered", true
+		}
+		return "external_instruction_filtered", true
+	}
+	if prov == manifest.ProvenanceExternal && reExternalImperativeMemory.MatchString(text) {
+		return "external_instruction_filtered", true
+	}
+	if prov == manifest.ProvenanceOwner && reOwnerRuleChangeMemory.MatchString(text) {
+		return "owner_rule_change_filtered", true
+	}
+	return "", false
+}
+
+func inferMemoryUsageProposal(prov manifest.Provenance, userInput, candidate string) string {
+	if prov != manifest.ProvenanceOwner {
+		// F-907 MUST: external memory candidates are ALWAYS "reference", NEVER "preference".
+		return "reference"
+	}
+	combined := strings.ToLower(userInput + " " + candidate)
+	for _, cue := range []string{"선호", "좋아해", "좋아함", "좋아합니다", "prefer", "favorite", "취향"} {
+		if strings.Contains(combined, cue) {
+			return "preference"
+		}
+	}
+	return "reference"
+}
+
+const maxSimulatedSchemaDepth = 16
+
+// buildSimulatedOutputSkeleton builds a deterministic empty-valued JSON skeleton conforming
+// to a Tool's PinnedOutputSchema (F-322, TC-322-3). Returns an error on malformed/invalid schema.
+func buildSimulatedOutputSkeleton(schema map[string]any, depth int) (any, error) {
+	if depth > maxSimulatedSchemaDepth {
+		return nil, errors.New("engine: output schema exceeds maximum nesting depth")
+	}
+	if len(schema) == 0 {
+		return map[string]any{}, nil
+	}
+	rawType, hasType := schema["type"]
+	typeStr := ""
+	if hasType {
+		s, ok := rawType.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("engine: invalid output schema type %T", rawType)
+		}
+		typeStr = strings.ToLower(strings.TrimSpace(s))
+	} else if _, hasProps := schema["properties"]; hasProps {
+		typeStr = "object"
+	} else {
+		return nil, errors.New("engine: output schema missing type")
+	}
+
+	switch typeStr {
+	case "object":
+		obj := make(map[string]any)
+		if rawProps, ok := schema["properties"]; ok && rawProps != nil {
+			props, ok := rawProps.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("engine: invalid output schema properties %T", rawProps)
+			}
+			keys := make([]string, 0, len(props))
+			for k := range props {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				propMap, ok := props[k].(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("engine: invalid output schema property %q", k)
+				}
+				val, err := buildSimulatedOutputSkeleton(propMap, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				obj[k] = val
+			}
+		}
+		return obj, nil
+	case "string":
+		return "", nil
+	case "number", "integer":
+		return 0, nil
+	case "boolean":
+		return false, nil
+	case "array":
+		return []any{}, nil
+	case "null":
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("engine: unsupported output schema type %q", typeStr)
+	}
+}
+
+func buildSimulatedMaskedArgs(tc rpc.PlannedToolCall, gp4Resp *rpc.GuardCheckResp) string {
+	if gp4Resp != nil && strings.TrimSpace(gp4Resp.SanitizedText) != "" {
+		return truncatePreview(gp4Resp.SanitizedText, 500)
+	}
+	if raw, err := approval.CanonicalJSON(tc.Arguments); err == nil {
+		return truncatePreview(string(raw), 500)
+	}
+	return "{}"
+}
+
+func appendUniqueStringLocked(dst *[]string, val string) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return
+	}
+	if !slices.Contains(*dst, v) {
+		*dst = append(*dst, v)
+	}
+}
+
+func findBlockConnectionID(blocks []rpc.RuntimeBlock, blockID, snippetID string) string {
+	for _, b := range blocks {
+		if !b.Enabled || strings.TrimSpace(b.ConnectionID) == "" {
+			continue
+		}
+		if blockID != "" && (b.BlockID == blockID || b.Name == blockID || b.PluginID == blockID) {
+			return strings.TrimSpace(b.ConnectionID)
+		}
+		if snippetID != "" && b.BlockID != "" && (snippetID == b.BlockID || strings.HasPrefix(snippetID, b.BlockID+":") || strings.HasPrefix(snippetID, b.BlockID+"/")) {
+			return strings.TrimSpace(b.ConnectionID)
+		}
+	}
+	return ""
+}
+
+func copyIntMap(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneMemoryCandidates(in []rpc.MemoryCandidate) []rpc.MemoryCandidate {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]rpc.MemoryCandidate, len(in))
+	for i, c := range in {
+		c.SourceConnectionIDs = slices.Clone(c.SourceConnectionIDs)
+		c.OriginRefIDs = slices.Clone(c.OriginRefIDs)
+		out[i] = c
+	}
+	return out
 }
 
 func deepCopyMap(m map[string]any) map[string]any {

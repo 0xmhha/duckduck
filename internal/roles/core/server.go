@@ -58,9 +58,10 @@ type Config struct {
 	AuditRegistryPath     string           // optional path to spec/registries/audit_events.json
 	SecureCookies         bool
 	DisablePreview        bool
-	RequireSetupCode      bool             // F-824 D-79 1-time 0600 setup_code.txt gate (enabled in cmd/duckduck)
-	MailChannelConfigured bool             // F-801 OD-107 gate: open signup ONLY allowed when mail channel exists
-	Logger                *obs.Logger
+	RequireSetupCode       bool             // F-824 D-79 1-time 0600 setup_code.txt gate (enabled in cmd/duckduck)
+	MailChannelConfigured  bool             // F-801 OD-107 gate: open signup ONLY allowed when mail channel exists
+	DisableUserGuardBlocks bool             // F-124 OD-112 first-release mode hiding/rejecting custom guard blocks
+	Logger                 *obs.Logger
 	Clock                 func() time.Time
 	WatchFetcher          WatchFetcherFunc // optional test hook for F-304 Condition-Watch read-only poll
 	RateLimitPerMin       int              // optional override (default 240/min)
@@ -81,9 +82,10 @@ type Server struct {
 	watchFetcher   WatchFetcherFunc
 	secureCookies         bool
 	previewMode           bool
-	requireSetupCode      bool
-	mailChannelConfigured bool
-	staticDir             string
+	requireSetupCode       bool
+	mailChannelConfigured  bool
+	disableUserGuardBlocks bool
+	staticDir              string
 
 	setupCodePath      string
 	setupCodeHash      string
@@ -121,9 +123,17 @@ type Server struct {
 	triggers       map[string]*AgentTrigger
 	triggerSecrets map[string]string // triggerID -> local HMAC secret (standalone tests when egressClient == nil)
 	settingsByAcct map[string]UserSettings
-	chatHistory         map[string][]ChatMessageRecord       // wsID:agentID -> messages
-	compareBatches      map[string]*storedCompareBatch       // batchID -> batch
-	relaxApprovals      map[string]*RelaxApprovalRequest     // id -> F-821 D-39 72h relax approval
+	chatHistory            map[string][]ChatMessageRecord       // wsID:agentID -> messages
+	compareBatches         map[string]*storedCompareBatch       // batchID -> batch
+	workingCopies          map[string]*AssemblyWorkingCopy      // wsID:agentID:editorID -> F-140 D-28 draft
+	workspaceTemplates     map[string]*WorkspaceTemplate        // tplID -> F-110 workspace templates
+	forgetCards            map[string]*ForgetCard               // cardID -> F-913 2-step forget cards
+	brainSaveIdem          map[string]int                       // wsID:agentID:requestID -> versionNumber (F-222 AC-222-5)
+	approvalExpiringWarned map[string]bool                      // approvalID -> F-710 single pre-expiry warning
+	slotTableEdition       manifest.SlotTableEdition            // F-120 active Slot-Kind table (D-33)
+	slotTableUnavailable   bool                                 // F-120 fail-closed test hook
+	guardRulesUnavailable  bool                                 // F-124 fail-closed test hook
+	relaxApprovals         map[string]*RelaxApprovalRequest     // id -> F-215/F-821 D-39 72h relax approval
 	deletionCompletions []DeletionCompletionRecord           // D-83 immutable workspace deletion receipts
 	localGuardEvs       map[string][]GuardEventDTO           // wsID -> fallback guard events
 	intakeRecords     []IntakeRecord                 // D-44 trigger intake log (F-305)
@@ -254,9 +264,10 @@ func NewServer(cfg Config) (*Server, error) {
 		watchFetcher:   cfg.WatchFetcher,
 		secureCookies:         cfg.SecureCookies,
 		previewMode:           !cfg.DisablePreview,
-		requireSetupCode:      cfg.RequireSetupCode,
-		mailChannelConfigured: cfg.MailChannelConfigured,
-		staticDir:             cfg.StaticDir,
+		requireSetupCode:       cfg.RequireSetupCode,
+		mailChannelConfigured:  cfg.MailChannelConfigured,
+		disableUserGuardBlocks: cfg.DisableUserGuardBlocks,
+		staticDir:              cfg.StaticDir,
 		oauthStates:           make(map[string]*pendingOAuthState),
 		inviteRateHits:        make(map[string][]time.Time),
 		denyBurstHits:         make(map[string][]time.Time),
@@ -279,9 +290,15 @@ func NewServer(cfg Config) (*Server, error) {
 		triggers:       make(map[string]*AgentTrigger),
 		triggerSecrets: make(map[string]string),
 		settingsByAcct: make(map[string]UserSettings),
-		chatHistory:       make(map[string][]ChatMessageRecord),
-		compareBatches:    make(map[string]*storedCompareBatch),
-		relaxApprovals:    make(map[string]*RelaxApprovalRequest),
+		chatHistory:            make(map[string][]ChatMessageRecord),
+		compareBatches:         make(map[string]*storedCompareBatch),
+		workingCopies:          make(map[string]*AssemblyWorkingCopy),
+		workspaceTemplates:     make(map[string]*WorkspaceTemplate),
+		forgetCards:            make(map[string]*ForgetCard),
+		brainSaveIdem:          make(map[string]int),
+		approvalExpiringWarned: make(map[string]bool),
+		slotTableEdition:       manifest.DefaultSlotTableEdition(),
+		relaxApprovals:         make(map[string]*RelaxApprovalRequest),
 		localGuardEvs:     make(map[string][]GuardEventDTO),
 		processedWebhooks: make(map[string]map[string]time.Time),
 		firedScheduleKeys: make(map[string]time.Time),
@@ -296,6 +313,12 @@ func NewServer(cfg Config) (*Server, error) {
 		rateLimit:         rateLimit,
 	}
 
+	if s.guardClient != nil {
+		// F-701: Wire GP-7 checker into NotificationRouter so EVERY notification passes guard before delivery.
+		s.notifyRouter.SetGP7Checker(func(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error) {
+			return s.callGuardCheck(ctx, req)
+		})
+	}
 	var guardHook marketplace.GuardCheckFunc
 	if s.guardClient != nil {
 		guardHook = func(ctx context.Context, wsID, text string) (*rpc.GuardCheckResp, error) {
@@ -386,6 +409,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.startConditionWatchLoop(bgCtx, 15*time.Second)
 	s.startRevocationRefreshLoop(bgCtx, 60*time.Second)
 	s.startRetentionSweepLoop(bgCtx, time.Hour)
+	s.startApprovalAndConnectionSweepLoop(bgCtx, 30*time.Second)
 
 	s.handler = s.buildPublicHandler()
 	s.internalHandler = s.buildInternalHandler()
@@ -955,6 +979,218 @@ func (s *Server) callEngineUnpause(ctx context.Context, wsID, agentID string) (*
 		return nil, err
 	}
 	return &resp, nil
+}
+
+func (s *Server) callEnginePurgeAgent(ctx context.Context, wsID, agentID string) (*rpc.AgentPurgeResp, error) {
+	if s.engineClient == nil {
+		return nil, nil
+	}
+	var resp rpc.AgentPurgeResp
+	if err := s.engineClient.PostJSON(ctx, "/engine/v1/agent/purge", "agent.purge", rpc.AgentPurgeReq{
+		WorkspaceID: wsID,
+		AgentID:     agentID,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetActiveSlotTable replaces the active F-120 Slot-Kind table edition (e.g. edition-2 upgrade tests).
+func (s *Server) SetActiveSlotTable(ed manifest.SlotTableEdition) {
+	s.mu.Lock()
+	s.slotTableEdition = ed
+	s.mu.Unlock()
+}
+
+// SetSlotTableUnavailable toggles F-120 fail-closed slot table outage simulation for tests.
+func (s *Server) SetSlotTableUnavailable(down bool) {
+	s.mu.Lock()
+	s.slotTableUnavailable = down
+	s.mu.Unlock()
+}
+
+// SetGuardRulesUnavailable toggles F-124 fail-closed guard rules outage simulation for tests.
+func (s *Server) SetGuardRulesUnavailable(down bool) {
+	s.mu.Lock()
+	s.guardRulesUnavailable = down
+	s.mu.Unlock()
+}
+
+// AddWorkspaceTemplate registers a workspace-scoped custom template (F-110).
+func (s *Server) AddWorkspaceTemplate(tpl *WorkspaceTemplate) {
+	if tpl == nil {
+		return
+	}
+	s.mu.Lock()
+	if tpl.ID == "" {
+		tpl.ID = newCoreID("tpl")
+	}
+	s.workspaceTemplates[tpl.ID] = tpl
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+}
+
+func (s *Server) startApprovalAndConnectionSweepLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				now := s.clock().UTC()
+				s.EvaluateApprovalExpirations(now)
+				s.SweepExpiredConnections(ctx, now)
+			}
+		}
+	}()
+}
+
+// EvaluateApprovalExpirations emits single pre-expiry warnings (F-710 approval_expiring) and marks
+// expired pending approvals with approval_expired_not_done notifications.
+func (s *Server) EvaluateApprovalExpirations(now time.Time) (warned, expired int) {
+	type pendingItem struct {
+		appr    Approval
+		ownerID string
+		wsID    string
+	}
+	var items []pendingItem
+	s.mu.Lock()
+	for _, a := range s.approvals {
+		if a == nil || a.Status != "pending" || a.ExpiresAt == "" {
+			continue
+		}
+		expAt, err := time.Parse(time.RFC3339, a.ExpiresAt)
+		if err != nil {
+			continue
+		}
+		createdAt, _ := time.Parse(time.RFC3339, a.CreatedAt)
+		if createdAt.IsZero() {
+			createdAt = expAt.Add(-time.Hour)
+		}
+		ownerID := ""
+		if ws := s.workspaces[a.WorkspaceID]; ws != nil {
+			ownerID = ws.OwnerID
+		}
+		if !now.Before(expAt) {
+			a.Status = "expired"
+			a.DecidedAt = now.UTC().Format(time.RFC3339)
+			cp := *a
+			items = append(items, pendingItem{appr: cp, ownerID: ownerID, wsID: a.WorkspaceID})
+			expired++
+			continue
+		}
+		ttl := expAt.Sub(createdAt)
+		warnWin := 10 * time.Minute
+		if pct := ttl / 5; pct > 0 && pct < warnWin {
+			warnWin = pct
+		}
+		if expAt.Sub(now) <= warnWin && !s.approvalExpiringWarned[a.ID] {
+			s.approvalExpiringWarned[a.ID] = true
+			cp := *a
+			items = append(items, pendingItem{appr: cp, ownerID: ownerID, wsID: a.WorkspaceID})
+			warned++
+		}
+	}
+	if expired > 0 {
+		_ = s.saveSnapshotLocked()
+	}
+	s.mu.Unlock()
+
+	for _, it := range items {
+		settings := s.getUserSettings(it.ownerID)
+		if it.appr.Status == "expired" {
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID: it.wsID,
+				AccountID:   it.ownerID,
+				AgentID:     it.appr.AgentID,
+				AgentName:   it.appr.AgentName,
+				EventKind:   "approval_expired_not_done",
+				Title:       "승인 기한이 지나 실행하지 않았어요",
+				Body:        fmt.Sprintf("%s의 '%s' 요청이 승인 기한을 넘겨 취소되었어요.", it.appr.AgentName, it.appr.ActionName),
+				RunID:       it.appr.RunID,
+				ApprovalID:  it.appr.ID,
+				TargetRef:   it.appr.ID,
+				Settings:    settings,
+			})
+		} else {
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID: it.wsID,
+				AccountID:   it.ownerID,
+				AgentID:     it.appr.AgentID,
+				AgentName:   it.appr.AgentName,
+				EventKind:   "approval_expiring",
+				Title:       "승인 기한이 얼마 남지 않았어요",
+				Body:        fmt.Sprintf("%s의 '%s' 승인 요청이 곧 만료돼요.", it.appr.AgentName, it.appr.ActionName),
+				RunID:       it.appr.RunID,
+				ApprovalID:  it.appr.ID,
+				TargetRef:   it.appr.ID,
+				Settings:    settings,
+			})
+		}
+	}
+	return warned, expired
+}
+
+// SweepExpiredConnections transitions connected external connections past TokenExpiresAt to
+// reconnect_required, appends connection_expired audit, and routes reconnect_required notification (F-710/F-813).
+func (s *Server) SweepExpiredConnections(ctx context.Context, now time.Time) int {
+	type expConn struct {
+		conn    Connection
+		ownerID string
+	}
+	var expired []expConn
+	s.mu.Lock()
+	for _, c := range s.connections {
+		if c == nil || c.Status != "connected" || c.TokenExpiresAt == "" {
+			continue
+		}
+		expAt, err := time.Parse(time.RFC3339, c.TokenExpiresAt)
+		if err != nil {
+			continue
+		}
+		if !now.Before(expAt) {
+			c.Status = "reconnect_required"
+			c.UpdatedAt = now.UTC().Format(time.RFC3339)
+			ownerID := c.CreatedBy
+			if ownerID == "" {
+				if ws := s.workspaces[c.WorkspaceID]; ws != nil {
+					ownerID = ws.OwnerID
+				}
+			}
+			expired = append(expired, expConn{conn: *c, ownerID: ownerID})
+		}
+	}
+	if len(expired) > 0 {
+		_ = s.saveSnapshotLocked()
+	}
+	s.mu.Unlock()
+
+	for _, ec := range expired {
+		_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
+			EventKind:   "connection_expired",
+			WorkspaceID: ec.conn.WorkspaceID,
+			ActorKind:   "system",
+			TargetRefs:  []string{"connection:" + ec.conn.ID},
+			Result:      "ok",
+		})
+		settings := s.getUserSettings(ec.ownerID)
+		s.notifyRouter.Route(NotifyInput{
+			Ctx:         ctx,
+			WorkspaceID: ec.conn.WorkspaceID,
+			AccountID:   ec.ownerID,
+			EventKind:   "reconnect_required",
+			Title:       "다시 연결이 필요해요",
+			Body:        fmt.Sprintf("%s 연결 토큰이 만료되어 다시 연결이 필요해요.", ec.conn.ServiceName),
+			TargetRef:   ec.conn.ID,
+			Settings:    settings,
+		})
+	}
+	return len(expired)
 }
 
 func (s *Server) callEngineInvalidatePlugin(ctx context.Context, pluginID string) (*rpc.PluginInvalidateResp, error) {

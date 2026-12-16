@@ -297,7 +297,7 @@ func (s *Server) allowAgentActionRate(wsID, agentID string, limit int, now time.
 func (s *Server) checkRunBudgets(st *runState) (string, bool) {
 	now := s.nowFn().UTC()
 	st.mu.Lock()
-	budgets := ResolveBudgets(st.spec.Budgets)
+	budgets := ResolveBudgets(effectivePolicyLocked(st).Budgets)
 	if s.maxRunActiveOverride > 0 {
 		budgets.MaxActive = s.maxRunActiveOverride
 	}
@@ -711,6 +711,21 @@ func (s *Server) recordAgentGuardBlock(ctx context.Context, wsID, agentID, runID
 	if wsID == "" || agentID == "" {
 		return 0, false
 	}
+	// F-322 / F-150: Test runs MUST NEVER increment C-16 guard-block counters,
+	// trigger auto-pause, or emit emergency_stop audit/notifications.
+	if runID != "" {
+		s.mu.RLock()
+		st := s.runs[runID]
+		s.mu.RUnlock()
+		if st != nil {
+			st.mu.Lock()
+			isTest := st.isTestRun
+			st.mu.Unlock()
+			if isTest {
+				return 0, false
+			}
+		}
+	}
 	now := s.nowFn().UTC()
 	cutoff := now.Add(-GuardBlockPauseWindow)
 	key := pauseKey(wsID, agentID)
@@ -1022,12 +1037,20 @@ func (s *Server) notifyCoreRunEvent(st *runState, eventKind, title, body string,
 	if s.core == nil || st == nil {
 		return
 	}
+	// F-322 / F-150: Test runs emit ZERO Core notifications and NEVER auto-pause agents.
+	st.mu.Lock()
+	isTest := st.isTestRun
+	st.mu.Unlock()
+	if isTest {
+		return
+	}
 	snap := s.snapshot(st)
 	notifyCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = s.core.PostJSON(notifyCtx, "/internal/v1/run/update", "run.update", rpc.RunUpdateNotifyReq{
 		WorkspaceID:       st.workspaceID,
 		AgentID:           st.agentID,
+		IsTestRun:         snap.IsTestRun,
 		Run:               snap,
 		EventKind:         eventKind,
 		NotificationTitle: title,
@@ -1055,6 +1078,13 @@ func (s *Server) notifyCoreAgentEvent(wsID, agentID, runID, eventKind, title, bo
 	s.mu.RUnlock()
 	var snap *rpc.TriggerRunResp
 	if st != nil {
+		st.mu.Lock()
+		isTest := st.isTestRun
+		st.mu.Unlock()
+		if isTest {
+			// F-322 / F-150: Test runs emit ZERO Core notifications and NEVER auto-pause agents.
+			return
+		}
 		snap = s.snapshot(st)
 	} else {
 		snap = &rpc.TriggerRunResp{RunID: runID, Status: StatusStopped}
@@ -1064,6 +1094,7 @@ func (s *Server) notifyCoreAgentEvent(wsID, agentID, runID, eventKind, title, bo
 	_ = s.core.PostJSON(notifyCtx, "/internal/v1/run/update", "run.update", rpc.RunUpdateNotifyReq{
 		WorkspaceID:       wsID,
 		AgentID:           agentID,
+		IsTestRun:         snap.IsTestRun,
 		Run:               snap,
 		EventKind:         eventKind,
 		NotificationTitle: title,

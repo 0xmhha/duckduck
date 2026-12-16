@@ -870,3 +870,65 @@ func TestSnapshotRoundTripAllNewAuthEntities(t *testing.T) {
 		t.Fatalf("admin profile did not survive snapshot reload: %+v", own)
 	}
 }
+
+func TestIsSessionActiveF702(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 6, 8, 9, 0, 0, 0, time.UTC))
+	svc, err := auth.NewService(auth.Config{
+		AccessTTL: 15 * time.Minute,
+		Clock:     clk.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acct1, err := svc.CreateAccount("f702-a@duckduck.local", "F702Pass!2026", "Alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct2, err := svc.CreateAccount("f702-b@duckduck.local", "F702Pass!2026", "Bob", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, sess1, err := svc.SignIn("f702-a@duckduck.local", "F702Pass!2026", "Laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sess2, err := svc.SignIn("f702-a@duckduck.local", "F702Pass!2026", "Phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Active session belonging to acct1 -> true.
+	if !svc.IsSessionActive(acct1.ID, sess1.SessionID) {
+		t.Fatal("expected active session to return true")
+	}
+	// Empty / unknown / mismatched accountID -> false.
+	if svc.IsSessionActive("", sess1.SessionID) {
+		t.Fatal("expected empty accountID to return false")
+	}
+	if svc.IsSessionActive(acct1.ID, "") {
+		t.Fatal("expected empty sessionID to return false")
+	}
+	if svc.IsSessionActive(acct1.ID, "nonexistent-session") {
+		t.Fatal("expected unknown sessionID to return false")
+	}
+	if svc.IsSessionActive(acct2.ID, sess1.SessionID) {
+		t.Fatal("expected cross-account session check to return false")
+	}
+
+	// Revoking sess1 immediately flips IsSessionActive to false while sess2 remains active.
+	svc.RevokeSession(sess1.SessionID)
+	if svc.IsSessionActive(acct1.ID, sess1.SessionID) {
+		t.Fatal("expected revoked session to return false")
+	}
+	if !svc.IsSessionActive(acct1.ID, sess2.SessionID) {
+		t.Fatal("expected unrevoked sibling session to remain active")
+	}
+
+	// Advancing clock to exact ExpiresAt flips IsSessionActive to false.
+	clk.Advance(15 * time.Minute)
+	if svc.IsSessionActive(acct1.ID, sess2.SessionID) {
+		t.Fatal("expected expired session at exact ExpiresAt to return false")
+	}
+}

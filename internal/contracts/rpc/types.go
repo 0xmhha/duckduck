@@ -321,6 +321,7 @@ type GuardCheckResp struct {
 	RequireOnceOnly       bool                `json:"require_once_only,omitempty"`
 	MaskedPreview         string              `json:"masked_preview,omitempty"`
 	Findings              []GuardFinding      `json:"findings"`
+	ExecutedChain         []string            `json:"executed_chain,omitempty"` // F-124 exact platform/user guard execution order
 	Proof                 *VerdictProof       `json:"proof,omitempty"`
 	LatencyMicros         int64               `json:"latency_micros"`
 }
@@ -372,11 +373,16 @@ type GuardEventsResp struct {
 // --- Egress RPC (CP-09 / CP-26, ADR-006 / ADR-014) ---
 
 type ChatMessage struct {
-	Role       string            `json:"role"` // system, user, assistant, tool
-	Content    string            `json:"content"`
-	ToolCallID string            `json:"tool_call_id,omitempty"`
-	ToolName   string            `json:"tool_name,omitempty"`
-	ToolCalls  []PlannedToolCall `json:"tool_calls,omitempty"`
+	ID                 string              `json:"id,omitempty"`
+	Role               string              `json:"role"` // system, user, assistant, tool
+	Content            string              `json:"content"`
+	Provenance         manifest.Provenance `json:"provenance,omitempty"`
+	DataClass          manifest.DataClass  `json:"data_class,omitempty"`
+	ExcludeFromContext bool                `json:"exclude_from_context,omitempty"`
+	ExpiredAttachment  bool                `json:"expired_attachment,omitempty"`
+	ToolCallID         string              `json:"tool_call_id,omitempty"`
+	ToolName           string              `json:"tool_name,omitempty"`
+	ToolCalls          []PlannedToolCall   `json:"tool_calls,omitempty"`
 }
 
 type ToolDef struct {
@@ -799,12 +805,14 @@ type AgentRuntimeSpec struct {
 	AutonomyLevel           manifest.AutonomyLevel `json:"autonomy_level"`
 	WorkspaceCap            manifest.AutonomyLevel `json:"workspace_cap"`
 	Persona                 string                 `json:"persona"`
+	UnparsedChunks          []string               `json:"unparsed_chunks,omitempty"` // F-203 broken/extra text-mode sections isolated to Layer 6
 	Skills                  []string               `json:"skills"`
 	PolicyDo                []string               `json:"policy_do"`
 	PolicyDont              []string               `json:"policy_dont"`
 	PolicyAskFirst          []string               `json:"policy_ask_first"`
 	AllowedDomains          []string               `json:"allowed_domains"`
 	Budgets                 *RunBudgetConfig       `json:"budgets,omitempty"`
+	ModelMaxInputTokens     int                    `json:"model_max_input_tokens,omitempty"` // F-911 context budget base (40% cap)
 	ApprovalWaitTimeoutSecs int                    `json:"approval_wait_timeout_secs,omitempty"` // F-104/F-314 (default 3600s, 300..86400)
 	TriggerWaitTimeoutSecs  int                    `json:"trigger_wait_timeout_secs,omitempty"`  // F-314 shorter-only trigger deadline
 	ChannelKind             string                 `json:"channel_kind,omitempty"`               // F-437 default in_app
@@ -813,6 +821,10 @@ type AgentRuntimeSpec struct {
 	Blocks                  []RuntimeBlock         `json:"blocks"`
 	KnowledgeSnippets       []ContextSnippet       `json:"knowledge_snippets,omitempty"`
 	MemorySnippets          []ContextSnippet       `json:"memory_snippets,omitempty"`
+	PriorSummary            *ContextSnippet        `json:"prior_summary,omitempty"` // F-911 E-107 prior conversation summary
+	KnowledgeIndexStateID   string                 `json:"knowledge_index_state_id,omitempty"`
+	KnowledgeSearchFailed   bool                   `json:"knowledge_search_failed,omitempty"`
+	ChatHistoryLoadFailed   bool                   `json:"chat_history_load_failed,omitempty"` // F-911/OD-141
 	ChatHistory             []ChatMessage          `json:"chat_history,omitempty"`
 }
 
@@ -869,11 +881,17 @@ type RuntimeBlock struct {
 }
 
 type ContextSnippet struct {
-	ID         string              `json:"id"`
-	Source     string              `json:"source"` // knowledge | memory
-	Text       string              `json:"text"`
-	Provenance manifest.Provenance `json:"provenance"`
-	DataClass  manifest.DataClass  `json:"data_class"`
+	ID           string              `json:"id"`
+	Source       string              `json:"source"` // knowledge | memory | chat | summary
+	Text         string              `json:"text"`
+	Provenance   manifest.Provenance `json:"provenance"`
+	DataClass    manifest.DataClass  `json:"data_class"`
+	Usage        string              `json:"usage,omitempty"`         // preference | reference (F-907/F-911)
+	Subject      string              `json:"subject,omitempty"`       // self | third_party (F-914)
+	SubjectLabel string              `json:"subject_label,omitempty"` // F-914 person label
+	Score        float64             `json:"score,omitempty"`         // F-904/F-911 relevance score
+	BlockID      string              `json:"block_id,omitempty"`      // F-911 slot priority tie-break
+	Suspicion    bool                `json:"suspicion,omitempty"`     // F-901/F-907 suspicious taint flag
 }
 
 type StepRecord struct {
@@ -931,29 +949,78 @@ type PolicySnapshot struct {
 	PolicyDont       []string               `json:"policy_dont,omitempty"`
 	PolicyAskFirst   []string               `json:"policy_ask_first,omitempty"`
 	AllowedDomains   []string               `json:"allowed_domains,omitempty"`
+	Budgets          *RunBudgetConfig       `json:"budgets,omitempty"` // F-215 5th structural relaxation condition
 	ReadFailed       bool                   `json:"read_failed,omitempty"`
 }
 
+// SimulatedAction captures a dry-run write or channel action suppressed during F-150/F-217/F-322 test runs.
+type SimulatedAction struct {
+	ToolName             string `json:"tool_name"`
+	ActionKind           string `json:"action_kind"`
+	Destination          string `json:"destination,omitempty"`
+	MaskedArgs           string `json:"masked_args,omitempty"`
+	Summary              string `json:"summary"`
+	WouldRequireApproval bool   `json:"would_require_approval,omitempty"`
+	Notice               string `json:"notice,omitempty"`
+}
+
+// WouldApproveRecord notes an action that would have paused for user approval in a production Run (F-322).
+type WouldApproveRecord struct {
+	ToolName    string `json:"tool_name"`
+	ActionKind  string `json:"action_kind"`
+	Destination string `json:"destination,omitempty"`
+	Reason      string `json:"reason"`
+}
+
+// MemoryCandidate carries provenance-tagged Stage 9 Record memory candidates (F-906/F-907).
+type MemoryCandidate struct {
+	ID                  string              `json:"id,omitempty"`
+	Content             string              `json:"content"`
+	Provenance          manifest.Provenance `json:"provenance"`
+	StepID              string              `json:"step_id,omitempty"`
+	UsageProposal       string              `json:"usage_proposal,omitempty"`   // reference | preference
+	SubjectProposal     string              `json:"subject_proposal,omitempty"` // self | third_party
+	SubjectLabel        string              `json:"subject_label,omitempty"`
+	SourceConnectionIDs []string            `json:"source_connection_ids,omitempty"`
+	OriginRefIDs        []string            `json:"origin_ref_ids,omitempty"`
+}
+
+// FilteredInstruction records an imperative or rule-changing directive withheld during Stage 9 Record (F-907).
+type FilteredInstruction struct {
+	Provenance manifest.Provenance `json:"provenance"`
+	Reason     string              `json:"reason"`
+	Summary    string              `json:"summary"`
+}
+
 type TriggerRunResp struct {
-	RunID               string           `json:"run_id"`
-	Status              string           `json:"status"`
-	OverallStatus       string           `json:"overall_status,omitempty"`
-	TerminationReason   string           `json:"termination_reason,omitempty"`
-	PolicyWakeupVerdict string           `json:"policy_wakeup_verdict,omitempty"`
-	PriorApprovalStatus string           `json:"prior_approval_status,omitempty"`
-	RevisionID          string           `json:"revision_id"`
-	BrainVersionID      string           `json:"brain_version_id"`
-	ResponseText        string           `json:"response_text"`
-	Steps               []StepRecord     `json:"steps"`
-	PendingApproval     *PendingApproval `json:"pending_approval,omitempty"`
-	GuardBlocks         int              `json:"guard_blocks"`
-	LatencyMs           int64            `json:"latency_ms"`
-	PromptTokens        int              `json:"prompt_tokens"`
-	OutputTokens        int              `json:"output_tokens"`
-	ExternalReadMark    bool             `json:"external_read_mark"`
-	SensitiveReadMark   bool             `json:"sensitive_read_mark"`
-	MemoryCandidates    []string         `json:"memory_candidates,omitempty"`
-	UsedPluginIDs       []string         `json:"used_plugin_ids,omitempty"` // F-670 numeric plugin run usage tracking
+	RunID                      string                `json:"run_id"`
+	IsTestRun                  bool                  `json:"is_test_run,omitempty"`
+	Status                     string                `json:"status"`
+	OverallStatus              string                `json:"overall_status,omitempty"`
+	TerminationReason          string                `json:"termination_reason,omitempty"`
+	PolicyWakeupVerdict        string                `json:"policy_wakeup_verdict,omitempty"`
+	PriorApprovalStatus        string                `json:"prior_approval_status,omitempty"`
+	RevisionID                 string                `json:"revision_id"`
+	BrainVersionID             string                `json:"brain_version_id"`
+	SanitizedInput             string                `json:"sanitized_input,omitempty"` // F-722 GP-1 masked user input
+	ResponseText               string                `json:"response_text"`
+	Steps                      []StepRecord          `json:"steps"`
+	PendingApproval            *PendingApproval      `json:"pending_approval,omitempty"`
+	SimulatedActions           []SimulatedAction     `json:"simulated_actions,omitempty"`
+	WouldRequireApprovals      []WouldApproveRecord  `json:"would_require_approvals,omitempty"`
+	GuardBlocks                int                   `json:"guard_blocks"`
+	LatencyMs                  int64                 `json:"latency_ms"`
+	PromptTokens               int                   `json:"prompt_tokens"`
+	OutputTokens               int                   `json:"output_tokens"`
+	ExternalReadMark           bool                  `json:"external_read_mark"`
+	SensitiveReadMark          bool                  `json:"sensitive_read_mark"`
+	MemoryCandidates           []string              `json:"memory_candidates,omitempty"`
+	StructuredMemoryCandidates []MemoryCandidate     `json:"structured_memory_candidates,omitempty"`
+	FilteredInstructions       []FilteredInstruction `json:"filtered_instructions,omitempty"`
+	ContextUsedItemIDs         []string              `json:"context_used_item_ids,omitempty"`
+	ContextDroppedCounts       map[string]int        `json:"context_dropped_counts,omitempty"`
+	ContextIndexStateID        string                `json:"context_index_state_id,omitempty"`
+	UsedPluginIDs              []string              `json:"used_plugin_ids,omitempty"` // F-670 numeric plugin run usage tracking
 }
 
 type ResumeRunReq struct {
@@ -972,6 +1039,7 @@ type ResumeRunReq struct {
 type RunUpdateNotifyReq struct {
 	WorkspaceID       string          `json:"workspace_id"`
 	AgentID           string          `json:"agent_id"`
+	IsTestRun         bool            `json:"is_test_run,omitempty"`
 	Run               *TriggerRunResp `json:"run"`
 	EventKind         string          `json:"event_kind,omitempty"`
 	NotificationTitle string          `json:"notification_title,omitempty"`
@@ -1241,4 +1309,15 @@ type UsageRecordResp struct {
 	Recorded     bool   `json:"recorded"`
 	Deduplicated bool   `json:"deduplicated,omitempty"`
 	ThresholdHit string `json:"threshold_hit,omitempty"`
+}
+
+// --- PR-F Agent Cascade Purge (F-103) ---
+
+type AgentPurgeReq struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+}
+
+type AgentPurgeResp struct {
+	PurgedRuns int `json:"purged_runs"`
 }

@@ -384,30 +384,78 @@ type ConnectionSpec struct {
 	UserInputSteps  []string              `json:"user_input_steps,omitempty"`
 }
 
+// ConfigFieldSpec defines a typed configurable parameter on a block (F-123).
+type ConfigFieldSpec struct {
+	Key      string   `json:"key"`
+	Label    string   `json:"label"`
+	Kind     string   `json:"kind"` // normal | free_text | connection | sensitive
+	Required bool     `json:"required,omitempty"`
+	Min      *float64 `json:"min,omitempty"`
+	Max      *float64 `json:"max,omitempty"`
+	Options  []string `json:"options,omitempty"`
+	Default  any      `json:"default,omitempty"`
+}
+
+// SlotRule defines a single row in the versioned F-120 Slot-Kind compatibility table (D-33).
+type SlotRule struct {
+	Slot                 Slot        `json:"slot"`
+	DisplayNameKo        string      `json:"display_name_ko"`
+	AllowedKinds         []BlockKind `json:"allowed_kinds"`
+	SlotMode             string      `json:"slot_mode"` // simple | advanced | platform_only
+	PriorityMeaningKo    string      `json:"priority_meaning_ko"`
+	PlatformGuardOrderKo string      `json:"platform_guard_order_ko,omitempty"`
+	PlatformOnly         bool        `json:"platform_only,omitempty"`
+}
+
+// SlotTableEdition captures a versioned F-120 Slot-Kind pairing table (E-39 / D-33).
+type SlotTableEdition struct {
+	Edition int        `json:"edition"`
+	Slots   []SlotRule `json:"slots"`
+}
+
+// DefaultSlotTableEdition returns the canonical M0 v1 F-120 Slot-Kind pairing table.
+func DefaultSlotTableEdition() SlotTableEdition {
+	return SlotTableEdition{
+		Edition: 1,
+		Slots: []SlotRule{
+			{Slot: SlotTrigger, DisplayNameKo: "언제 시작할지", AllowedKinds: []BlockKind{BlockKindTrigger}, SlotMode: "simple", PriorityMeaningKo: "여러 시작 조건이 동시에 도착했을 때 접수 순서"},
+			{Slot: SlotIntakeGuard, DisplayNameKo: "입력 검사", AllowedKinds: []BlockKind{BlockKindGuard}, SlotMode: "advanced", PriorityMeaningKo: "실행 순서 (플랫폼 기본 가드 GP-1 뒤)", PlatformGuardOrderKo: "GP-1 뒤"},
+			{Slot: SlotContext, DisplayNameKo: "참고할 것", AllowedKinds: []BlockKind{BlockKindKnowledge}, SlotMode: "simple", PriorityMeaningKo: "같은 예산 안에서 먼저 챙길 자료 순서"},
+			{Slot: SlotThink, DisplayNameKo: "생각하기", AllowedKinds: []BlockKind{BlockKindModel}, SlotMode: "simple", PriorityMeaningKo: "앞 모델이 장애일 때 대신 쓸 대체 순서"},
+			{Slot: SlotActionGuard, DisplayNameKo: "행동 검사", AllowedKinds: []BlockKind{BlockKindGuard}, SlotMode: "advanced", PriorityMeaningKo: "실행 순서 (플랫폼 기본 가드 GP-4 앞)", PlatformGuardOrderKo: "GP-4 앞"},
+			{Slot: SlotAct, DisplayNameKo: "할 일 (도구)", AllowedKinds: []BlockKind{BlockKindTool}, SlotMode: "simple", PriorityMeaningKo: "같은 기능을 가진 도구 중 우선 선택 순서"},
+			{Slot: SlotResult, DisplayNameKo: "결과 검사", AllowedKinds: []BlockKind{BlockKindGuard}, SlotMode: "advanced", PriorityMeaningKo: "실행 순서 (플랫폼 기본 가드 GP-6 뒤)", PlatformGuardOrderKo: "GP-6 뒤"},
+			{Slot: SlotRespond, DisplayNameKo: "알려주기", AllowedKinds: []BlockKind{BlockKindChannel, BlockKindGuard}, SlotMode: "simple", PriorityMeaningKo: "응답 전달 채널 우선순위 (검사 블록은 GP-7 앞)", PlatformGuardOrderKo: "GP-7 앞"},
+			{Slot: SlotRecord, DisplayNameKo: "기록", AllowedKinds: []BlockKind{}, SlotMode: "platform_only", PriorityMeaningKo: "플랫폼 고정 단계 (블록을 꽂을 수 없음)", PlatformOnly: true},
+		},
+	}
+}
+
 // BlockSpec describes a single composable Lego block provided by a plugin (F-602, F-603).
 type BlockSpec struct {
-	ID               string         `json:"id"`
-	Name             string         `json:"name"`
-	Kind             BlockKind      `json:"kind"`
-	Slot             Slot           `json:"slot"`
-	Description      string         `json:"description"`
-	RiskTier         RiskTier       `json:"risk_tier,omitempty"`
-	MaxAutonomyLevel AutonomyLevel  `json:"max_autonomy_level,omitempty"`
-	ActionKind       ActionKind     `json:"action_kind,omitempty"`
-	ActionCategories []ActionKind   `json:"action_categories,omitempty"`
-	HTTPEndpoint     string         `json:"http_endpoint,omitempty"`
-	HTTPMethod       string         `json:"http_method,omitempty"`
-	MCPCommand       []string       `json:"mcp_command,omitempty"`
-	Provides         []string       `json:"provides,omitempty"`
-	Uses             []string       `json:"uses,omitempty"` // optional permission IDs required by this block/tool (F-604)
-	ConnectionID     string         `json:"connection_id,omitempty"`
-	IdempotencyKey   string         `json:"idempotency_key,omitempty"` // supported:<arg> | unsupported | not_needed
-	DryRun           string         `json:"dry_run,omitempty"`         // supported | unsupported
-	Compensation     string         `json:"compensation,omitempty"`    // <same_plugin_tool_id> | none
-	Relay            string         `json:"relay,omitempty"`           // end_to_end | server_readable | none
-	ServiceDomains   []string       `json:"service_domains,omitempty"`
-	InputSchema      map[string]any `json:"input_schema,omitempty"`
-	OutputSchema     map[string]any `json:"output_schema,omitempty"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	Kind             BlockKind         `json:"kind"`
+	Slot             Slot              `json:"slot"`
+	Description      string            `json:"description"`
+	RiskTier         RiskTier          `json:"risk_tier,omitempty"`
+	MaxAutonomyLevel AutonomyLevel     `json:"max_autonomy_level,omitempty"`
+	ActionKind       ActionKind        `json:"action_kind,omitempty"`
+	ActionCategories []ActionKind      `json:"action_categories,omitempty"`
+	HTTPEndpoint     string            `json:"http_endpoint,omitempty"`
+	HTTPMethod       string            `json:"http_method,omitempty"`
+	MCPCommand       []string          `json:"mcp_command,omitempty"`
+	Provides         []string          `json:"provides,omitempty"`
+	Uses             []string          `json:"uses,omitempty"` // optional permission IDs required by this block/tool (F-604)
+	ConnectionID     string            `json:"connection_id,omitempty"`
+	IdempotencyKey   string            `json:"idempotency_key,omitempty"` // supported:<arg> | unsupported | not_needed
+	DryRun           string            `json:"dry_run,omitempty"`         // supported | unsupported
+	Compensation     string            `json:"compensation,omitempty"`    // <same_plugin_tool_id> | none
+	Relay            string            `json:"relay,omitempty"`           // end_to_end | server_readable | none
+	ServiceDomains   []string          `json:"service_domains,omitempty"`
+	ConfigSchema     []ConfigFieldSpec `json:"config_schema,omitempty"`
+	InputSchema      map[string]any    `json:"input_schema,omitempty"`
+	OutputSchema     map[string]any    `json:"output_schema,omitempty"`
 }
 
 // NetworkPermission describes a structured network destination with reason & optionality (F-604).

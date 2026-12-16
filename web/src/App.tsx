@@ -15,31 +15,43 @@ import {
   ReauthRequiredError,
   setActiveWorkspaceId,
 } from "./lib/api";
-import { AGENT_TEMPLATES, createOfflineDemoBootstrap } from "./lib/demoData";
+import { AGENT_TEMPLATES, createOfflineDemoBootstrap, DEFAULT_SLOT_TABLE, templatesFromDefault } from "./lib/demoData";
 import { duckSound } from "./lib/duckSound";
+import { parseRoute, serializeRoute, type RouteView } from "./lib/router";
 import type {
   Agent,
+  AgentDeleteImpact,
   AgentTrigger,
   Approval,
   ApprovalDecision,
   ApprovalScope,
+  AssemblyValidationReport,
+  AssemblyWorkingCopy,
   AuditStatus,
   AutonomyLevel,
   BootstrapResponse,
   BrainData,
   BrainDiffLine,
   BrainDiffResponse,
+  BrainLabelMove,
+  BrainTestRunResponse,
   BrainVersion,
+  BrainWorkingCopy,
   ChatMessage,
   CompareBatch,
+  CompareBatchV2,
+  CompareChoice,
   Connection,
   ConnectionDeleteResult,
+  ConnectionDisconnectPreview,
   ConnectionTestResult,
   CreateModelProviderInput,
   CustomMarket,
+  ForgetReceipt,
   GuardEvent,
   InviteRecord,
   KnowledgeDoc,
+  LockedAlwaysApproveRule,
   MarketPlugin,
   MarketSettings,
   MemoryItem,
@@ -47,13 +59,17 @@ import type {
   ModelProviderTestResult,
   Notification,
   NotifyImportance,
+  PlatformTemplate,
   PreviewRunResponse,
   RatingEligibility,
+  RevisionDiffResponse,
+  RevisionLabelMove,
   Run,
   RuntimeBlock,
+  SandboxRecord,
   SandboxStatus,
   SessionInfo,
-  SlotName,
+  SlotTableEdition,
   UninstallImpact,
   UninstallPluginResult,
   UsageLimits,
@@ -66,7 +82,7 @@ import type {
 } from "./lib/types";
 import { ActivityScreen } from "./screens/ActivityScreen";
 import { ApprovalsScreen } from "./screens/ApprovalsScreen";
-import { AssemblyScreen } from "./screens/AssemblyScreen";
+import { AssemblyScreen, type AssemblyTestRunResult } from "./screens/AssemblyScreen";
 import { BrainEditorScreen } from "./screens/BrainEditorScreen";
 import { ChatScreen } from "./screens/ChatScreen";
 import { CreateAgentWizard } from "./screens/CreateAgentWizard";
@@ -76,21 +92,13 @@ import {
   type InstallPluginInput,
   type SaveConsentInput,
 } from "./screens/MarketScreen";
+import { NotificationsScreen } from "./screens/NotificationsScreen";
 import {
   SecurityCenterScreen,
   type AddConnectionInput,
+  type UploadKnowledgeInput,
 } from "./screens/SecurityCenterScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
-
-type RouteView =
-  | { screen: "home" }
-  | { screen: "create" }
-  | { screen: "agent"; agentId: string; subTab: "chat" | "assembly" | "brain" | "activity" }
-  | { screen: "activity"; agentFilter?: string }
-  | { screen: "approvals" }
-  | { screen: "market"; slotFilter?: SlotName }
-  | { screen: "security" }
-  | { screen: "settings" };
 
 interface ReauthPromptState {
   reason: string;
@@ -101,7 +109,8 @@ interface ReauthPromptState {
 }
 
 const DEFAULT_SETTINGS: UserSettings = {
-  theme: "light",
+  theme: "system",
+  font_size_scale: "normal",
   sound_enabled: true,
   quiet_hours_enabled: true,
   quiet_start: "22:00",
@@ -183,13 +192,61 @@ export function App() {
   const [auditStatus, setAuditStatus] = useState<AuditStatus>({ valid: true, total_entries: 0 });
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
 
-  // Per-agent brain cache, chat history & triggers
-  const [brainCache, setBrainCache] = useState<Record<string, { current?: BrainVersion; versions: BrainVersion[] }>>({});
+  // PR-F Aux state: templates, slot table, guard blocks flag, all triggers, sandbox records, working copies, label moves
+  const [templates, setTemplates] = useState<PlatformTemplate[]>(() => templatesFromDefault());
+  const [slotTable, setSlotTable] = useState<SlotTableEdition>(DEFAULT_SLOT_TABLE);
+  const [guardBlocksEnabled, setGuardBlocksEnabled] = useState<boolean>(true);
+  const [allTriggers, setAllTriggers] = useState<AgentTrigger[]>([]);
+  const [triggersLoadError, setTriggersLoadError] = useState<string | null>(null);
+  const [sandboxRecords, setSandboxRecords] = useState<SandboxRecord[]>([]);
+
+  // Per-agent brain cache, chat history, triggers, working copies & label moves
+  const [brainCache, setBrainCache] = useState<
+    Record<
+      string,
+      {
+        current?: BrainVersion;
+        versions: BrainVersion[];
+        labelMoves?: BrainLabelMove[];
+        lockedAlwaysApprove?: LockedAlwaysApproveRule[];
+      }
+    >
+  >({});
+  const [brainDraftByAgent, setBrainDraftByAgent] = useState<Record<string, BrainWorkingCopy | null>>({});
+  const [workingCopyByAgent, setWorkingCopyByAgent] = useState<Record<string, AssemblyWorkingCopy | null>>({});
+  const [labelMovesByAgent, setLabelMovesByAgent] = useState<Record<string, RevisionLabelMove[]>>({});
   const [chatByAgent, setChatByAgent] = useState<Record<string, ChatMessage[]>>({});
   const [triggersByAgent, setTriggersByAgent] = useState<Record<string, AgentTrigger[]>>({});
 
-  // Navigation, Toasts, Edge Glow, Step-up Re-auth Modal, Recovery Codes & Preview Ack Gate
-  const [route, setRoute] = useState<RouteView>({ screen: "home" });
+  // URL-synced Navigation (F-730)
+  const [route, setRouteState] = useState<RouteView>(() =>
+    typeof window !== "undefined" ? parseRoute(window.location.pathname, window.location.search) : { screen: "home" }
+  );
+
+  const setRoute = useCallback((next: RouteView) => {
+    setRouteState(next);
+    if (typeof window !== "undefined") {
+      const targetUrl = serializeRoute(next);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (currentUrl !== targetUrl) {
+        try {
+          window.history.pushState({}, "", targetUrl);
+        } catch {
+          // ignore history errors in restricted test sandboxes
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    function handlePopState() {
+      setRouteState(parseRoute(window.location.pathname, window.location.search));
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [edgeGlowActive, setEdgeGlowActive] = useState(false);
   const [reauthPrompt, setReauthPrompt] = useState<ReauthPromptState | null>(null);
@@ -199,24 +256,56 @@ export function App() {
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const userRef = useRef(user);
+  userRef.current = user;
   const routeRef = useRef(route);
   routeRef.current = route;
   const runsRef = useRef(runs);
   runsRef.current = runs;
   const sseRefreshTimerRef = useRef<number | null>(null);
 
-  // Apply theme & reduced motion to document root
+  // Apply resolved theme (light | dark | system via matchMedia), font scale & reduced motion to document root (F-731)
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", settings.theme);
+    const applyTheme = () => {
+      let resolved: "light" | "dark" = "light";
+      if (settings.theme === "dark") {
+        resolved = "dark";
+      } else if (settings.theme === "system") {
+        const prefersDark =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches;
+        resolved = prefersDark ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", resolved);
+      document.documentElement.setAttribute("data-theme-mode", settings.theme);
+    };
+
+    applyTheme();
+    document.documentElement.setAttribute("data-font-scale", settings.font_size_scale ?? "normal");
     document.documentElement.setAttribute("data-reduced-motion", settings.reduced_motion ? "true" : "false");
-  }, [settings.theme, settings.reduced_motion]);
+
+    if (
+      settings.theme === "system" &&
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function"
+    ) {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      const listener = () => applyTheme();
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", listener);
+        return () => mql.removeEventListener("change", listener);
+      }
+    }
+    return undefined;
+  }, [settings.theme, settings.font_size_scale, settings.reduced_motion]);
 
   // Auto-fallback to "home" when on an agent route and all agents are gone
   useEffect(() => {
     if (route.screen === "agent" && agents.length === 0) {
       setRoute({ screen: "home" });
     }
-  }, [route.screen, agents.length]);
+  }, [route.screen, agents.length, setRoute]);
 
   // Register non-flashing 1s warm orange edge glow handler
   const triggerEdgeGlow = useCallback(() => {
@@ -289,6 +378,12 @@ export function App() {
     }
     if (data.market_settings) {
       setMarketSettings(data.market_settings);
+    }
+    if (data.guard_blocks_enabled !== undefined) {
+      setGuardBlocksEnabled(Boolean(data.guard_blocks_enabled));
+    }
+    if (Array.isArray(data.triggers)) {
+      setAllTriggers(data.triggers);
     }
     setSandboxStatus(data.sandbox_status ?? { mode: "container_runc_dev" });
     setAgents(data.agents ?? []);
@@ -371,14 +466,28 @@ export function App() {
     void refreshAll();
   }, [refreshAll]);
 
-  // Load latest Brain versions when navigating to Brain Studio
+  // Load latest Brain versions & server draft when navigating to Brain Studio (F-201, F-211)
   useEffect(() => {
     if (route.screen !== "agent" || route.subTab !== "brain" || offlineDemo || !authenticated) return;
     const aid = route.agentId;
     api
       .getBrain(aid)
       .then((res) => {
-        setBrainCache((prev) => ({ ...prev, [aid]: res }));
+        setBrainCache((prev) => ({
+          ...prev,
+          [aid]: {
+            current: res.current,
+            versions: res.versions,
+            labelMoves: res.label_moves,
+            lockedAlwaysApprove: res.locked_always_approve,
+          },
+        }));
+      })
+      .catch(() => undefined);
+    api
+      .getBrainDraft(aid)
+      .then((draft) => {
+        setBrainDraftByAgent((prev) => ({ ...prev, [aid]: draft && draft.data ? draft : null }));
       })
       .catch(() => undefined);
   }, [route, offlineDemo, authenticated]);
@@ -405,17 +514,79 @@ export function App() {
       .catch(() => undefined);
   }, [route, offlineDemo, authenticated]);
 
-  // Load F-302/F-303 Triggers when navigating to Assembly Studio
+  // Load Triggers, Slot Table, Working Copy & Label Moves when navigating to Assembly Studio
   useEffect(() => {
     if (route.screen !== "agent" || route.subTab !== "assembly" || offlineDemo || !authenticated) return;
     const aid = route.agentId;
     api
       .listTriggers(aid)
-      .then((list) => {
-        setTriggersByAgent((prev) => ({ ...prev, [aid]: list }));
+      .then((list) => setTriggersByAgent((prev) => ({ ...prev, [aid]: list })))
+      .catch(() => undefined);
+    api
+      .getSlotTable()
+      .then((tbl) => {
+        if (tbl && Array.isArray(tbl.slots) && tbl.slots.length > 0) {
+          setSlotTable(tbl);
+          if (tbl.guard_blocks_enabled !== undefined) {
+            setGuardBlocksEnabled(tbl.guard_blocks_enabled);
+          }
+        }
       })
       .catch(() => undefined);
+    api
+      .getWorkingCopy(aid)
+      .then((wc) => setWorkingCopyByAgent((prev) => ({ ...prev, [aid]: wc && Array.isArray(wc.blocks) ? wc : null })))
+      .catch(() => undefined);
+    api
+      .listLabelMoves(aid)
+      .then((moves) => setLabelMovesByAgent((prev) => ({ ...prev, [aid]: moves })))
+      .catch(() => undefined);
   }, [route, offlineDemo, authenticated]);
+
+  // Load platform templates when opening CreateAgentWizard (F-110)
+  useEffect(() => {
+    if (route.screen !== "create" || offlineDemo || !authenticated) return;
+    api
+      .getTemplates()
+      .then((list) => {
+        if (Array.isArray(list) && list.length > 0) {
+          setTemplates(list);
+        }
+      })
+      .catch(() => undefined);
+  }, [route.screen, offlineDemo, authenticated]);
+
+  // Load all workspace triggers when opening Activity screen (F-727)
+  useEffect(() => {
+    if (route.screen !== "activity" || offlineDemo || !authenticated) return;
+    setTriggersLoadError(null);
+    api
+      .listAllTriggers()
+      .then((list) => setAllTriggers(list))
+      .catch((err) => {
+        // Fallback: aggregate per-agent triggers if /triggers isn't ready yet
+        if (err instanceof ApiError && err.status === 404) {
+          Promise.allSettled(agents.map((a) => api.listTriggers(a.id))).then((results) => {
+            const combined: AgentTrigger[] = [];
+            for (const r of results) {
+              if (r.status === "fulfilled") combined.push(...r.value);
+            }
+            setAllTriggers(combined);
+          });
+        } else {
+          setTriggersLoadError(err instanceof Error ? err.message : "트리거 목록 조회 실패");
+        }
+      });
+  }, [route.screen, offlineDemo, authenticated, agents]);
+
+  // Load F-551 Sandbox records when opening Security Center
+  useEffect(() => {
+    if (route.screen !== "security" || offlineDemo || !authenticated) return;
+    api
+      .getSandboxRecords(50)
+      .then((list) => setSandboxRecords(list))
+      .catch(() => undefined);
+  }, [route.screen, offlineDemo, authenticated]);
 
   // Load F-804 Sessions, F-808 Workspace Members, F-801 Admin Invites & F-822 Usage when navigating to Settings
   const loadSettingsAuxData = useCallback(async () => {
@@ -458,11 +629,58 @@ export function App() {
     void loadSettingsAuxData();
   }, [route.screen, loadSettingsAuxData]);
 
-  // Real-time SSE subscription (GET /api/v1/events/stream?workspace_id=...) with 400ms debounced refresh
+  const clearClientAuthState = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+    }
+    setActiveWorkspaceId(null);
+    setAuthenticated(false);
+    setUser(undefined);
+    setWorkspace(undefined);
+    setWorkspaces([]);
+    setWorkspaceMembers([]);
+    setSessions([]);
+    setInvites([]);
+    setUsage(undefined);
+    setMarketSettings(undefined);
+    setAgents([]);
+    setAllTriggers([]);
+    setSandboxRecords([]);
+    setNotifications([]);
+    setApprovals([]);
+    setMarketplace([]);
+    setInstalledMarketplace([]);
+    setCustomMarkets([]);
+    setGuardEvents([]);
+    setConnections([]);
+    setModelProviders([]);
+    setKnowledge([]);
+    setMemories([]);
+    setRuns([]);
+    setAuditStatus({ valid: true, total_entries: 0 });
+    setSettings(DEFAULT_SETTINGS);
+    setBrainCache({});
+    setBrainDraftByAgent({});
+    setWorkingCopyByAgent({});
+    setLabelMovesByAgent({});
+    setChatByAgent({});
+    setTriggersByAgent({});
+    setReauthPrompt(null);
+    setRecoveryCodesModal(null);
+    setToasts([]);
+    setRoute({ screen: "home" });
+  }, [setRoute]);
+
+  // Real-time SSE subscription (GET /api/v1/events/stream?workspace_id=...) with 400ms debounced refresh & session_ended (F-702)
   useEffect(() => {
     if (!initialized || !authenticated || offlineDemo) return;
     const unsub = api.subscribeEvents(
       (eventType, data) => {
+        if (eventType === "session_ended") {
+          clearClientAuthState();
+          return;
+        }
         if (eventType === "resync_required") {
           scheduleDebouncedRefresh();
           return;
@@ -492,6 +710,7 @@ export function App() {
             quietHoursEnabled: currentSettings.quiet_hours_enabled,
             quietStart: currentSettings.quiet_start,
             quietEnd: currentSettings.quiet_end,
+            timezone: currentSettings.timezone || userRef.current?.timezone,
             allowUrgentInQuietHours: currentSettings.allow_urgent_in_quiet_hours,
             dedupeKey: `${data.agent_id ?? ""}:${eventType}:${data.target_ref ?? title}`,
             viewingSameContext: viewingSame,
@@ -521,10 +740,19 @@ export function App() {
         sseRefreshTimerRef.current = null;
       }
     };
-  }, [initialized, authenticated, offlineDemo, workspace?.id, pushToast, scheduleDebouncedRefresh]);
+  }, [
+    initialized,
+    authenticated,
+    offlineDemo,
+    workspace?.id,
+    pushToast,
+    scheduleDebouncedRefresh,
+    clearClientAuthState,
+    setRoute,
+  ]);
 
   // Helper: execute protected action with automatic ReauthModal retry on 403 reauth_required.
-  // Rejects cleanly with ReauthCancelledError on Cancel so caller finally{} always runs without false success!
+  // Automatically passes params_digest from ReauthRequiredError to api.reauth() (F-215 / F-805).
   async function withReauthRetry<T>(
     action: (reauthToken?: string) => Promise<T>,
     opts?: {
@@ -534,7 +762,7 @@ export function App() {
       paramsDigest?: string;
     }
   ): Promise<T> {
-    const promptForReauth = (reason: string): Promise<T> =>
+    const promptForReauth = (reason: string, dynamicParamsDigest?: string): Promise<T> =>
       new Promise<T>((resolve, reject) => {
         setReauthPrompt({
           reason,
@@ -545,13 +773,12 @@ export function App() {
             reject(new ReauthCancelledError());
           },
           onVerifyPassword: async (password: string, totpCode?: string) => {
-            // Verify password (+ TOTP if MFA enabled) — if invalid, throw back to ReauthModal for retry.
             const { reauth_token } = await api.reauth(
               password,
               opts?.boundKind,
               opts?.targetId,
               totpCode,
-              opts?.paramsDigest
+              dynamicParamsDigest ?? opts?.paramsDigest
             );
             try {
               const result = await action(reauth_token);
@@ -559,10 +786,8 @@ export function App() {
               resolve(result);
             } catch (actionErr) {
               if (actionErr instanceof ReauthRequiredError) {
-                // Re-auth token mismatched/rejected -> keep modal open with error
                 throw actionErr;
               }
-              // Non-reauth action failure -> close modal, surface real error toast, reject caller cleanly
               setReauthPrompt(null);
               pushToast({
                 title: "요청을 완료하지 못했어요",
@@ -576,14 +801,18 @@ export function App() {
       });
 
     if (opts?.explicitReason) {
-      return promptForReauth(opts.explicitReason);
+      return promptForReauth(opts.explicitReason, opts.paramsDigest);
     }
 
     try {
       return await action();
     } catch (err) {
       if (err instanceof ReauthRequiredError) {
-        return promptForReauth(err.reason || err.message);
+        const extra =
+          err.relaxations && err.relaxations.length > 0
+            ? `${err.reason || err.message} (${err.relaxations.join(", ")})`
+            : err.reason || err.message;
+        return promptForReauth(extra, err.params_digest);
       }
       pushToast({
         title: "요청을 완료하지 못했어요",
@@ -737,41 +966,7 @@ export function App() {
     if (!offlineDemo) {
       await api.logout().catch(() => undefined);
     }
-    if (sseRefreshTimerRef.current !== null) {
-      window.clearTimeout(sseRefreshTimerRef.current);
-      sseRefreshTimerRef.current = null;
-    }
-    setActiveWorkspaceId(null);
-    setAuthenticated(false);
-    setUser(undefined);
-    setWorkspace(undefined);
-    setWorkspaces([]);
-    setWorkspaceMembers([]);
-    setSessions([]);
-    setInvites([]);
-    setUsage(undefined);
-    setMarketSettings(undefined);
-    setAgents([]);
-    setNotifications([]);
-    setApprovals([]);
-    setMarketplace([]);
-    setInstalledMarketplace([]);
-    setCustomMarkets([]);
-    setGuardEvents([]);
-    setConnections([]);
-    setModelProviders([]);
-    setKnowledge([]);
-    setMemories([]);
-    setRuns([]);
-    setAuditStatus({ valid: true, total_entries: 0 });
-    setSettings(DEFAULT_SETTINGS);
-    setBrainCache({});
-    setChatByAgent({});
-    setTriggersByAgent({});
-    setReauthPrompt(null);
-    setRecoveryCodesModal(null);
-    setToasts([]);
-    setRoute({ screen: "home" });
+    clearClientAuthState();
   }
 
   // ---- F-801 / F-803 / F-804 / F-808 / F-822 Account, MFA, Sessions, Members & Usage Handlers ----
@@ -1076,7 +1271,11 @@ export function App() {
     description: string;
     template_id: string;
     autonomy_level: AutonomyLevel;
-  }) {
+    state?: "paused" | "active";
+    needs_connection?: boolean;
+    connect_later?: boolean;
+  }): Promise<Agent | void> {
+    const initialState = input.state ?? "paused";
     if (offlineDemo) {
       const tpl = AGENT_TEMPLATES.find((t) => t.id === input.template_id) ?? AGENT_TEMPLATES[0];
       const newId = `agent-${Date.now()}`;
@@ -1085,8 +1284,9 @@ export function App() {
         id: newId,
         name: input.name,
         description: input.description,
-        state: "active",
+        state: initialState,
         autonomy_level: input.autonomy_level,
+        needs_connection: input.needs_connection,
         live_revision_id: `rev-${newId}-1`,
         live_revision_number: 1,
         live_brain_version: 1,
@@ -1111,27 +1311,68 @@ export function App() {
         },
       };
       setAgents((prev) => [newAgent, ...prev]);
-      setBrainCache((prev) => ({ ...prev, [newId]: { current: newAgent.brain, versions: newAgent.brain ? [newAgent.brain] : [] } }));
-      setRoute(
-        input.template_id === "blank"
-          ? { screen: "agent", agentId: newId, subTab: "assembly" }
-          : { screen: "home" }
-      );
-      pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
-      return;
+      setBrainCache((prev) => ({
+        ...prev,
+        [newId]: { current: newAgent.brain, versions: newAgent.brain ? [newAgent.brain] : [] },
+      }));
+      if (initialState === "active") {
+        setRoute(
+          input.template_id === "blank"
+            ? { screen: "agent", agentId: newId, subTab: "assembly" }
+            : { screen: "home" }
+        );
+        pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
+      } else {
+        pushToast({ title: `"${input.name}" 에이전트를 꺼짐 상태(r1)로 저장했어요.`, importance: "normal" });
+      }
+      return newAgent;
     }
 
-    await runWithErrorToast(async () => {
-      const created = await api.createAgent(input);
+    return runWithErrorToast(async () => {
+      const created = await api.createAgent({ ...input, state: initialState });
       await refreshAll();
-      const targetId = created?.id;
-      if (input.template_id === "blank" && targetId) {
-        setRoute({ screen: "agent", agentId: targetId, subTab: "assembly" });
+      if (initialState === "active") {
+        const targetId = created?.id;
+        if (input.template_id === "blank" && targetId) {
+          setRoute({ screen: "agent", agentId: targetId, subTab: "assembly" });
+        } else {
+          setRoute({ screen: "home" });
+        }
+        pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
       } else {
-        setRoute({ screen: "home" });
+        pushToast({ title: `"${input.name}" 에이전트를 꺼짐 상태(r1)로 저장했어요.`, importance: "normal" });
       }
-      pushToast({ title: `"${input.name}" 에이전트를 만들고 켰어요.`, importance: "normal" });
+      return created;
     });
+  }
+
+  async function handleActivateNewAgent(agentId: string) {
+    if (offlineDemo) {
+      setAgents((prev) => prev.map((a) => (a.id === agentId ? { ...a, state: "active" } : a)));
+      setRoute({ screen: "home" });
+      pushToast({ title: "에이전트를 켰어요!", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.updateAgent(agentId, { state: "active" });
+      await refreshAll();
+      setRoute({ screen: "home" });
+      pushToast({ title: "에이전트를 켰어요!", importance: "normal" });
+    });
+  }
+
+  async function handleTestSavedAgent(agentId: string, message: string): Promise<PreviewRunResponse> {
+    if (offlineDemo) {
+      const reply = `[시험 실행 결과] "${message}" 요청을 꺼짐 상태 r1으로 안전하게 점검했어요. 바깥으로 아무것도 보내지 않았어요.`;
+      return { reply, output_text: reply };
+    }
+    try {
+      return await api.runTestRun(agentId, { message, target: "live" });
+    } catch {
+      const res = await api.chat(agentId, { message, is_test_run: true });
+      const text = String(res.reply ?? res.response ?? res.output_text ?? "시험 실행을 마쳤어요.");
+      return { reply: text, output_text: text, run: res.run as Run | undefined };
+    }
   }
 
   async function handleToggleAgentState(agent: Agent) {
@@ -1205,10 +1446,39 @@ export function App() {
     }
   }
 
+  async function handleGetAgentDeleteImpact(agentId: string): Promise<AgentDeleteImpact> {
+    const ag = agents.find((a) => a.id === agentId);
+    if (offlineDemo) {
+      return {
+        agent_id: agentId,
+        agent_name: ag?.name,
+        will_delete: {
+          revisions: ag?.revisions?.length ?? 1,
+          brain_versions: ag?.brain_versions?.length ?? 1,
+          runs: runs.filter((r) => r.agent_id === agentId).length,
+          memories: memories.filter((m) => m.agent_id === agentId).length,
+          triggers: (triggersByAgent[agentId] ?? []).length,
+          chat_messages: (chatByAgent[agentId] ?? []).length,
+        },
+        will_keep: {
+          connections: connections.map((c) => ({ id: c.id, service_name: c.service_name, sole_user: agents.length <= 1 })),
+          knowledge_docs: knowledge.length,
+          audit_logs: true,
+        },
+        external_not_deleted: ["이미 외부 서비스로 보낸 메일·메시지는 바깥에서 지워지지 않아요."],
+        restore_window_days: 30,
+      };
+    }
+    return api.getAgentDeleteImpact(agentId);
+  }
+
   async function handleDeleteAgent(agentId: string) {
     if (offlineDemo) {
-      setAgents((prev) => prev.filter((a) => a.id !== agentId));
-      pushToast({ title: "에이전트를 삭제했어요.", importance: "normal" });
+      const deleteAfter = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      setAgents((prev) =>
+        prev.map((a) => (a.id === agentId ? { ...a, state: "deleting", delete_after: deleteAfter } : a))
+      );
+      pushToast({ title: "에이전트 삭제를 예약했어요. 30일 안에 복원할 수 있어요.", importance: "normal" });
       return;
     }
     await runWithErrorToast(async () => {
@@ -1218,7 +1488,27 @@ export function App() {
     });
   }
 
-  async function handleSaveAssembly(agentId: string, blocks: RuntimeBlock[], saveAsCandidate: boolean) {
+  async function handleRestoreAgent(agentId: string) {
+    if (offlineDemo) {
+      setAgents((prev) =>
+        prev.map((a) => (a.id === agentId ? { ...a, state: "paused", delete_after: undefined } : a))
+      );
+      pushToast({ title: "에이전트를 꺼짐 상태로 복원했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.restoreAgent(agentId);
+      await refreshAll();
+      pushToast({ title: "에이전트를 꺼짐 상태로 복원했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleSaveAssembly(
+    agentId: string,
+    blocks: RuntimeBlock[],
+    saveAsCandidate: boolean,
+    changeReason?: string
+  ) {
     if (offlineDemo) {
       setAgents((prev) =>
         prev.map((a) => {
@@ -1236,7 +1526,8 @@ export function App() {
             brain_version: a.live_brain_version ?? 1,
             blocks,
             created_at: new Date().toISOString(),
-            summary: saveAsCandidate ? "후보 조립 저장" : "조립 변경 적용",
+            summary: changeReason || (saveAsCandidate ? "후보 조립 저장" : "조립 변경 적용"),
+            change_reason: changeReason,
           };
           const updatedRevs = (a.revisions ?? []).map((r) => {
             if (!saveAsCandidate && r.label === "live") return { ...r, label: "archived" };
@@ -1265,6 +1556,7 @@ export function App() {
         await api.updateAssembly(agentId, {
           blocks,
           save_as_candidate: saveAsCandidate,
+          change_reason: changeReason,
           reauth_token: reauthToken,
         });
       },
@@ -1274,6 +1566,140 @@ export function App() {
     pushToast({
       title: saveAsCandidate ? "후보 조립 버전을 저장했어요." : "새 조립 버전을 생성하고 적용했어요.",
       importance: "normal",
+    });
+  }
+
+  async function handleSaveWorkingCopy(agentId: string, blocks: RuntimeBlock[], baseRevId?: string) {
+    if (offlineDemo) {
+      setWorkingCopyByAgent((prev) => ({
+        ...prev,
+        [agentId]: { agent_id: agentId, base_revision_id: baseRevId, blocks, updated_at: new Date().toISOString() },
+      }));
+      return;
+    }
+    const wc = await api.saveWorkingCopy(agentId, { blocks, base_revision_id: baseRevId });
+    setWorkingCopyByAgent((prev) => ({ ...prev, [agentId]: wc }));
+    return wc;
+  }
+
+  async function handleDiscardWorkingCopy(agentId: string) {
+    setWorkingCopyByAgent((prev) => ({ ...prev, [agentId]: null }));
+    if (!offlineDemo) {
+      await api.discardWorkingCopy(agentId).catch(() => undefined);
+    }
+  }
+
+  async function handleValidateAssembly(agentId: string, blocks: RuntimeBlock[]): Promise<AssemblyValidationReport> {
+    if (offlineDemo) {
+      return { valid: true, issues: [], checked_rules: 12 };
+    }
+    return api.validateAssembly(agentId, { blocks });
+  }
+
+  async function handleDiffRevisions(
+    agentId: string,
+    fromId: string,
+    toId: string
+  ): Promise<RevisionDiffResponse> {
+    return api.diffRevisions(agentId, fromId, toId);
+  }
+
+  async function handleDiscardCandidateRevision(agentId: string) {
+    if (offlineDemo) {
+      setAgents((prev) =>
+        prev.map((a) => (a.id === agentId ? { ...a, candidate_revision_id: undefined } : a))
+      );
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.discardCandidateRevision(agentId);
+      await refreshAll();
+      pushToast({ title: "시험 중인 버전(candidate)을 버렸어요.", importance: "normal" });
+    });
+  }
+
+  async function handlePinTrigger(agentId: string, triggerId: string, revisionId: string) {
+    if (offlineDemo) {
+      setTriggersByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).map((t) =>
+          t.id === triggerId ? { ...t, pinned_revision_id: revisionId } : t
+        ),
+      }));
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.pinTrigger(agentId, triggerId, revisionId);
+      const list = await api.listTriggers(agentId).catch(() => null);
+      if (list) setTriggersByAgent((prev) => ({ ...prev, [agentId]: list }));
+      pushToast({ title: "트리거 실행 버전을 고정했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleUnpinTrigger(agentId: string, triggerId: string) {
+    if (offlineDemo) {
+      setTriggersByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).map((t) =>
+          t.id === triggerId ? { ...t, pinned_revision_id: undefined } : t
+        ),
+      }));
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.unpinTrigger(agentId, triggerId);
+      const list = await api.listTriggers(agentId).catch(() => null);
+      if (list) setTriggersByAgent((prev) => ({ ...prev, [agentId]: list }));
+      pushToast({ title: "트리거 버전 고정을 풀었어요.", importance: "normal" });
+    });
+  }
+
+  async function handlePauseTrigger(agentId: string, triggerId: string) {
+    if (offlineDemo) {
+      setAllTriggers((prev) =>
+        prev.map((t) => (t.id === triggerId ? { ...t, enabled: false, stop_reason: "user_stopped" } : t))
+      );
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.pauseTrigger(agentId, triggerId);
+      const list = await api.listAllTriggers().catch(() => null);
+      if (list) setAllTriggers(list);
+      pushToast({ title: "트리거 감시를 멈췄어요.", importance: "normal" });
+    });
+  }
+
+  async function handleResumeTrigger(agentId: string, triggerId: string) {
+    if (offlineDemo) {
+      setAllTriggers((prev) =>
+        prev.map((t) => (t.id === triggerId ? { ...t, enabled: true, stop_reason: undefined } : t))
+      );
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.resumeTrigger(agentId, triggerId);
+      const list = await api.listAllTriggers().catch(() => null);
+      if (list) setAllTriggers(list);
+      pushToast({ title: "트리거 감시를 다시 켰어요.", importance: "normal" });
+    });
+  }
+
+  async function handleUpdateAgentMemorySettings(agentId: string, patch: { memory_auto_write: boolean }) {
+    if (offlineDemo) {
+      setAgents((prev) => prev.map((a) => (a.id === agentId ? { ...a, ...patch } : a)));
+      pushToast({
+        title: patch.memory_auto_write ? "자동 기억 쓰기를 켰어요." : "자동 기억 쓰기를 껐어요.",
+        importance: "normal",
+      });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.updateAgent(agentId, patch);
+      await refreshAll();
+      pushToast({
+        title: patch.memory_auto_write ? "자동 기억 쓰기를 켰어요." : "자동 기억 쓰기를 껐어요.",
+        importance: "normal",
+      });
     });
   }
 
@@ -1316,7 +1742,7 @@ export function App() {
     pushToast({ title: "후보 조립을 적용 중으로 승격했어요.", importance: "normal" });
   }
 
-  async function handleRollbackRevision(agentId: string, targetRevisionId: string) {
+  async function handleRollbackRevision(agentId: string, targetRevisionId: string, assemblyOnly?: boolean) {
     if (offlineDemo) {
       setAgents((prev) =>
         prev.map((a) => {
@@ -1331,10 +1757,10 @@ export function App() {
             id: nextId,
             revision_number: nextNum,
             label: "live",
-            brain_version: a.live_brain_version ?? 1,
+            brain_version: assemblyOnly ? a.live_brain_version ?? 1 : target.brain_version ?? 1,
             blocks: target.blocks,
             created_at: new Date().toISOString(),
-            summary: `r${target.revision_number}로 되돌림`,
+            summary: assemblyOnly ? `r${target.revision_number} 조립만 되돌림` : `r${target.revision_number}로 되돌림`,
           };
           const archivedRevs = revs.map((r) => (r.label === "live" ? { ...r, label: "archived" } : r));
           return {
@@ -1352,7 +1778,7 @@ export function App() {
 
     await withReauthRetry(
       async (reauthToken) => {
-        await api.rollbackRevision(agentId, targetRevisionId, reauthToken);
+        await api.rollbackRevision(agentId, targetRevisionId, reauthToken, assemblyOnly);
       },
       { boundKind: "policy_relax", targetId: agentId }
     );
@@ -1515,10 +1941,92 @@ export function App() {
     pushToast({ title: `v${versionNumber} 내용으로 새 뇌 버전을 만들어 적용했어요.`, importance: "normal" });
   }
 
+  async function handleSaveBrainDraft(
+    agentId: string,
+    input: { data: BrainData; base_version_number?: number; note?: string }
+  ) {
+    if (offlineDemo) {
+      setBrainDraftByAgent((prev) => ({
+        ...prev,
+        [agentId]: { agent_id: agentId, ...input, updated_at: new Date().toISOString() },
+      }));
+      pushToast({ title: "뇌 작업 사본을 저장했어요.", importance: "low" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      const saved = await api.saveBrainDraft(agentId, input);
+      setBrainDraftByAgent((prev) => ({ ...prev, [agentId]: saved }));
+      pushToast({ title: "뇌 작업 사본을 저장했어요.", importance: "low" });
+    });
+  }
+
+  async function handleDiscardBrainDraft(agentId: string) {
+    setBrainDraftByAgent((prev) => ({ ...prev, [agentId]: null }));
+    if (!offlineDemo) {
+      await api.discardBrainDraft(agentId).catch(() => undefined);
+    }
+    pushToast({ title: "뇌 작업 사본을 버렸어요.", importance: "low" });
+  }
+
+  async function handleTestBrain(
+    agentId: string,
+    inputText: string,
+    draft: BrainData
+  ): Promise<BrainTestRunResponse> {
+    if (offlineDemo) {
+      return {
+        input_text: inputText,
+        current_version_number: brainCache[agentId]?.current?.version_number ?? 1,
+        current_output: `[현재 뇌 응답] "${inputText}" 요청을 기존 규칙으로 정리했어요.`,
+        draft_output: `[고친 내용 응답] "${inputText}" 요청을 새 성격("${draft.persona.slice(0, 30)}")으로 정리했어요. (알림 발송 안 함)`,
+        current_latency_ms: 320,
+        draft_latency_ms: 295,
+        current_guard_verdict: "allow",
+        draft_guard_verdict: "allow",
+      };
+    }
+    return runWithErrorToast(() => api.testBrain(agentId, { input_text: inputText, draft }));
+  }
+
+  async function handleSetBrainVersionHidden(agentId: string, versionNumber: number, hidden: boolean) {
+    if (offlineDemo) {
+      setBrainCache((prev) => {
+        const entry = prev[agentId];
+        if (!entry) return prev;
+        return {
+          ...prev,
+          [agentId]: {
+            ...entry,
+            versions: entry.versions.map((v) =>
+              v.version_number === versionNumber ? { ...v, hidden } : v
+            ),
+          },
+        };
+      });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.setBrainVersionHidden(agentId, versionNumber, hidden);
+      const refreshed = await api.getBrain(agentId).catch(() => null);
+      if (refreshed) {
+        setBrainCache((prev) => ({
+          ...prev,
+          [agentId]: {
+            current: refreshed.current,
+            versions: refreshed.versions,
+            labelMoves: refreshed.label_moves,
+            lockedAlwaysApprove: refreshed.locked_always_approve,
+          },
+        }));
+      }
+    });
+  }
+
   async function handleDiffBrain(
     agentId: string,
     fromVer: string,
-    toVer: string
+    toVer: string,
+    mode?: "fields" | "assembled"
   ): Promise<BrainDiffResponse> {
     const versions = brainCache[agentId]?.versions ?? [];
     const fromNum = Number(fromVer.replace(/^v/i, ""));
@@ -1526,9 +2034,8 @@ export function App() {
 
     if (!offlineDemo) {
       try {
-        return await api.diffBrain(agentId, fromVer, toVer);
+        return await api.diffBrain(agentId, fromVer, toVer, mode);
       } catch (err) {
-        // NEVER swallow 409 brain_integrity_failed or any real API error — rethrow so BrainEditorScreen shows red tamper alert!
         if (err instanceof ApiError && (err.status === 409 || err.code === "brain_integrity_failed")) {
           throw err;
         }
@@ -1543,6 +2050,7 @@ export function App() {
     return {
       from_version: fromVer,
       to_version: toVer,
+      mode: mode ?? "fields",
       from_hash: vFrom?.sha256 ?? vFrom?.hash,
       to_hash: vTo?.sha256 ?? vTo?.hash,
       lines: computeLocalBrainDiff(vFrom, vTo),
@@ -1582,7 +2090,7 @@ export function App() {
           { stage: "trigger", title: "시작", status: "completed", summary: "사용자 메시지 접수", duration_ms: 20 },
           { stage: "intake_guard", title: "들어오는 내용 검사", status: "completed", guard_verdict: "allow", summary: "숨은 지시 없음", duration_ms: 45 },
           { stage: "act", title: "행동", status: "completed", summary: isTestRun ? "쓰기 흉내 시험 실행" : "안전한 조회 완료", duration_ms: 240 },
-          { stage: "respond", title: "답하기", status: "completed", guard_verdict: "allow", summary: "답변 안전 검사 통과", duration_ms: 175 },
+          { stage: "respond", title: "답하기", status: "completed", guard_verdict: "allow", summary: "답변 가드 검사 통과", duration_ms: 175 },
         ],
         forget_receipt: isForget
           ? { deleted_count: 1, retained_notice: "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요." }
@@ -1615,9 +2123,11 @@ export function App() {
         id: `m-a-${Date.now()}`,
         role: "assistant",
         content: replyText,
-        provenance: "model",
+        provenance: res.forget_card ? "platform" : "model",
         timestamp: new Date().toISOString(),
         run: runObj && Array.isArray(runObj.steps) ? runObj : undefined,
+        forget_card: res.forget_card as ChatMessage["forget_card"],
+        forget_receipt: res.forget_receipt as ChatMessage["forget_receipt"],
         is_test_run: isTestRun,
       };
       setChatByAgent((prev) => ({ ...prev, [agentId]: [...(prev[agentId] ?? []), replyMsg] }));
@@ -1637,17 +2147,96 @@ export function App() {
     }
   }
 
-  async function handleTestRunFromAssembly(agentId: string, message: string): Promise<{ output: string }> {
+  async function handleDeleteChatMessage(agentId: string, messageId: string) {
     if (offlineDemo) {
+      setChatByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).filter((m) => m.id !== messageId),
+      }));
+      pushToast({
+        title: "대화 메시지를 지웠어요.",
+        body: "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요.",
+        importance: "low",
+      });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.deleteChatMessage(agentId, messageId);
+      setChatByAgent((prev) => ({
+        ...prev,
+        [agentId]: (prev[agentId] ?? []).filter((m) => m.id !== messageId),
+      }));
+      pushToast({
+        title: "대화 메시지를 지웠어요.",
+        body: "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요.",
+        importance: "low",
+      });
+    });
+  }
+
+  async function handleConfirmForgetCard(
+    agentId: string,
+    cardId: string,
+    selectedIds: string[],
+    cancel?: boolean
+  ): Promise<ForgetReceipt | void> {
+    if (offlineDemo) {
+      if (!cancel) {
+        setMemories((prev) => prev.filter((m) => !selectedIds.includes(m.id)));
+      }
       return {
-        output: `**[시험 실행 결과]** "${message}" 요청에 대해 9단계 파이프라인을 바깥 영향 없이 점검했어요. 기본 가드 3종 모두 통과했어요.`,
+        deleted_count: cancel ? 0 : selectedIds.length,
+        retained_notice: "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요.",
       };
     }
     return runWithErrorToast(async () => {
-      const res = await api.chat(agentId, { message, is_test_run: true });
+      const receipt = await api.confirmForgetCard(agentId, cardId, {
+        selected_ids: selectedIds,
+        cancel,
+      });
+      await refreshAll();
+      return receipt;
+    });
+  }
+
+  async function handleTestRunFromAssembly(
+    agentId: string,
+    message: string,
+    target?: "candidate" | "live"
+  ): Promise<AssemblyTestRunResult> {
+    if (offlineDemo) {
       return {
-        output: String(res.reply ?? res.response ?? res.output_text ?? "시험 실행을 마쳤어요."),
+        output: `**[시험 실행 결과 (${target === "candidate" ? "시험 중인 버전" : "지금 쓰는 버전"})]** "${message}" 요청을 바깥 영향 없이 점검했어요. 기본 가드 모두 통과했어요.`,
+        simulated_actions: [
+          {
+            tool_name: "답장 보내기",
+            destination: "partner@example.com",
+            summary: "초안 발송 흉내",
+            would_require_approval: true,
+          },
+        ],
       };
+    }
+    return runWithErrorToast(async () => {
+      try {
+        const res = await api.runTestRun(agentId, { message, target: target ?? "candidate" });
+        return {
+          output: String(res.reply ?? res.output_text ?? res.run?.output_text ?? "시험 실행을 마쳤어요."),
+          simulated_actions: res.run?.simulated_actions,
+          would_require_approvals: res.run?.would_require_approvals,
+        };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          const res = await api.chat(agentId, { message, is_test_run: true });
+          const runObj = res.run as Run | undefined;
+          return {
+            output: String(res.reply ?? res.response ?? res.output_text ?? "시험 실행을 마쳤어요."),
+            simulated_actions: runObj?.simulated_actions,
+            would_require_approvals: runObj?.would_require_approvals,
+          };
+        }
+        throw err;
+      }
     });
   }
 
@@ -1655,27 +2244,44 @@ export function App() {
     agentId: string,
     inputText: string,
     revA: string,
-    revB: string
-  ): Promise<CompareBatch> {
+    revB: string,
+    inputs?: string[]
+  ): Promise<CompareBatch & Partial<CompareBatchV2>> {
     if (offlineDemo) {
+      const list = inputs && inputs.length > 0 ? inputs : [inputText];
       return {
         batch_id: `cmp-${Date.now()}`,
-        input_text: inputText,
+        input_text: list[0],
         output_a: `핵심만 짧게 정리했어요:\n1. 계약서 확인 요청 (오후 6시 마감)\n2. 주간 회의 3시로 변경`,
         output_b: `오늘 도착한 메일을 분석해 본 결과, 거래처 계약 확인 요청과 주간 회의 시간 변경 안내 두 건이 가장 중요해 보여요.`,
         revealed: false,
+        items:
+          list.length > 1
+            ? list.map((txt, idx) => ({
+                index: idx,
+                input_text: txt,
+                output_left: `왼쪽 응답 #${idx + 1}: ${txt}`,
+                output_right: `오른쪽 응답 #${idx + 1}: ${txt}`,
+              }))
+            : undefined,
       };
     }
     return runWithErrorToast(() =>
-      api.compare(agentId, { input_text: inputText, revision_a_id: revA, revision_b_id: revB })
+      api.compare(agentId, {
+        input_text: inputText,
+        inputs,
+        revision_a_id: revA,
+        revision_b_id: revB,
+      })
     );
   }
 
   async function handlePickCompareWinner(
     agentId: string,
     batchId: string,
-    winner: "A" | "B"
-  ): Promise<CompareBatch> {
+    winner: "A" | "B" | CompareChoice,
+    choices?: Array<{ index: number; choice: CompareChoice }>
+  ): Promise<CompareBatch & Partial<CompareBatchV2>> {
     if (offlineDemo) {
       const targetAgent = agents.find((a) => a.id === agentId);
       const rev0 = targetAgent?.revisions?.[0];
@@ -1703,7 +2309,19 @@ export function App() {
         },
       };
     }
-    return runWithErrorToast(() => api.pickCompareWinner(agentId, batchId, winner));
+    return runWithErrorToast(async () => {
+      if (choices && choices.length > 1) {
+        const res = await api.submitCompareChoices(agentId, batchId, choices);
+        return {
+          ...res,
+          input_text: res.items[0]?.input_text ?? "",
+          output_a: res.items[0]?.output_left ?? "",
+          output_b: res.items[0]?.output_right ?? "",
+          revealed: true,
+        };
+      }
+      return api.pickCompareWinner(agentId, batchId, winner);
+    });
   }
 
   async function handleDecideApproval(
@@ -2465,15 +3083,21 @@ export function App() {
     });
   }
 
-  async function handleUploadKnowledge(input: { filename: string; content: string }) {
+  async function handleUploadKnowledge(
+    input: UploadKnowledgeInput & { temporary?: boolean; conversation_id?: string }
+  ) {
     if (offlineDemo) {
+      const len = input.content?.length ?? input.content_base64?.length ?? 0;
       setKnowledge((prev) => [
         {
           id: `doc-${Date.now()}`,
           filename: input.filename,
-          size_bytes: input.content.length,
-          chunk_count: Math.max(1, Math.ceil(input.content.length / 400)),
+          size_bytes: len,
+          chunk_count: Math.max(1, Math.ceil(len / 400)),
           provenance: "external",
+          agent_ids: input.agent_ids,
+          temporary: input.temporary,
+          content: input.content,
           created_at: new Date().toISOString(),
         },
         ...prev,
@@ -2488,17 +3112,257 @@ export function App() {
     });
   }
 
-  async function handleDeleteKnowledge(docId: string) {
+  async function handleGetKnowledgeDoc(docId: string): Promise<KnowledgeDoc> {
+    if (offlineDemo) {
+      return (
+        knowledge.find((d) => d.id === docId) ?? {
+          id: docId,
+          filename: "문서",
+          created_at: new Date().toISOString(),
+        }
+      );
+    }
+    return api.getKnowledgeDoc(docId);
+  }
+
+  async function handleReplaceKnowledgeDoc(
+    docId: string,
+    req: { filename?: string; content?: string; content_base64?: string; confirm_dc3?: boolean }
+  ): Promise<KnowledgeDoc | void> {
+    if (offlineDemo) {
+      let updated: KnowledgeDoc | undefined;
+      setKnowledge((prev) =>
+        prev.map((d) => {
+          if (d.id !== docId) return d;
+          updated = { ...d, filename: req.filename || d.filename, content: req.content ?? d.content, version: (d.version ?? 1) + 1 };
+          return updated;
+        })
+      );
+      return updated;
+    }
+    return runWithErrorToast(async () => {
+      const res = await api.replaceKnowledgeDoc(docId, req);
+      await refreshAll();
+      return res;
+    });
+  }
+
+  async function handleUpdateKnowledgeDoc(
+    docId: string,
+    req: { agent_ids?: string[]; status?: string }
+  ): Promise<KnowledgeDoc | void> {
+    if (offlineDemo) {
+      let updated: KnowledgeDoc | undefined;
+      setKnowledge((prev) =>
+        prev.map((d) => {
+          if (d.id !== docId) return d;
+          updated = { ...d, ...req };
+          return updated;
+        })
+      );
+      return updated;
+    }
+    return runWithErrorToast(async () => {
+      const res = await api.updateKnowledgeDoc(docId, req);
+      await refreshAll();
+      return res;
+    });
+  }
+
+  async function handleDeleteKnowledge(docId: string, deleteDerived = true) {
     if (offlineDemo) {
       setKnowledge((prev) => prev.filter((d) => d.id !== docId));
       pushToast({ title: "자료와 색인을 즉시 완전히 삭제했어요.", importance: "normal" });
       return;
     }
     await runWithErrorToast(async () => {
-      await api.deleteKnowledge(docId);
+      await api.deleteKnowledgeDoc(docId, deleteDerived);
       await refreshAll();
       pushToast({ title: "자료와 색인을 즉시 완전히 삭제했어요.", importance: "normal" });
     });
+  }
+
+  async function handlePromoteTempDoc(docId: string) {
+    if (offlineDemo) {
+      setKnowledge((prev) => prev.map((d) => (d.id === docId ? { ...d, temporary: false, expires_at: undefined } : d)));
+      pushToast({ title: "임시 자료를 자료실에 영구 저장했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.promoteTempDoc(docId);
+      await refreshAll();
+      pushToast({ title: "임시 자료를 자료실에 영구 저장했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleReindexKnowledge() {
+    if (offlineDemo) {
+      pushToast({ title: "자료실 색인을 다시 만들었어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.reindexKnowledge();
+      await refreshAll();
+      pushToast({ title: "자료실 색인을 다시 만들었어요.", importance: "normal" });
+    });
+  }
+
+  async function handleAddMemory(req: {
+    agent_id?: string;
+    content: string;
+    subject?: "self" | "third_party";
+    subject_label?: string;
+    usage?: string;
+  }) {
+    if (offlineDemo) {
+      const ag = agents.find((a) => a.id === req.agent_id);
+      setMemories((prev) => [
+        {
+          id: `mem-${Date.now()}`,
+          agent_id: req.agent_id,
+          agent_name: ag?.name,
+          content: req.content,
+          provenance: "owner",
+          subject: req.subject ?? "self",
+          subject_label: req.subject_label,
+          created_at: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
+      pushToast({ title: "새 기억을 저장했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.addMemory(req);
+      await refreshAll();
+      pushToast({ title: "새 기억을 저장했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleConfirmMemory(memoryId: string) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.map((m) => (m.id === memoryId ? { ...m, provenance: "owner" } : m)));
+      pushToast({ title: "내 기억(owner)으로 확인했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.confirmMemory(memoryId);
+      await refreshAll();
+      pushToast({ title: "내 기억(owner)으로 확인했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleExtendMemory(memoryId: string, pin = true) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.map((m) => (m.id === memoryId ? { ...m, pinned: pin, expiring_soon: false } : m)));
+      pushToast({ title: "기억 보존 기간을 연장했어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.extendMemory(memoryId, pin);
+      await refreshAll();
+      pushToast({ title: "기억 보존 기간을 연장했어요.", importance: "normal" });
+    });
+  }
+
+  async function handleHoldMemory(memoryId: string, hold: boolean) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.map((m) => (m.id === memoryId ? { ...m, status: hold ? "held" : "active" } : m)));
+      pushToast({ title: hold ? "기억을 보류했어요." : "기억을 다시 사용해요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.holdMemory(memoryId, hold);
+      await refreshAll();
+      pushToast({ title: hold ? "기억을 보류했어요." : "기억을 다시 사용해요.", importance: "normal" });
+    });
+  }
+
+  async function handlePromoteMemoryToBrain(memoryId: string) {
+    if (offlineDemo) {
+      pushToast({ title: "선택한 기억을 에이전트 뇌 규칙으로 옮겼어요.", importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.promoteMemoryToBrain(memoryId);
+      await refreshAll();
+      pushToast({ title: "선택한 기억을 에이전트 뇌 규칙으로 옮겼어요.", importance: "normal" });
+    });
+  }
+
+  async function handleDeleteMemoriesBySubject(subjectLabel: string) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.filter((m) => m.subject_label !== subjectLabel));
+      pushToast({ title: `"${subjectLabel}"에 대한 기억을 모두 지웠어요.`, importance: "normal" });
+      return;
+    }
+    await runWithErrorToast(async () => {
+      await api.deleteMemoriesBySubject(subjectLabel);
+      await refreshAll();
+      pushToast({ title: `"${subjectLabel}"에 대한 기억을 모두 지웠어요.`, importance: "normal" });
+    });
+  }
+
+  async function handleDeleteAgentMemories(agentId: string, confirmText: string) {
+    if (offlineDemo) {
+      setMemories((prev) => prev.filter((m) => m.agent_id !== agentId));
+      pushToast({ title: "선택한 에이전트의 기억을 모두 지웠어요.", importance: "normal" });
+      return;
+    }
+    await withReauthRetry(
+      async (token) => {
+        await api.deleteAgentMemories(agentId, confirmText, token || "");
+      },
+      {
+        explicitReason: "에이전트의 기억을 모두 지우려면 본인 재확인이 필요해요.",
+        boundKind: "memory_wipe",
+        targetId: agentId,
+      }
+    );
+    await refreshAll();
+    pushToast({ title: "선택한 에이전트의 기억을 모두 지웠어요.", importance: "normal" });
+  }
+
+  async function handleRecheckSandbox(): Promise<SandboxStatus> {
+    if (offlineDemo) {
+      const next: SandboxStatus = { ...sandboxStatus, last_checked_at: new Date().toISOString() };
+      setSandboxStatus(next);
+      return next;
+    }
+    const next = await api.recheckSandbox();
+    setSandboxStatus(next);
+    return next;
+  }
+
+  async function handleLoadSandboxRecords(): Promise<SandboxRecord[]> {
+    if (offlineDemo) return sandboxRecords;
+    const list = await api.getSandboxRecords(50);
+    setSandboxRecords(list);
+    return list;
+  }
+
+  async function handleGetConnectionDisconnectPreview(connId: string): Promise<ConnectionDisconnectPreview> {
+    if (offlineDemo) {
+      return { connection_id: connId, doc_count: 0, memory_count: 0, affected_agents: [] };
+    }
+    return api.getConnectionDisconnectPreview(connId);
+  }
+
+  async function handleDeleteNotification(id: string) {
+    const prevList = notifications;
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+    if (!offlineDemo) {
+      try {
+        await api.deleteNotification(id);
+      } catch (err) {
+        setNotifications(prevList);
+        pushToast({
+          title: "알림을 삭제하지 못했어요",
+          body: err instanceof Error ? err.message : "잠시 후 다시 시도해 주세요.",
+          importance: "normal",
+        });
+      }
+    }
   }
 
   async function handleUpdateMemory(memoryId: string, content: string) {
@@ -2551,6 +3415,8 @@ export function App() {
       try {
         await api.updateSettings({
           theme: next.theme,
+          font_size_scale: next.font_size_scale ?? "normal",
+          timezone: next.timezone ?? user?.timezone,
           sound_enabled: next.sound_enabled,
           quiet_hours_enabled: next.quiet_hours_enabled,
           quiet_start: next.quiet_start,
@@ -2573,18 +3439,13 @@ export function App() {
   }
 
   function handleToggleThemeQuick() {
-    const next: UserSettings = { ...settings, theme: settings.theme === "light" ? "dark" : "light" };
+    const nextTheme = settings.theme === "dark" ? "light" : "dark";
+    const next: UserSettings = { ...settings, theme: nextTheme };
     void handleUpdateSettings(next).catch(() => undefined);
   }
 
   function handleOpenInbox() {
-    setRoute({ screen: "home" });
-    window.setTimeout(() => {
-      const el = document.getElementById("inbox-heading");
-      if (el && typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ behavior: "smooth" });
-      }
-    }, 50);
+    setRoute({ screen: "notifications" });
   }
 
   // ---- Render Gates ----
@@ -2623,13 +3484,23 @@ export function App() {
       ? "activity"
       : route.screen === "approvals"
         ? "approvals"
-        : route.screen === "market"
-          ? "market"
-          : route.screen === "security"
-            ? "security"
-            : route.screen === "settings"
-              ? "settings"
-              : "home";
+        : route.screen === "notifications"
+          ? "notifications"
+          : route.screen === "market"
+            ? "market"
+            : route.screen === "security"
+              ? "security"
+              : route.screen === "settings"
+                ? "settings"
+                : "home";
+
+  const currentWsRole = (
+    workspaces.find((w) => w.id === workspace?.id)?.role ??
+    workspace?.role ??
+    user?.role ??
+    "owner"
+  ).toLowerCase();
+  const isViewerRole = currentWsRole === "viewer";
 
   const pendingApprovalCount = approvals.filter((a) => a.status === "pending").length;
   const unreadNotificationCount = notifications.filter((n) => !n.read).length;
@@ -2678,17 +3549,23 @@ export function App() {
             onToggleAgentState={handleToggleAgentState}
             onUnpauseAgent={handleUnpauseAgent}
             onEmergencyStop={handleEmergencyStop}
+            onGetAgentDeleteImpact={handleGetAgentDeleteImpact}
             onDeleteAgent={handleDeleteAgent}
+            onRestoreAgent={handleRestoreAgent}
             onGoApprovals={() => setRoute({ screen: "approvals" })}
+            onGoNotifications={() => setRoute({ screen: "notifications" })}
             onMarkAllRead={handleMarkAllRead}
           />
         )}
 
         {route.screen === "create" && (
           <CreateAgentWizard
+            templates={templates}
             onCancel={() => setRoute({ screen: "home" })}
             onCreate={handleCreateAgent}
+            onActivateAgent={handleActivateNewAgent}
             onPreviewRun={handlePreviewRun}
+            onTestSavedAgent={handleTestSavedAgent}
           />
         )}
 
@@ -2699,6 +3576,10 @@ export function App() {
             connections={connections}
             modelProviders={modelProviders}
             triggers={triggersByAgent[activeAgent.id] ?? []}
+            slotTable={slotTable}
+            guardBlocksEnabled={guardBlocksEnabled}
+            workingCopy={workingCopyByAgent[activeAgent.id] ?? null}
+            labelMoves={labelMovesByAgent[activeAgent.id] ?? []}
             onSwitchSubTab={(subTab) =>
               subTab === "activity"
                 ? setRoute({ screen: "activity", agentFilter: activeAgent.id })
@@ -2706,18 +3587,36 @@ export function App() {
             }
             onGoMarket={(slot) => setRoute({ screen: "market", slotFilter: slot })}
             onGoSettings={() => setRoute({ screen: "settings" })}
-            onSaveAssembly={(blocks, saveAsCandidate) =>
-              handleSaveAssembly(activeAgent.id, blocks, saveAsCandidate)
+            onSaveAssembly={(blocks, saveAsCandidate, reason) =>
+              handleSaveAssembly(activeAgent.id, blocks, saveAsCandidate, reason)
             }
+            onSaveWorkingCopy={(blocks, baseRevId) =>
+              handleSaveWorkingCopy(activeAgent.id, blocks, baseRevId)
+            }
+            onDiscardWorkingCopy={() => handleDiscardWorkingCopy(activeAgent.id)}
+            onValidateAssembly={(blocks) => handleValidateAssembly(activeAgent.id, blocks)}
+            onDiffRevisions={(fromId, toId) => handleDiffRevisions(activeAgent.id, fromId, toId)}
+            onDiscardCandidateRevision={() => handleDiscardCandidateRevision(activeAgent.id)}
             onPromoteRevision={(revId) => handlePromoteRevision(activeAgent.id, revId)}
-            onRollbackRevision={(revId) => handleRollbackRevision(activeAgent.id, revId)}
-            onTestRun={(msg) => handleTestRunFromAssembly(activeAgent.id, msg)}
-            onCompare={(inputText, revA, revB) => handleCompare(activeAgent.id, inputText, revA, revB)}
-            onPickCompareWinner={(batchId, winner) =>
-              handlePickCompareWinner(activeAgent.id, batchId, winner)
+            onRollbackRevision={(revId, assemblyOnly) =>
+              handleRollbackRevision(activeAgent.id, revId, assemblyOnly)
+            }
+            onTestRun={(msg, target) => handleTestRunFromAssembly(activeAgent.id, msg, target)}
+            onCompare={(inputText, revA, revB, inputs) =>
+              handleCompare(activeAgent.id, inputText, revA, revB, inputs)
+            }
+            onPickCompareWinner={(batchId, winner, choices) =>
+              handlePickCompareWinner(activeAgent.id, batchId, winner, choices)
             }
             onCreateTrigger={(input) => handleCreateTrigger(activeAgent.id, input)}
             onDeleteTrigger={(triggerId) => handleDeleteTrigger(activeAgent.id, triggerId)}
+            onPinTrigger={(triggerId, revisionId) =>
+              handlePinTrigger(activeAgent.id, triggerId, revisionId)
+            }
+            onUnpinTrigger={(triggerId) => handleUnpinTrigger(activeAgent.id, triggerId)}
+            onUpdateAgentMemorySettings={(patch) =>
+              handleUpdateAgentMemorySettings(activeAgent.id, patch)
+            }
           />
         )}
 
@@ -2726,21 +3625,34 @@ export function App() {
             agent={activeAgent}
             currentBrain={
               brainCache[activeAgent.id]?.current ??
-              (activeAgent.brain ? normalizeBrainVersion(activeAgent.brain as unknown as Record<string, unknown>) : undefined)
+              (activeAgent.brain
+                ? normalizeBrainVersion(activeAgent.brain as unknown as Record<string, unknown>)
+                : undefined)
             }
             versions={
               brainCache[activeAgent.id]?.versions ??
               activeAgent.brain_versions ??
               (activeAgent.brain ? [activeAgent.brain] : [])
             }
+            serverDraft={brainDraftByAgent[activeAgent.id] ?? null}
+            labelMoves={brainCache[activeAgent.id]?.labelMoves ?? []}
+            lockedAlwaysApprove={brainCache[activeAgent.id]?.lockedAlwaysApprove}
+            workspaceAutonomyCap={activeAgent.workspace_autonomy_cap}
+            isViewer={isViewerRole}
             onSwitchSubTab={(subTab) =>
               subTab === "activity"
                 ? setRoute({ screen: "activity", agentFilter: activeAgent.id })
                 : setRoute({ screen: "agent", agentId: activeAgent.id, subTab })
             }
             onSaveBrain={(input) => handleSaveBrain(activeAgent.id, input)}
+            onSaveBrainDraft={(input) => handleSaveBrainDraft(activeAgent.id, input)}
+            onDiscardBrainDraft={() => handleDiscardBrainDraft(activeAgent.id)}
+            onTestBrain={(inputText, draft) => handleTestBrain(activeAgent.id, inputText, draft)}
+            onSetBrainVersionHidden={(verNum, hidden) =>
+              handleSetBrainVersionHidden(activeAgent.id, verNum, hidden)
+            }
             onRollbackBrain={(verNum) => handleRollbackBrain(activeAgent.id, verNum)}
-            onDiffBrain={(fromV, toV) => handleDiffBrain(activeAgent.id, fromV, toV)}
+            onDiffBrain={(fromV, toV, mode) => handleDiffBrain(activeAgent.id, fromV, toV, mode)}
           />
         )}
 
@@ -2755,9 +3667,26 @@ export function App() {
                 ? setRoute({ screen: "activity", agentFilter: activeAgent.id })
                 : setRoute({ screen: "agent", agentId: activeAgent.id, subTab })
             }
+            onOpenRunTimeline={(runId) =>
+              setRoute({ screen: "activity", agentFilter: activeAgent.id, runId })
+            }
             onGoSettings={() => setRoute({ screen: "settings" })}
             onSendMessage={(msg, isTest) => handleSendChat(activeAgent.id, msg, isTest)}
-            onUploadAttachment={(filename, content) => handleUploadKnowledge({ filename, content })}
+            onDeleteMessage={(msgId) => handleDeleteChatMessage(activeAgent.id, msgId)}
+            onUploadAttachment={(filename, content, opts) =>
+              handleUploadKnowledge({
+                filename,
+                content: opts?.content_base64 ? undefined : content,
+                content_base64: opts?.content_base64,
+                temporary: opts?.temporary ?? true,
+                agent_ids: opts?.agent_ids ?? [activeAgent.id],
+                conversation_id: opts?.conversation_id,
+              })
+            }
+            onPromoteTempDoc={handlePromoteTempDoc}
+            onConfirmForgetCard={(cardId, selectedIds, cancel) =>
+              handleConfirmForgetCard(activeAgent.id, cardId, selectedIds, cancel)
+            }
             onDecideApproval={handleDecideApproval}
             onResumeAgent={handleResumeAgent}
             onUnpauseAgent={handleUnpauseAgent}
@@ -2769,15 +3698,39 @@ export function App() {
             agents={agents}
             runs={runs}
             pendingApprovals={approvals}
+            triggers={allTriggers}
+            triggersError={triggersLoadError}
+            connections={connections}
             initialAgentFilter={route.agentFilter}
+            initialRunId={route.runId}
             onEmergencyStop={handleEmergencyStop}
+            onPauseTrigger={handlePauseTrigger}
+            onResumeTrigger={handleResumeTrigger}
             onGoApprovals={() => setRoute({ screen: "approvals" })}
+            onGoSecurity={() => setRoute({ screen: "security" })}
             onRefreshRuns={refreshAll}
           />
         )}
 
         {route.screen === "approvals" && (
           <ApprovalsScreen approvals={approvals} onDecide={handleDecideApproval} />
+        )}
+
+        {route.screen === "notifications" && (
+          <NotificationsScreen
+            notifications={notifications}
+            agents={agents}
+            approvals={approvals}
+            onMarkAllRead={handleMarkAllRead}
+            onDeleteNotification={handleDeleteNotification}
+            onEmergencyStop={handleEmergencyStop}
+            onGoApprovals={() => setRoute({ screen: "approvals" })}
+            onGoSecurity={() => setRoute({ screen: "security" })}
+            onOpenRunTimeline={(agentId, runId) =>
+              setRoute({ screen: "activity", agentFilter: agentId, runId })
+            }
+            onOpenAgentChat={(agentId) => setRoute({ screen: "agent", agentId, subTab: "chat" })}
+          />
         )}
 
         {route.screen === "market" && (
@@ -2819,22 +3772,45 @@ export function App() {
         {route.screen === "security" && (
           <SecurityCenterScreen
             user={user}
+            agents={agents}
+            pendingApprovals={approvals}
+            installedPlugins={installedMarketplace.length > 0 ? installedMarketplace : marketplace.filter((p) => p.installed)}
             sandboxStatus={sandboxStatus}
+            sandboxRecords={sandboxRecords}
             auditStatus={auditStatus}
             guardEvents={guardEvents}
             connections={connections}
             knowledge={knowledge}
             memories={memories}
             onGoSettings={() => setRoute({ screen: "settings" })}
+            onGoApprovals={() => setRoute({ screen: "approvals" })}
+            onOpenRunTimeline={(agentId, runId) =>
+              setRoute({ screen: "activity", agentFilter: agentId, runId })
+            }
             onVerifyAudit={handleVerifyAudit}
+            onRecheckSandbox={handleRecheckSandbox}
+            onLoadSandboxRecords={handleLoadSandboxRecords}
+            onRevokePluginConsent={handleRevokePluginConsent}
             onAddConnection={handleAddConnection}
             onTestConnection={handleTestConnection}
             onUpdateConnection={handleUpdateConnection}
+            onGetConnectionDisconnectPreview={handleGetConnectionDisconnectPreview}
             onDeleteConnection={handleDeleteConnection}
             onUploadKnowledge={handleUploadKnowledge}
+            onGetKnowledgeDoc={handleGetKnowledgeDoc}
+            onReplaceKnowledgeDoc={handleReplaceKnowledgeDoc}
+            onUpdateKnowledgeDoc={handleUpdateKnowledgeDoc}
             onDeleteKnowledge={handleDeleteKnowledge}
+            onReindexKnowledge={handleReindexKnowledge}
+            onAddMemory={handleAddMemory}
             onUpdateMemory={handleUpdateMemory}
+            onConfirmMemory={handleConfirmMemory}
+            onExtendMemory={handleExtendMemory}
+            onHoldMemory={handleHoldMemory}
+            onPromoteMemoryToBrain={handlePromoteMemoryToBrain}
             onDeleteMemory={handleDeleteMemory}
+            onDeleteMemoriesBySubject={handleDeleteMemoriesBySubject}
+            onDeleteAgentMemories={handleDeleteAgentMemories}
           />
         )}
 

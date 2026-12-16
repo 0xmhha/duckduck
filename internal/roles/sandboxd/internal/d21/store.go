@@ -44,39 +44,49 @@ type ExportArtifact struct {
 	WorkspaceID string    `json:"workspace_id"`
 	SandboxID   string    `json:"sandbox_id"`
 	RunID       string    `json:"run_id,omitempty"`
+	AgentID     string    `json:"agent_id,omitempty"` // F-103 agent cascade cleanup ownership
 	SourceKind  string    `json:"source_kind"`
 	TargetID    string    `json:"target_id,omitempty"`
 	SizeBytes   int       `json:"size_bytes"`
-	Published   bool      `json:"published,omitempty"` // F-552 AC-552-3: published plugin_check survives Run delete
+	Published   bool      `json:"published,omitempty"` // F-552 AC-552-3: published plugin_check survives Run/Agent delete
 	CreatedAt   time.Time `json:"created_at"`
 }
 
 type persistedState struct {
-	Records   map[string]*rpc.SandboxRecordDTO `json:"records"`
-	Scans     map[string]*rpc.IsolationScanDTO `json:"scans"`
-	Artifacts map[string]*ExportArtifact       `json:"artifacts"`
-	Published map[string]bool                  `json:"published_plugin_scans,omitempty"` // scanID -> published
+	Records       map[string]*rpc.SandboxRecordDTO `json:"records"`
+	Scans         map[string]*rpc.IsolationScanDTO `json:"scans"`
+	Artifacts     map[string]*ExportArtifact       `json:"artifacts"`
+	Published     map[string]bool                  `json:"published_plugin_scans,omitempty"` // scanID -> published
+	SandboxAgents map[string]string                `json:"sandbox_agents,omitempty"`         // sandboxID -> agentID (F-103)
+	ScanAgents    map[string]string                `json:"scan_agents,omitempty"`            // scanID -> agentID (F-103)
+	RunAgents     map[string]string                `json:"run_agents,omitempty"`             // wsID\x00runID -> agentID (F-103)
 }
 
 // Store persists workspace-scoped D-21 sandbox records, isolation scans, and artifact metadata.
 type Store struct {
-	mu        sync.RWMutex
-	dataPath  string
-	keyPath   string
-	dek       []byte
-	records   map[string]*rpc.SandboxRecordDTO
-	scans     map[string]*rpc.IsolationScanDTO
-	artifacts map[string]*ExportArtifact
-	published map[string]bool
+	mu            sync.RWMutex
+	dataPath      string
+	keyPath       string
+	dek           []byte
+	records       map[string]*rpc.SandboxRecordDTO
+	scans         map[string]*rpc.IsolationScanDTO
+	artifacts     map[string]*ExportArtifact
+	published     map[string]bool
+	sandboxAgents map[string]string
+	scanAgents    map[string]string
+	runAgents     map[string]string
 }
 
 // NewStore opens or initializes an encrypted D-21 store inside dataDir (or memory-only if empty).
 func NewStore(dataDir string) (*Store, error) {
 	s := &Store{
-		records:   make(map[string]*rpc.SandboxRecordDTO),
-		scans:     make(map[string]*rpc.IsolationScanDTO),
-		artifacts: make(map[string]*ExportArtifact),
-		published: make(map[string]bool),
+		records:       make(map[string]*rpc.SandboxRecordDTO),
+		scans:         make(map[string]*rpc.IsolationScanDTO),
+		artifacts:     make(map[string]*ExportArtifact),
+		published:     make(map[string]bool),
+		sandboxAgents: make(map[string]string),
+		scanAgents:    make(map[string]string),
+		runAgents:     make(map[string]string),
 	}
 	if strings.TrimSpace(dataDir) != "" {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -120,6 +130,29 @@ func RedactTarget(raw string) string {
 	}
 	scrubbed, _ := obs.ScrubString(t)
 	return scrubbed
+}
+
+// BindAgent associates a sandboxID and/or runID within workspaceID with agentID for F-103 cascade cleanup.
+func (s *Store) BindAgent(workspaceID, agentID, sandboxID, runID string) {
+	ag := strings.TrimSpace(agentID)
+	if ag == "" {
+		return
+	}
+	ws := strings.TrimSpace(workspaceID)
+	sbx := strings.TrimSpace(sandboxID)
+	rid := strings.TrimSpace(runID)
+	if sbx == "" && (ws == "" || rid == "") {
+		return
+	}
+	s.mu.Lock()
+	if sbx != "" {
+		s.sandboxAgents[sbx] = ag
+	}
+	if ws != "" && rid != "" {
+		s.runAgents[runAgentKey(ws, rid)] = ag
+	}
+	_ = s.persistLocked()
+	s.mu.Unlock()
 }
 
 // RecordSandbox upserts a Sandbox Record (E-77).
@@ -206,6 +239,15 @@ func (s *Store) RecordScan(scan rpc.IsolationScanDTO, publishedPlugin bool) rpc.
 	if publishedPlugin && cp.SourceKind == SourcePluginCheck {
 		s.published[cp.ScanID] = true
 	}
+	if cp.SourceKind != SourcePluginCheck {
+		if ag := s.sandboxAgents[cp.SandboxID]; ag != "" {
+			s.scanAgents[cp.ScanID] = ag
+		} else if cp.WorkspaceID != "" && cp.RunOrCheckID != "" {
+			if ag := s.runAgents[runAgentKey(cp.WorkspaceID, cp.RunOrCheckID)]; ag != "" {
+				s.scanAgents[cp.ScanID] = ag
+			}
+		}
+	}
 	_ = s.persistLocked()
 	s.mu.Unlock()
 	return cp
@@ -221,10 +263,82 @@ func (s *Store) RecordArtifact(art ExportArtifact) ExportArtifact {
 	}
 	s.mu.Lock()
 	cp := art
+	if ag := strings.TrimSpace(cp.AgentID); ag != "" {
+		cp.AgentID = ag
+		if cp.SandboxID != "" && cp.SourceKind != SourcePluginCheck {
+			s.sandboxAgents[cp.SandboxID] = ag
+		}
+		if cp.WorkspaceID != "" && cp.RunID != "" && cp.SourceKind != SourcePluginCheck {
+			s.runAgents[runAgentKey(cp.WorkspaceID, cp.RunID)] = ag
+		}
+	} else if cp.SourceKind != SourcePluginCheck {
+		if ag := s.sandboxAgents[cp.SandboxID]; ag != "" {
+			cp.AgentID = ag
+		} else if cp.WorkspaceID != "" && cp.RunID != "" {
+			if ag := s.runAgents[runAgentKey(cp.WorkspaceID, cp.RunID)]; ag != "" {
+				cp.AgentID = ag
+			}
+		}
+	}
 	s.artifacts[cp.ArtifactID] = &cp
 	_ = s.persistLocked()
 	s.mu.Unlock()
 	return cp
+}
+
+// ListArtifactsByWorkspace returns strictly workspace-scoped E-79 export artifacts.
+func (s *Store) ListArtifactsByWorkspace(workspaceID string) []ExportArtifact {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil
+	}
+	s.mu.RLock()
+	var out []ExportArtifact
+	for _, a := range s.artifacts {
+		if a != nil && a.WorkspaceID == workspaceID {
+			out = append(out, *a)
+		}
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+// RunIDsForAgent returns sorted unique RunIDs associated with (workspaceID, agentID) inside D-21.
+func (s *Store) RunIDsForAgent(workspaceID, agentID string) []string {
+	s.mu.RLock()
+	_, runIDs := s.collectAgentTargetsLocked(workspaceID, agentID)
+	s.mu.RUnlock()
+	if len(runIDs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(runIDs))
+	for rid := range runIDs {
+		out = append(out, rid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SandboxIDsForAgent returns sorted unique SandboxIDs associated with (workspaceID, agentID) inside D-21.
+func (s *Store) SandboxIDsForAgent(workspaceID, agentID string) []string {
+	s.mu.RLock()
+	sbxIDs, _ := s.collectAgentTargetsLocked(workspaceID, agentID)
+	s.mu.RUnlock()
+	if len(sbxIDs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(sbxIDs))
+	for sid := range sbxIDs {
+		out = append(out, sid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// DeleteByAgent deletes all D-21 records, scans, and artifacts belonging to (workspaceID, agentID),
+// strictly preserving published plugin_check entries per AC-552-3 (F-103).
+func (s *Store) DeleteByAgent(workspaceID, agentID string) int {
+	return s.Cleanup("agent", workspaceID, "", agentID, time.Now().UTC())
 }
 
 // ListByWorkspace returns strictly workspace-scoped D-21 sandbox records and isolation scans (SR-51).
@@ -264,8 +378,9 @@ func (s *Store) ListByWorkspace(workspaceID string, limit int) (records []rpc.Sa
 	return records, scans
 }
 
-// Cleanup deletes D-21 records matching the requested F-552 scope:
+// Cleanup deletes D-21 records matching the requested F-552 / F-103 scope:
 //   - "run": delete Run's E-77/E-78/E-79 (strictly preserving published plugin_check scans, AC-552-3!)
+//   - "agent": delete Agent's E-77/E-78/E-79 in workspaceID (by AgentID or RunID owned by that agent), strictly preserving public plugin_check (F-103 / AC-552-3)
 //   - "data_item": immediately physically delete doc/URL scan & artifact records (OD-127, OD-131)
 //   - "connection": delete connection-linked scan & sandbox records
 //   - "workspace": delete ALL workspace records, scans, and artifacts
@@ -294,12 +409,14 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 		for id, r := range s.records {
 			if r.WorkspaceID == workspaceID && r.RunID == runID && r.SourceKind != SourcePluginCheck {
 				delete(s.records, id)
+				delete(s.sandboxAgents, id)
 				deleted++
 			}
 		}
 		for id, sc := range s.scans {
 			if sc.WorkspaceID == workspaceID && sc.RunOrCheckID == runID && !(sc.SourceKind == SourcePluginCheck && s.published[id]) {
 				delete(s.scans, id)
+				delete(s.scanAgents, id)
 				deleted++
 			}
 		}
@@ -307,6 +424,72 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 			if a.WorkspaceID == workspaceID && a.RunID == runID && !(a.SourceKind == SourcePluginCheck && a.Published) {
 				delete(s.artifacts, id)
 				deleted++
+			}
+		}
+		if workspaceID != "" && runID != "" {
+			delete(s.runAgents, runAgentKey(workspaceID, runID))
+		}
+
+	case "agent":
+		ws := strings.TrimSpace(workspaceID)
+		ag := strings.TrimSpace(targetID)
+		if ws != "" && ag != "" {
+			sbxIDs, runIDs := s.collectAgentTargetsLocked(ws, ag)
+			for id, r := range s.records {
+				if r == nil || r.WorkspaceID != ws || r.SourceKind == SourcePluginCheck {
+					continue
+				}
+				if hasKey(sbxIDs, r.SandboxID) ||
+					(r.RunID != "" && hasKey(runIDs, r.RunID)) ||
+					(r.SourceKind != SourceKnowledgeUpload && r.TargetID == ag) {
+					delete(s.records, id)
+					delete(s.sandboxAgents, id)
+					deleted++
+				}
+			}
+			for id, sc := range s.scans {
+				if sc == nil || sc.WorkspaceID != ws {
+					continue
+				}
+				// AC-552-3: preserve public/published plugin_check records & scans.
+				if sc.SourceKind == SourcePluginCheck {
+					continue
+				}
+				if s.scanAgents[id] == ag ||
+					hasKey(sbxIDs, sc.SandboxID) ||
+					(sc.RunOrCheckID != "" && hasKey(runIDs, sc.RunOrCheckID)) ||
+					(sc.SourceKind != SourceKnowledgeUpload && sc.TargetID == ag) {
+					delete(s.scans, id)
+					delete(s.scanAgents, id)
+					deleted++
+				}
+			}
+			for id, a := range s.artifacts {
+				if a == nil || a.WorkspaceID != ws {
+					continue
+				}
+				// AC-552-3: preserve public/published plugin_check artifacts.
+				if a.SourceKind == SourcePluginCheck {
+					continue
+				}
+				if a.AgentID == ag ||
+					hasKey(sbxIDs, a.SandboxID) ||
+					(a.RunID != "" && hasKey(runIDs, a.RunID)) ||
+					(a.SourceKind != SourceKnowledgeUpload && a.TargetID == ag) {
+					delete(s.artifacts, id)
+					deleted++
+				}
+			}
+			for sid := range sbxIDs {
+				if s.sandboxAgents[sid] == ag {
+					delete(s.sandboxAgents, sid)
+				}
+			}
+			for rid := range runIDs {
+				k := runAgentKey(ws, rid)
+				if s.runAgents[k] == ag {
+					delete(s.runAgents, k)
+				}
 			}
 		}
 
@@ -354,6 +537,7 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 		for id, r := range s.records {
 			if r.WorkspaceID == workspaceID {
 				delete(s.records, id)
+				delete(s.sandboxAgents, id)
 				deleted++
 			}
 		}
@@ -361,6 +545,7 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 			if sc.WorkspaceID == workspaceID {
 				delete(s.scans, id)
 				delete(s.published, id)
+				delete(s.scanAgents, id)
 				deleted++
 			}
 		}
@@ -368,6 +553,14 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 			if a.WorkspaceID == workspaceID {
 				delete(s.artifacts, id)
 				deleted++
+			}
+		}
+		if workspaceID != "" {
+			wsPrefix := workspaceID + "\x00"
+			for k := range s.runAgents {
+				if strings.HasPrefix(k, wsPrefix) {
+					delete(s.runAgents, k)
+				}
 			}
 		}
 
@@ -430,15 +623,100 @@ func (s *Store) Cleanup(scope, workspaceID, runID, targetID string, now time.Tim
 	return deleted
 }
 
+func (s *Store) collectAgentTargetsLocked(workspaceID, agentID string) (map[string]struct{}, map[string]struct{}) {
+	sbxIDs := make(map[string]struct{})
+	runIDs := make(map[string]struct{})
+	ws := strings.TrimSpace(workspaceID)
+	ag := strings.TrimSpace(agentID)
+	if ws == "" || ag == "" {
+		return sbxIDs, runIDs
+	}
+
+	wsPrefix := ws + "\x00"
+	for k, owner := range s.runAgents {
+		if owner == ag && strings.HasPrefix(k, wsPrefix) {
+			if rid := strings.TrimPrefix(k, wsPrefix); rid != "" {
+				runIDs[rid] = struct{}{}
+			}
+		}
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		for _, a := range s.artifacts {
+			if a == nil || a.WorkspaceID != ws || a.SourceKind == SourcePluginCheck {
+				continue
+			}
+			if a.AgentID == ag ||
+				(a.SandboxID != "" && (s.sandboxAgents[a.SandboxID] == ag || hasKey(sbxIDs, a.SandboxID))) ||
+				(a.RunID != "" && hasKey(runIDs, a.RunID)) ||
+				(a.SourceKind != SourceKnowledgeUpload && a.TargetID == ag) {
+				if a.SandboxID != "" {
+					sbxIDs[a.SandboxID] = struct{}{}
+				}
+				if a.RunID != "" {
+					runIDs[a.RunID] = struct{}{}
+				}
+			}
+		}
+		for _, r := range s.records {
+			if r == nil || r.WorkspaceID != ws || r.SourceKind == SourcePluginCheck {
+				continue
+			}
+			if (r.SandboxID != "" && (s.sandboxAgents[r.SandboxID] == ag || hasKey(sbxIDs, r.SandboxID))) ||
+				(r.RunID != "" && hasKey(runIDs, r.RunID)) ||
+				(r.SourceKind != SourceKnowledgeUpload && r.TargetID == ag) {
+				if r.SandboxID != "" {
+					sbxIDs[r.SandboxID] = struct{}{}
+				}
+				if r.RunID != "" {
+					runIDs[r.RunID] = struct{}{}
+				}
+			}
+		}
+		for id, sc := range s.scans {
+			if sc == nil || sc.WorkspaceID != ws || sc.SourceKind == SourcePluginCheck {
+				continue
+			}
+			if s.scanAgents[id] == ag ||
+				(sc.SandboxID != "" && (s.sandboxAgents[sc.SandboxID] == ag || hasKey(sbxIDs, sc.SandboxID))) ||
+				(sc.RunOrCheckID != "" && hasKey(runIDs, sc.RunOrCheckID)) ||
+				(sc.SourceKind != SourceKnowledgeUpload && sc.TargetID == ag) {
+				if sc.SandboxID != "" {
+					sbxIDs[sc.SandboxID] = struct{}{}
+				}
+				if sc.RunOrCheckID != "" {
+					runIDs[sc.RunOrCheckID] = struct{}{}
+				}
+			}
+		}
+	}
+	return sbxIDs, runIDs
+}
+
+func runAgentKey(workspaceID, runID string) string {
+	return workspaceID + "\x00" + runID
+}
+
+func hasKey(m map[string]struct{}, k string) bool {
+	if k == "" {
+		return false
+	}
+	_, ok := m[k]
+	return ok
+}
+
 func (s *Store) persistLocked() error {
 	if s.dataPath == "" || len(s.dek) == 0 {
 		return nil
 	}
 	ct, err := envelope.EncryptBody("sandbox.d21_store", "installation", "", "d21-v1", s.dek, persistedState{
-		Records:   s.records,
-		Scans:     s.scans,
-		Artifacts: s.artifacts,
-		Published: s.published,
+		Records:       s.records,
+		Scans:         s.scans,
+		Artifacts:     s.artifacts,
+		Published:     s.published,
+		SandboxAgents: s.sandboxAgents,
+		ScanAgents:    s.scanAgents,
+		RunAgents:     s.runAgents,
 	})
 	if err != nil {
 		return err
@@ -473,6 +751,15 @@ func (s *Store) loadLocked() error {
 	}
 	if st.Published != nil {
 		s.published = st.Published
+	}
+	if st.SandboxAgents != nil {
+		s.sandboxAgents = st.SandboxAgents
+	}
+	if st.ScanAgents != nil {
+		s.scanAgents = st.ScanAgents
+	}
+	if st.RunAgents != nil {
+		s.runAgents = st.RunAgents
 	}
 	return nil
 }

@@ -569,6 +569,17 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request, ra 
 		writeError(w, http.StatusBadRequest, "profile_update_failed", err.Error())
 		return
 	}
+	// F-711: Sync profile timezone to user notification/quiet-hours settings immediately.
+	if tz := strings.TrimSpace(req.Timezone); tz != "" {
+		s.mu.Lock()
+		st, ok := s.settingsByAcct[ra.principal.AccountID]
+		if !ok || st.Theme == "" {
+			st = DefaultUserSettings()
+		}
+		st.Timezone = tz
+		s.settingsByAcct[ra.principal.AccountID] = st
+		s.mu.Unlock()
+	}
 	s.persistState()
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "profile_changed",
@@ -631,6 +642,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, status, "password_change_failed", mapAuthError(err))
 		return
 	}
+	s.notifyRouter.DisconnectAccount(ra.principal.AccountID)
 	s.persistState()
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "session_revoked",
@@ -912,6 +924,7 @@ func (s *Server) handleAdminResetUser(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, http.StatusBadRequest, "reset_failed", err.Error())
 		return
 	}
+	s.notifyRouter.DisconnectAccount(targetAccountID)
 	s.persistState()
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "admin_account_reset",
@@ -1008,6 +1021,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, ra 
 		writeError(w, http.StatusNotFound, "not_found", "세션을 찾을 수 없어요.")
 		return
 	}
+	s.notifyRouter.DisconnectSession(sessionID)
 	s.persistState()
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "session_revoked",
@@ -1026,6 +1040,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, ra 
 
 func (s *Server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request, ra reqAuth) {
 	s.authSvc.RevokeAllSessions(ra.principal.AccountID)
+	s.notifyRouter.DisconnectAccount(ra.principal.AccountID)
 	s.persistState()
 	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 		EventKind:      "session_revoked",
@@ -1158,6 +1173,8 @@ func (s *Server) handleRemoveWorkspaceMember(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotFound, "not_found", "구성원을 찾을 수 없어요.")
 		return
 	}
+	// F-702: Immediately disconnect active SSE streams for removed member in this workspace.
+	s.notifyRouter.DisconnectWorkspaceMember(wsID, targetAcctID)
 	// Disconnect connections owned by the removed member in wsID (F-808/F-813).
 	s.mu.RLock()
 	var connIDs []string
@@ -1296,6 +1313,7 @@ func (s *Server) handleDecideOwnerApproval(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		Decision    string `json:"decision"` // approve | reject
 		ReauthToken string `json:"reauth_token"`
+		AckDrift    bool   `json:"ack_drift"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -1330,6 +1348,37 @@ func (s *Server) handleDecideOwnerApproval(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusForbidden, "reauth_required", "완화 요청을 승인하려면 소유자 본인 재확인이 필요해요.")
 			return
 		}
+		// F-215 / F-140: Apply frozen Brain/Assembly relaxation change (with drift detection & ack_drift gate).
+		if item.FrozenBrain != nil || len(item.FrozenBlocks) > 0 {
+			appliedPayload, status, errCode, err := s.applyApprovedRelaxRequest(r.Context(), ra, item, body.AckDrift)
+			if err != nil {
+				if appliedPayload != nil {
+					writeJSON(w, status, appliedPayload)
+					return
+				}
+				writeError(w, status, errCode, err.Error())
+				return
+			}
+			s.mu.RLock()
+			cp := *item
+			s.mu.RUnlock()
+			_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+				EventKind:      "owner_approval_decided",
+				WorkspaceID:    wsID,
+				ActorKind:      "person",
+				ActorAccountID: ra.principal.AccountID,
+				TargetRefs:     []string{"relax_approval:" + reqID, "decision:" + cp.Status},
+				Result:         "ok",
+			})
+			if appliedPayload == nil {
+				appliedPayload = map[string]any{}
+			}
+			appliedPayload["id"] = cp.ID
+			appliedPayload["status"] = cp.Status
+			appliedPayload["owner_approval"] = cp
+			writeJSON(w, http.StatusOK, appliedPayload)
+			return
+		}
 	}
 
 	s.mu.Lock()
@@ -1337,6 +1386,8 @@ func (s *Server) handleDecideOwnerApproval(w http.ResponseWriter, r *http.Reques
 		item.Status = "approved"
 	} else {
 		item.Status = "rejected"
+		item.FrozenBrain = nil
+		item.FrozenBlocks = nil
 	}
 	_ = s.saveSnapshotLocked()
 	cp := *item

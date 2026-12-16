@@ -416,6 +416,7 @@ func TestPRBUserRequestIdempotencyAndConversationSerialization(t *testing.T) {
 	rec := cli.do(http.MethodPost, "/api/v1/agents", map[string]any{"name": "ChatBot", "template_id": "blank"}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// AC-301-2: Duplicate request_id returns exact prior Run ID and invokes engine ONLY ONCE!
 	r1 := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
@@ -501,6 +502,7 @@ func TestPRBWebhookTimestampReplayFIFOAndNoLeak(t *testing.T) {
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{"kind": "webhook", "name": "Hook"}, nil)
 	var whCreate struct {
@@ -598,6 +600,7 @@ func TestPRBTriggerIntakeGateAllPolicies(t *testing.T) {
 	}, nil)
 	var agL0 core.Agent
 	decodeBody(t, rec, &agL0)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+agL0.ID, map[string]any{"state": "active"}, nil)
 
 	decL0 := srv.EvaluateTriggerIntake(context.Background(), core.IntakeRequest{
 		WorkspaceID: wsID,
@@ -646,6 +649,7 @@ func TestPRBTriggerIntakeGateAllPolicies(t *testing.T) {
 	}, nil)
 	var agRate core.Agent
 	decodeBody(t, rec, &agRate)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+agRate.ID, map[string]any{"state": "active"}, nil)
 	for i := 1; i <= 10; i++ {
 		if r := cli.do(http.MethodPost, "/api/v1/agents/"+agRate.ID+"/chat", map[string]any{
 			"message": fmt.Sprintf("요청 %d", i),
@@ -665,6 +669,7 @@ func TestPRBTriggerIntakeGateAllPolicies(t *testing.T) {
 	}, nil)
 	var agPin core.Agent
 	decodeBody(t, rec, &agPin)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+agPin.ID, map[string]any{"state": "active"}, nil)
 	pinnedRevID := agPin.LiveRevisionID // r1 with Brain v1
 
 	// Create Brain v2 -> live moves to r2 (Brain v2), so Brain v1 can be erased!

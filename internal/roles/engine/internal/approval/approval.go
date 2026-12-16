@@ -1048,3 +1048,29 @@ func (s *GrantStore) RestoreRunGrants(runID string, grants []ThisRunGrant) {
 	copy(cp, grants)
 	s.runGrants[runID] = cp
 }
+
+// PurgeAgent removes all persistent site_until grants, always grants, and approved recipients
+// scoped to (workspaceID, agentID) during F-103 agent cascade deletion.
+func (s *GrantStore) PurgeAgent(workspaceID, agentID string) {
+	if s == nil || workspaceID == "" || agentID == "" {
+		return
+	}
+	prefix := workspaceID + "\x00" + agentID + "\x00"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, g := range s.siteGrants {
+		if g.WorkspaceID == workspaceID && g.AgentID == agentID {
+			delete(s.siteGrants, id)
+		}
+	}
+	for id, g := range s.alwaysGrants {
+		if g.WorkspaceID == workspaceID && g.AgentID == agentID {
+			delete(s.alwaysGrants, id)
+		}
+	}
+	for k := range s.approvedRecipients {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.approvedRecipients, k)
+		}
+	}
+}

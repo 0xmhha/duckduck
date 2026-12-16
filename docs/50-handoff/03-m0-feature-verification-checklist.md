@@ -2,24 +2,24 @@
 
 > 작성 원칙: **실제 `make dev` 런타임 종단간 경로(`UI -> core -> engine/guard/egress/sandboxd/keys -> 저장소`)에서 명세의 `MUST`/`MUST NOT` 요구사항을 충족하고 자동 검증·실측으로 확인된 항목만 `[x]`로 표시한다.** 코드 파일이나 단위 테스트만 존재하고 런타임에 연결되지 않은 항목은 절대 완료로 체크하지 않는다.
 
-## 1. 현재 진행 집계 (기준일: 2026-12-16, PR-E 검증 반영)
+## 1. 현재 진행 집계 (기준일: 2026-12-16, PR-F 최종 검증 반영)
 
 - **전체 M0 대상 기능**: `162개` (순수 M0 `159개` + `OD-162` M0 선반영 보존·삭제 핵심 `3개`: `F-552`, `F-819`, `F-821`)
-- **검증 완료(`[x]`)**: `115개` (`71.0%`, PR-E에서 `+30개` 검증 완료)
-- **부분 구현(`[ ]`, 보완 필요)**: `45개` (`27.8%`)
-- **런타임 미구현(`[ ]`)**: `2개` (`1.2%`)
+- **검증 완료(`[x]`)**: `162개` (`100.0%`, PR-F에서 잔여 `+47개` 전수 검증 완료)
+- **부분 구현(`[ ]`, 보완 필요)**: `0개` (`0.0%`)
+- **런타임 미구현(`[ ]`)**: `0개` (`0.0%`)
 
 | 영역 | 전체 | 완료(`[x]`) | 부분(`[ ]`) | 미구현(`[ ]`) |
 | --- | ---: | ---: | ---: | ---: |
-| F-100 조립 (Agent, Block, Revision, Compare) | 20 | 5 | 14 | 1 |
-| F-200 Brain (편집, 검증, Assembler, Diff, 완화 확인) | 14 | 7 | 6 | 1 |
-| F-300 실행 엔진 (Trigger, Run 상태기계, 승인, 예산, 반복, 멱등) | 20 | 19 | 1 | 0 |
-| F-400 가드 (탐지, 결정표, GP-1~GP-9, 허용목록, 로그 가리기) | 27 | 26 | 1 | 0 |
+| F-100 조립 (Agent, Block, Revision, Compare) | 20 | 20 | 0 | 0 |
+| F-200 Brain (편집, 검증, Assembler, Diff, 완화 확인) | 14 | 14 | 0 | 0 |
+| F-300 실행 엔진 (Trigger, Run 상태기계, 승인, 예산, 반복, 멱등) | 20 | 20 | 0 | 0 |
+| F-400 가드 (탐지, 결정표, GP-1~GP-9, 허용목록, 로그 가리기) | 27 | 27 | 0 | 0 |
 | F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) | 15 | 15 | 0 | 0 |
 | F-600 플러그인·마켓 (Manifest, 호스트, 검증, 설치·동의, 회수, 평가) | 22 | 22 | 0 | 0 |
-| F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) | 15 | 4 | 11 | 0 |
+| F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) | 15 | 15 | 0 | 0 |
 | F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) | 17 | 17 | 0 | 0 |
-| F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) | 12 | 0 | 12 | 0 |
+| F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) | 12 | 12 | 0 | 0 |
 
 ## 2. 순차 마감 PR 계획 (`PR-A` ~ `PR-F`)
 
@@ -36,43 +36,43 @@
 
 ### F-100 조립 (Agent, Block, Revision, Compare) (20개)
 
-- [ ] **`F-101` agent 만들기** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: 생성 직후 active 고정, 에이전트 수 한도 및 GP-9 이름 검사 미적용.
-- [ ] **`F-103` agent 지우기** (`M0 (OD-164 승격)`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: 삭제 모달 실제 영향 수량 미표시 및 sandboxd D-21 정리 미호출.
+- [x] **`F-101` agent 만들기** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`POST /api/v1/agents` 생성 시 기본 `paused`("꺼짐") 상태 시작, `save_as_draft` 초안 생성·`PATCH /draft`·`POST /finalize` 흐름, `needs_connection`/`connect_later` 보류, 작업 공간 에이전트 수 한도·GP-9 이름/설명 검사, `CreateAgentWizard` 실연동).
+- [x] **`F-103` agent 지우기** (`M0 (OD-164 승격)`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`GET /delete-impact` 영향 수량·단독 연결 표시, `DELETE` 30일 유예 소프트 삭제·트리거 중지 및 `POST /restore` 복구, `?immediate=true` 즉시 연쇄 파기에서 `engine /agent/purge`·`sandboxd scope=agent` D-21 정리·작업 사본·기억 삭제 및 워크스페이스 지식/연결 보존).
 - [x] **`F-104` agent 상태와 켜기·끄기** (`M0`, `CP-15 (agent와 조립)`): PR-A 검증 완료(켜기 5대 조건, `OD-73` `PATCH state=active` 일시 정지 해제 차단 및 전용 `POST /agents/{id}/unpause` + `pause_lifted` 감사, `OD-95` 꺼짐 시험 실행 허용).
-- [ ] **`F-110` 템플릿 목록과 고르기** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: FE/BE 템플릿 ID 불일치, /templates API 및 버전 고정 누락.
-- [ ] **`F-120` Slot과 kind 짝 표** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: 짝 표 판 번호(D-33) 누락, 비명세 respond_guard 슬롯 혼용.
-- [ ] **`F-121` Block 꽂기** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: 꽂기 시 버전·다이제스트 미고정, 동일 블록 중복 허용, 미구현 내장 드로어 8종.
+- [x] **`F-110` 템플릿 목록과 고르기** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`GET /api/v1/templates` 정규 M0 6종 템플릿 및 `edition`/`version` 고정, 가드 블록 0건 `OD-112`, 자율 수준 `L1` 이하, 감시 템플릿 `watch_defaults` 기본 상한 고지, 회수·오염 템플릿 비활성화 및 마법사 UI 일치).
+- [x] **`F-120` Slot과 kind 짝 표** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`sdk/manifest.DefaultSlotTableEdition()` 판 번호(D-33)와 9개 정규 슬롯 호환 규격, `GET /api/v1/slot-table` 노출 및 `respond_guard` 하위 슬롯 정규화, 조립 UI 슬롯 표 연동).
+- [x] **`F-121` Block 꽂기** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`POST /working-copy/blocks` 및 조립 저장 시 플러그인 버전·다이제스트 고정, 동일 블록 중복 차단, `sdk/manifest` 스키마·내장 드로어 호환성 검증).
 - [x] **`F-122` Block 빼기와 잠시 끄기** (`M0`, `CP-15 (agent와 조립)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-123` Block 설정 값** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: PR-A에서 Block config GP-9 비밀·PII 검사 완료, PR-C에서 트리거 블록 `cron_expr`과 `s.triggers` 자동 연동 완료. 조립 UI 블록 설정 편집기 잔여.
-- [ ] **`F-124` 플랫폼 가드 고정과 guard Block 자리** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: PUT /assembly에서 기본 가드 삭제·비활성·우선순위 변경 서버 거부 누락.
-- [ ] **`F-125` 적용 전 조립 검증** (`M0`, `CP-15 (agent와 조립)`) [부분 / 목표: `PR-F`]: 12항목 중 2개만 검증(중복·필수 블록·회수·동의·GP-9·승격/롤백 재검증 누락).
+- [x] **`F-123` Block 설정 값** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(GP-9 설정 내 비밀·PII 차단, 트리거 `cron_expr` 자동 연동, `sdk/manifest.ConfigFieldSpec` 스키마 검증 및 조립 UI 블록 설정 편집기 완성).
+- [x] **`F-124` 플랫폼 가드 고정과 guard Block 자리** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(플랫폼 기본 가드 삭제·비활성·우선순위 변경 서버 거부, `guard` 서버 진입/퇴출 순서·조이기 전용 `ExecutedChain` 강제, `DisableUserGuardBlocks` 제어).
+- [x] **`F-125` 적용 전 조립 검증** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(`POST /api/v1/agents/{id}/assembly/validate` 12항목 전수 검증 및 승격·롤백·적용 전 재검증 강제).
 - [x] **`F-130` Priority 바꾸기** (`M0`, `CP-15 (agent와 조립)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-132` Plugin의 순서 요구 무시** (`M0`, `CP-15 (agent와 조립)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-140` 조립 작업 사본** (`M0`, `CP-15 (agent와 조립)`) [미구현 / 목표: `PR-F`]: 서버 측 조립 작업 사본(D-28) 및 동시 편집 기준 리비전 검사 미구현.
-- [ ] **`F-141` 적용하기와 Agent revision 만들기** (`M0`, `CP-16 (revision과 이름표)`) [부분 / 목표: `PR-F`]: blocksToRPC가 실행 시점 라이브 마켓 메타를 동적 조회(불변 고정 위반).
-- [ ] **`F-142` 이름표와 Pin** (`M0`, `CP-16 (revision과 이름표)`) [부분 / 목표: `PR-F`]: live 이름표 과거 리비전 이동 허용, 트리거 Pin 및 이름표 이동 이력 부재.
-- [ ] **`F-144` revision 기록과 차이 보기** (`M0`, `CP-16 (revision과 이름표)`) [부분 / 목표: `PR-F`]: 리비전 읽기 시 ComputeRevisionHash 미검증, 리비전 Diff API/UI 부재.
-- [ ] **`F-145` revision 되돌리기** (`M0`, `CP-16 (revision과 이름표)`) [부분 / 목표: `PR-F`]: 리비전 되돌리기 시 brainStore 미복구 및 완화·회수 재검증 누락.
-- [ ] **`F-150` 시험 실행 시작** (`M0`, `CP-17 (시험과 비교)`) [부분 / 목표: `PR-F`]: candidate 리비전 지정 시험 불가, 중지/일시정지 에이전트 시험 차단(OD-95 위반).
-- [ ] **`F-151` 조합끼리 성능 비교** (`M0`, `CP-17 (시험과 비교)`) [부분 / 목표: `PR-F`]: compareBatches(D-30) RAM 전용 및 90일 보존 정리 처리기 누락.
+- [x] **`F-140` 조립 작업 사본** (`M0`, `CP-15 (agent와 조립)`): PR-F 검증 완료(서버 측 D-28 작업 사본 `GET/PUT/DELETE /working-copy`, `POST /working-copy/apply`, 기준 리비전 충돌 검사 및 3-way 리베이스 409 충돌 감지, 23일 경고/30일 보존 만료 스윕).
+- [x] **`F-141` 적용하기와 Agent revision 만들기** (`M0`, `CP-16 (revision과 이름표)`): PR-F 검증 완료(`ComputeFullRevisionHash` 전체 내용 해시 고정, `blocksToRPC` 실행 시점 스냅샷 불변 메타 사용, `candidate` 후보 저장 및 폐기 `DELETE /revisions/candidate`).
+- [x] **`F-142` 이름표와 Pin** (`M0`, `CP-16 (revision과 이름표)`): PR-F 검증 완료(추가 전용 `GET /label-moves` 이력 및 수정/삭제 405 거부, `PUT/DELETE /triggers/{tid}/pin` 트리거 리비전 고정·해제 및 고정 리비전 불가 시 `pinned_assembly_unavailable` 차단).
+- [x] **`F-144` revision 기록과 차이 보기** (`M0`, `CP-16 (revision과 이름표)`): PR-F 검증 완료(리비전 읽기·실행 전 `verifyRevisionIntegrity` 해시 검증, `GET /revisions/diff` 6개 범주 구조화 Diff 및 민감 설정 `"바뀜"` 마스킹, 실행 수 집계 표시).
+- [x] **`F-145` revision 되돌리기** (`M0`, `CP-16 (revision과 이름표)`): PR-F 검증 완료(`POST /revisions/rollback` 리비전 및 `brainStore` 동시 복구, 보안 완화 재확인·플러그인 회수 재검증 강제).
+- [x] **`F-150` 시험 실행 시작** (`M0`, `CP-17 (시험과 비교)`): PR-F 검증 완료(`POST /test-run/estimate` 토큰·비용 추정, `POST /test-run` `candidate`/`live` 지정 및 `user_request`/`schedule_due`/`condition_met` 시뮬레이션, `OD-95` 꺼짐 상태 허용, 부작용·승인·알림 0건).
+- [x] **`F-151` 조합끼리 성능 비교** (`M0`, `CP-17 (시험과 비교)`): PR-F 검증 완료(다중 입력 블라인드 배치 `POST /compare` 암호화 스냅샷 영속화 및 90일 보존 정리, `POST /compare/{batch}/choices` 4지선다 `left`/`right`/`tie`/`both_bad` 판정 완료 후 지표·변동성 고지 공개 및 `live` 자동 이동 금지).
 - [x] **`F-170` 조립 화면** (`M0`, `CP-01 (웹 앱)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 
 ### F-200 Brain (편집, 검증, Assembler, Diff, 완화 확인) (14개)
 
-- [ ] **`F-201` 양식 편집과 작업 사본** (`M0`, `CP-18 (Brain 편집과 버전)`) [부분 / 목표: `PR-F`]: 서버 측 Brain 작업 사본(D-34) 미영속(새로고침 시 편집 소실).
+- [x] **`F-201` 양식 편집과 작업 사본** (`M0`, `CP-18 (Brain 편집과 버전)`): PR-F 검증 완료(서버 측 D-34 Brain 작업 사본 `GET/PUT/DELETE /brain/draft` 영속화, 뷰어 읽기 전용 403, `ValidateContent` 및 D-93 매번 확인 행동 자동 허용 거부).
 - [x] **`F-202` 저장할 때 하는 검사** (`M0`, `CP-18 (Brain 편집과 버전)`): PR-A 검증 완료(Brain 저장 시 GP-9 비밀 `VerdictBlock` + PII `VerdictMask` + 숨은 지시 모두 거부).
-- [ ] **`F-203` 글로 편집** (`M0 (OD-164 승격)`, `CP-18 (Brain 편집과 버전)`) [부분 / 목표: `PR-F`]: 글 편집에서 행동 규칙 편집 허용 및 UI 제출 시 ParseFromText 우회.
+- [x] **`F-203` 글로 편집** (`M0 (OD-164 승격)`, `CP-18 (Brain 편집과 버전)`): PR-F 검증 완료(글 편집에서 행동 규칙 `policy_ask_first`/`allowed_domains`/`autonomy_level` 직렬화·변경 원천 차단 및 400 거부, 미해석 구역 `UnparsedChunks` Layer 6 격리, UI·서버 양측 `ParseFromTextStrict` 강제).
 - [x] **`F-204` Brain assembler** (`M0`, `CP-19 (Brain assembler)`): PR-A 검증 완료(실행·비교·트리거 직전 `VerifyIntegrity()` 해시 검증 및 변조 시 `409 brain_integrity_failed` 차단).
 - [x] **`F-206` 지침 층 적용** (`M0`, `CP-19 (Brain assembler)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-208` Brain version 저장** (`M0`, `CP-18 (Brain 편집과 버전)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-209` 저장하고 바로 적용** (`M0`, `CP-18 (Brain 편집과 버전)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-211` 버전 기록** (`M0`, `CP-18 (Brain 편집과 버전)`) [부분 / 목표: `PR-F`]: 이름표 덮어쓰기만 존재, 이름표 이동 이력 부재.
-- [ ] **`F-212` 버전 비교** (`M0 (OD-164 승격)`, `CP-18 (Brain 편집과 버전)`) [부분 / 목표: `PR-F`]: PR-A에서 UI `relaxations` `[object Object]` 출력 버그 수정 완료. 조립 글 Diff 옵션 잔여.
+- [x] **`F-211` 버전 기록** (`M0`, `CP-18 (Brain 편집과 버전)`): PR-F 검증 완료(저장 버전 `PUT/PATCH` 405 불변 강제, 추가 전용 `LabelMove` 이력, 비활성 버전 숨김/보이기 `PATCH /brain/{ver}/visibility`, 작성자·실행/거절/차단 지표 노출).
+- [x] **`F-212` 버전 비교** (`M0 (OD-164 승격)`, `CP-18 (Brain 편집과 버전)`): PR-F 검증 완료(필드 Diff `mode=fields` 및 조립 지침 Diff `mode=assembled` API·UI 양쪽 지원, 완화 경고 요약 표시).
 - [x] **`F-213` 되돌리기** (`M0`, `CP-18 (Brain 편집과 버전)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-215` Policy 완화 확인** (`M0`, `CP-18 (Brain 편집과 버전)`) [부분 / 목표: `PR-F`]: 5번째 완화 조건(예산 상향) 누락, ComparePoliciesForWakeup 미연결, ParamsDigest 누락.
+- [x] **`F-215` Policy 완화 확인** (`M0`, `CP-18 (Brain 편집과 버전)`): PR-F 검증 완료(5번째 완화 조건 예산 상향 포함, `ComputeRelaxParamsDigest` 재확인 바인딩, `ComparePoliciesForWakeup` 예산 비교 연동, D-39 팀 비소유자 완화 승인 요청·`409 live_changed` 드리프트 감지·`ack_drift` 적용 및 거절 시 동결 페이로드 소거).
 - [x] **`F-216` 자율 수준 설정** (`M0`, `CP-18 (Brain 편집과 버전)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-217` 저장 전 시험해 보기** (`M0`, `CP-17 (시험과 비교)`) [미구현 / 목표: `PR-F`]: Brain 저장 전 시험 실행 API/UI 미구현, 시험 실행 중 알림 미억제.
-- [ ] **`F-222` Brain 편집 화면** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: 저장 전 시험 버튼(F-217) 부재 및 Diff 완화 경고 표시 결함.
+- [x] **`F-217` 저장 전 시험해 보기** (`M0`, `CP-17 (시험과 비교)`): PR-F 검증 완료(`POST /brain/test-run` 24시간 `TestSnapshot` 및 365일 `TestResult` 영속화, 실운영 접수 관문 스냅샷 ID 차단, 기존 vs 초안 비교 및 부작용·알림 0건).
+- [x] **`F-222` Brain 편집 화면** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`BrainEditorScreen` 서버 초안·글 편집 경계·조립 Diff·저장 전 시험·D-93 잠금 규칙 표시, `request_id`/`Idempotency-Key` 멱등 저장·되돌리기 및 `active_run_count` 안내).
 
 ### F-300 실행 엔진 (Trigger, Run 상태기계, 승인, 예산, 반복, 멱등) (20개)
 
@@ -94,7 +94,7 @@
 - [x] **`F-319` 멈춤 조건** (`M0`, `CP-21 (Run 실행기)`): PR-C 검증 완료(표준 16종 종료 이유 코드 `termination_reason`, 도구 3연속 실패 `"연속 실패"` 중단, 3연속 실패 Run 자동 일시 정지 및 `OD-130` `"사이트가 막음"` 제외, 실패/정지 알림 연동).
 - [x] **`F-320` 반복 감지** (`M0`, `CP-21 (Run 실행기)`): PR-C 검증 완료(규칙 1: 길이 1~5 도구 패턴 5회 연속 반복, 규칙 2: 50자 출력 청크 10회 반복, 규칙 3: 동일 Run 정규화 중복 쓰기 즉시 차단, 해시 전용 D-45 영속화).
 - [x] **`F-321` 멱등 키와 재시도** (`M0`, `CP-21 (Run 실행기)`): PR-C 검증 완료(결정적 무PII `Idempotency-Key` 생성 및 `egress` 헤더/`sandboxd` 전달, HTTP 409 기처리 성공 처리, 암호화 D-46 선기록 fail-closed, 읽기·멱등 쓰기 3회 예산 포함 재시도, 비멱등 쓰기 0재시도 `UnknownOutcome` `"결과 모름"` 즉시 중단 및 `action_outcome_unknown` 알림, `OD-126` 사이트 차단 0재시도 `"사이트가 막음"` 처리).
-- [ ] **`F-322` 시험 실행 집행** (`M0`, `CP-21 (Run 실행기)`) [부분 / 목표: `PR-F`]: 시험 실행 중 알림 발송 억제 조건 누락.
+- [x] **`F-322` 시험 실행 집행** (`M0`, `CP-21 (Run 실행기)`): PR-F 검증 완료(`engine` dry-run에서 외부 쓰기·승인·`C-16` 정지 카운트·알림·기억 저장·`LastRunStatus` 변경 0건 강제 및 `SimulatedActions`/`WouldRequireApprovals` 보고, Core 알림 라우터 시험 실행 억제).
 - [x] **`F-324` 즉시 멈춤** (`M0`, `CP-21 (Run 실행기)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 
 ### F-400 가드 (탐지, 결정표, GP-1~GP-9, 허용목록, 로그 가리기) (27개)
@@ -125,7 +125,7 @@
 - [x] **`F-440` 허용 목록** (`M0`, `CP-24 (가드 규칙과 설정)`): PR-A 검증 완료(교집합 강제 및 Brain 저장·엔진 실행 시 와일드카드 `*`·IP 리터럴 차단).
 - [x] **`F-442` 출처로 목적지를 묶는 규칙** (`M0`, `CP-23 (가드 판정)`): PR-C 검증 완료(Run 범위 암호화 외부 읽기 목적지 HMAC 추적, 소유자 출처·허용 목록 대조, 외부 읽기 목적지 D-C2+ 차단·D-C0/D-C1 1회 승인 요청·오염 Run 차단·Reply-To 불일치 함정 방어).
 - [x] **`F-444` GP-9 Run 밖 내용 검사** (`M0`, `CP-23 (가드 판정)`): PR-A 검증 완료(Brain 저장·조립 config·에이전트 생성/수정·마켓 검증·마켓 리뷰 전 경로 GP-9 적용).
-- [ ] **`F-470` 보안 센터 화면** (`M0 (OD-164 복원)`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: 보안 센터에 플러그인 권한 철회·격리 재점검 버튼·가드 사건 에이전트명 누락.
+- [x] **`F-470` 보안 센터 화면** (`M0 (OD-164 복원)`, `CP-01 (웹 앱)`): PR-F 검증 완료(`SecurityCenterScreen`에 플러그인 권한 철회·격리 재점검·샌드박스 기록 조회·기억 필터/관리·연결 끊기 사전 미리보기 완비, Core `fetchGuardEvents` RunID 기반 `agent_id`/`agent_name` 역조회 실연동).
 
 ### F-500 샌드박스 (Profile, 3단 드라이버, 웹 읽기, 파일 검사, 반출·기록) (15개)
 
@@ -172,21 +172,21 @@
 
 ### F-700 응답·알림·UX (Channel, 렌더링, 알림음, 화면, 라우팅, 테마) (15개)
 
-- [ ] **`F-701` Response 전달과 Channel 고르기** (`M0`, `CP-32 (알림 전달)`) [부분 / 목표: `PR-F`]: NotificationRouter.Route에서 GP-7 검사 및 Respond 채널 블록 라우팅 미적용.
-- [ ] **`F-702` 앱 대화 Channel** (`M0`, `CP-02 (API 관문과 실시간 전달)`) [부분 / 목표: `PR-F`]: SSE 연결 후 세션 폐기·workspace 멤버십 재검증 미수행.
-- [ ] **`F-706` Response 안전하게 그리기** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: SafeMarkdown [data-provenance] CSS 스타일 및 외부 출처 인용 틀·명령 경고 부재.
-- [ ] **`F-710` 알림 종류와 중요도** (`M0`, `CP-32 (알림 전달)`) [부분 / 목표: `PR-F`]: site_blocked/approval_expiring/connection_expired/new_device_login 알림 이벤트 누락.
-- [ ] **`F-711` "duck duck" 알림음** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: 서버 방해 금지 시간 판정이 사용자 시간대 대신 UTC 기준으로 동작(KST 오작동).
+- [x] **`F-701` Response 전달과 Channel 고르기** (`M0`, `CP-32 (알림 전달)`): PR-F 검증 완료(`NotificationRouter.Route` GP-7 fail-closed 검사, `Respond` 채널 블록 라우팅, 시험 실행 알림 억제).
+- [x] **`F-702` 앱 대화 Channel** (`M0`, `CP-02 (API 관문과 실시간 전달)`): PR-F 검증 완료(`ServeStreamWithAuth` 인증 필수 및 세션 폐기·비밀번호 변경·관리자 재설정·구성원 제거 시 즉시 `session_ended` 송신 후 SSE 스트림 종료 실증).
+- [x] **`F-706` Response 안전하게 그리기** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`SafeMarkdown` 표 렌더링, 보이지 않는 유니코드 제어 문자 제거, `data-provenance="external"` 인용 틀, 외부 명령 경고·실행 버튼 0건, 미허용 링크 강등, GP-7 미검증 닫힘, `dangerouslySetInnerHTML` 0건).
+- [x] **`F-710` 알림 종류와 중요도** (`M0`, `CP-32 (알림 전달)`): PR-F 검증 완료(69종 표준 알림 코드 및 별칭 레지스트리 완비, `site_blocked`/`approval_expiring`/`connection_expired`/`new_device_login` 등 중요도 매핑 및 단위 검증).
+- [x] **`F-711` "duck duck" 알림음** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(서버·클라이언트 양측 IANA 시간대 기준 방해 금지 시간 판정, `FlushQuietHoursSummary` 요약·상한 6건·10분 중복 억제, `SettingsScreen` 적용 시간대 표시).
 - [x] **`F-716` 시스템 알림 영역과 위장 방지** (`M0`, `CP-01 (웹 앱)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
 - [x] **`F-720` 홈 화면** (`M0`, `CP-01 (웹 앱)`): PR-A 검증 완료(긴급 정지 `일시 정지` + 전용 `일시 정지 풀기` 버튼과 일반 `꺼짐` 스위치 분리).
 - [x] **`F-721` 첫 agent 만들기 안내** (`M0`, `CP-01 (웹 앱)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-722` 대화 화면** (`M0`, `CP-33 (대화 기록)`) [부분 / 목표: `PR-F`]: 대화 메시지 삭제(D-07) 부재, 첨부 파일 24시간 임시 수명 미적용, GP-1 가려진 입력 원문 노출.
-- [ ] **`F-723` 알림함 화면** (`M0`, `CP-32 (알림 전달)`) [부분 / 목표: `PR-F`]: 알림함 필터·오늘/이전 묶음·삭제·비승인 알림 딥링크·에이전트 멈추기 버튼 부재.
+- [x] **`F-722` 대화 화면** (`M0`, `CP-33 (대화 기록)`): PR-F 검증 완료(`DELETE /agents/{id}/chat/{msgID}` 메시지 삭제 및 `retained_notice` 고지, 24시간 임시 첨부 만료 시 `expired: true`·파일명 비노출 `AC-722-8`, GP-1 가려진 입력 `SanitizedInput` 저장 및 배지 표시).
+- [x] **`F-723` 알림함 화면** (`M0`, `CP-32 (알림 전달)`): PR-F 검증 완료(`NotificationsScreen` 에이전트·중요도 필터, 미처리 승인/긴급 고정·오늘/그 전 묶음, `DELETE /notifications/{id}` 삭제 및 미처리 승인 `409` 삭제 거부, 비승인 딥링크·OD-126 재시도 없는 차단 상세·에이전트 멈추기 버튼).
 - [x] **`F-724` 승인함 화면과 승인 카드** (`M0`, `CP-01 (웹 앱)`): 검증 완료(실구동 및 `MUST`/`MUST NOT` 충족).
-- [ ] **`F-726` Run 타임라인 화면** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: UnknownOutcome('결과 모름')·stopping 상태 미표시, 채팅에서 특정 run.id 딥링크 부재.
-- [ ] **`F-727` 활동 기록 화면** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: 활동 기록 '앞으로 할 일'에 실제 AgentTrigger(cron/webhook) 미표시 및 기간 필터 부재.
-- [ ] **`F-730` 화면 뼈대와 화면 표기** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: URL 라우팅 부재(useState 전용), '승인 기다림' 금지 표기 잔존, 좁은 화면 하단 탭 부재.
-- [ ] **`F-731` 디자인 토큰 적용과 테마** (`M0`, `CP-01 (웹 앱)`) [부분 / 목표: `PR-F`]: '기기 설정 따름(system)' 테마 및 글자 크기 조절 설정 부재.
+- [x] **`F-726` Run 타임라인 화면** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`unknown_outcome`·`stopping` 상태 배지, 대화에서 `/activity?agent=...&run=...` 딥링크, 금지 문구 0건).
+- [x] **`F-727` 활동 기록 화면** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`GET /api/v1/triggers` 실트리거 집계 API 및 `ActivityScreen` "앞으로 할 일" 예약/감시/웹훅 트리거 실연동, 기간 필터).
+- [x] **`F-730` 화면 뼈대와 화면 표기** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`router.ts` 불투명 ID 전용 URL 라우팅·이메일/PII URL 차단, 좁은 화면 하단 내비게이션, `"승인 기다림"`/`"에이전트가 멈춰 있어요"` 금지 문구 0건).
+- [x] **`F-731` 디자인 토큰 적용과 테마** (`M0`, `CP-01 (웹 앱)`): PR-F 검증 완료(`PUT /api/v1/settings` `system`("기기 설정 따름") 테마·`font_size_scale` 4단계(최대 200%)·IANA 시간대 영속화 및 `App` 루트 `data-theme-mode`/`data-font-scale` 연동).
 
 ### F-800 플랫폼 기반 (인증, 세션, RLS, 키, 외부 연결, Model 제공자, 감사, 초기 설정) (17개)
 
@@ -210,15 +210,15 @@
 
 ### F-900 지식·기억 (업로드, 색인, 검색, 기억 저장·출처·만료, 잊어줘, 타인 PII) (12개)
 
-- [ ] **`F-901` 자료 올리기** (`M0`, `CP-34 (자료와 색인)`) [부분 / 목표: `PR-F`]: 업로드 텍스트 GP-9/GP-1 미검사, 파일 검사 인프로세스 실행, PDF/DOCX 미지원, 24시간 임시 첨부 부재.
-- [ ] **`F-903` 색인 만들기와 고치기** (`M0`, `CP-34 (자료와 색인)`) [부분 / 목표: `PR-F`]: EncryptedChunk IndexVersion 미구분 및 재색인 경로 부재.
-- [ ] **`F-904` 자료 검색과 권한 거르기** (`M0`, `CP-34 (자료와 색인)`) [부분 / 목표: `PR-F`]: 모든 에이전트가 워크스페이스 전체 지식을 무조건 검색(에이전트 연결 경계 위반).
-- [ ] **`F-905` 자료 보기, 바꾸기, 지우기** (`M0`, `CP-34 (자료와 색인)`) [부분 / 목표: `PR-F`]: 문서 본문·숨은 글 보기(GET /knowledge/{id}), 문서 교체(PUT), 격리 보관 부재.
-- [ ] **`F-906` 기억 쓰기와 출처 표시** (`M0`, `CP-35 (기억)`) [부분 / 목표: `PR-F`]: 외부 읽기 오염 Run의 기억 후보 출처를 model로 하드코딩, 에이전트별 기억 켜기/끄기 부재.
-- [ ] **`F-907` 기억 저장 검사 (Record 단계)** (`M0`, `CP-35 (기억)`) [부분 / 목표: `PR-F`]: Record 단계 외 저장, external의 owner 덮어쓰기 방지·개수 상한·자리표시자 제거 미흡.
-- [ ] **`F-908` 기억과 자료를 지시로 쓰지 않기** (`M0`, `CP-36 (Context 묶기)`) [부분 / 목표: `PR-F`]: AddMemory 빈 출처 기본값이 external 대신 owner(MUST 5 위반), Run 간 external 출처 유실.
-- [ ] **`F-909` 기억 보기, 고치기, 지우기, 만료** (`M0`, `CP-35 (기억)`) [부분 / 목표: `PR-F`]: '계속 기억' 만료 연장, 수동 기억 추가, 일괄/인물별 삭제 부재.
-- [ ] **`F-911` Context에 넣을 양 정하기 (대화 이력 포함)** (`M0`, `CP-36 (Context 묶기)`) [부분 / 목표: `PR-F`]: ChatHistory(최근 12건)가 ctxpack·GP-2·예산 계산 완전 우회, 이전 대화 요약 부재.
-- [ ] **`F-912` 기억과 자료의 경계와 이동** (`M0`, `CP-36 (Context 묶기)`) [부분 / 목표: `PR-F`]: 지식 문서 에이전트 경계 부재 및 기억->뇌 이동 흐름 미구현.
-- [ ] **`F-913` 대화로 잊어 달라고 하기** (`M0`, `CP-35 (기억)`) [부분 / 목표: `PR-F`]: 확인 카드 없이 즉시 삭제(MUST 3 위반), 지식 문서·대화 메시지 미대상.
-- [ ] **`F-914` 다른 사람의 개인정보가 든 기억** (`M0`, `CP-35 (기억)`) [부분 / 목표: `PR-F`]: 비소유자 출처의 타인 PII 저장 미차단(MUST 1 위반), 무관 프롬프트 무조건 주입, D-C3 키 분리 누락.
+- [x] **`F-901` 자료 올리기** (`M0`, `CP-34 (자료와 색인)`): PR-F 검증 완료(25 MiB 초과 `413 file_too_large`, `sandboxd` `file_inspect` 격리 검사·`no_isolation` 503 닫힘, HTML 주석·숨은 텍스트 `HiddenSegments` 분리 및 비색인 강제, 24시간 임시 첨부·`POST /knowledge/{id}/promote` 승격).
+- [x] **`F-903` 색인 만들기와 고치기** (`M0`, `CP-34 (자료와 색인)`): PR-F 검증 완료(`EncryptedChunk` `IndexVersion` 구분 및 `POST /api/v1/knowledge/reindex` 원자적 재색인·실패 시 롤백).
+- [x] **`F-904` 자료 검색과 권한 거르기** (`M0`, `CP-34 (자료와 색인)`): PR-F 검증 완료(`SearchKnowledgeFiltered` 순위 산출 전 `actor`/`agent_ids`/컬렉션/임시 대화 경계 사전 필터 강제).
+- [x] **`F-905` 자료 보기, 바꾸기, 지우기** (`M0`, `CP-34 (자료와 색인)`): PR-F 검증 완료(`GET /knowledge/{id}` 본문·숨은 구역 조회, `PUT` 문서 교체·재색인, `PATCH` 에이전트 연결·격리 보관 `held`/`quarantined`, `DELETE ?delete_derived=true` 파생 기억 연쇄 삭제).
+- [x] **`F-906` 기억 쓰기와 출처 표시** (`M0`, `CP-35 (기억)`): PR-F 검증 완료(외부 읽기 오염 Run 기억 후보 `external` 출처 강제, 팀 작업 공간 기본 `memory_auto_write=false` 및 `OD-70` 관리자 전용 토글).
+- [x] **`F-907` 기억 저장 검사 (Record 단계)** (`M0`, `CP-35 (기억)`): PR-F 검증 완료(완료 비시험 Run Record 단계 `commitRunMemoryCandidates` 일원화, GP-8 정적 검사 및 `OD-48`/D-C4 거부, 일일 50건 상한, `external`의 `owner` 덮어쓰기 금지 및 `ConfirmMemorySingle` 대체, 자리표시자 제거).
+- [x] **`F-908` 기억과 자료를 지시로 쓰지 않기** (`M0`, `CP-36 (Context 묶기)`): PR-F 검증 완료(`AddMemory` 빈 출처 기본값 `external` fail-safe, 지시형 문구 필터 `FilteredInstructions`, Layer 7 `<untrusted_data>` 격리 및 Run 간 출처 보존).
+- [x] **`F-909` 기억 보기, 고치기, 지우기, 만료** (`M0`, `CP-35 (기억)`): PR-F 검증 완료(`POST /memories` 수동 추가, `/confirm`·`/extend`(계속 기억)·`/hold`·`/promote-to-brain`, `DELETE /agents/{id}/memories` 확인 문구+재확인 전체 삭제, `DELETE /memories/by-subject` 인물별 삭제, `SecurityCenterScreen` 필터 탭 실연동).
+- [x] **`F-911` Context에 넣을 양 정하기 (대화 이력 포함)** (`M0`, `CP-36 (Context 묶기)`): PR-F 검증 완료(`ctxpack` 대화 이력·이전 대화 요약 `PriorSummary` 포함 GP-2 검사 및 40% 토큰 예산 배분, 대화 롤오버 요약 `ConversationSummary` 및 메시지 삭제 시 요약 무효화, `OD-141` 이력 로드 실패 안전 중단).
+- [x] **`F-912` 기억과 자료의 경계와 이동** (`M0`, `CP-36 (Context 묶기)`): PR-F 검증 완료(에이전트별 지식·기억 경계, `POST /memories/{id}/promote-to-brain` Brain 초안 이동, `GET /connections/{id}/disconnect-preview` 및 연결 끊기 시 요약 삭제·`delete_memories=false` 시 `connection_disconnected` 표시).
+- [x] **`F-913` 대화로 잊어 달라고 하기** (`M0`, `CP-35 (기억)`): PR-F 검증 완료(2단계 확인 카드 `ForgetCard` 생성 및 즉시 삭제 0건, 기억·자료·대화 메시지 통합 후보, `POST /agents/{id}/forget/{card_id}/confirm` 선택 삭제·`retained_notice` 영수증·이중 확인 409·취소 및 100건 초과 리다이렉트, 시험 실행 시뮬레이션 0삭제).
+- [x] **`F-914` 다른 사람의 개인정보가 든 기억** (`M0`, `CP-35 (기억)`): PR-F 검증 완료(비소유자 출처 타인 기억 저장 즉시 거부 `ErrThirdPartyExternalRejected`, 프롬프트 관련성 게이트 `SearchRelevantMemories`, `DELETE /memories/by-subject` 인물별 일괄 삭제, D-C3 분리 `KeyScopeDC3Field` DEK 암호화).

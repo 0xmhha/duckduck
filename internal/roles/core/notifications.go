@@ -2,6 +2,7 @@
 package core
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
+
+	"github.com/0xmhha/duckduck/internal/contracts/rpc"
+	"github.com/0xmhha/duckduck/sdk/manifest"
 )
 
 // NotificationImportance matches F-710 / spec/registries/notification_events.json.
@@ -24,10 +29,39 @@ const (
 	NotifySoundToken = "sound.notify.duckduck"
 
 	notifyDedupeWindow = 10 * time.Minute
-	notifyHourlyCap    = 20
+	notifyHourlyCap    = 6
 	outboxWindowTTL    = 24 * time.Hour
 	outboxMaxEvents    = 2000
+	defaultSSEAuthTick = 5 * time.Second
 )
+
+// GP7CheckFunc inspects notification payloads via Guard GP-7 before delivery (F-701).
+type GP7CheckFunc func(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCheckResp, error)
+
+// ChannelDelivery records the delivery status of a notification on one channel (F-701).
+// Status is one of: "sent", "blocked", "failed", "skipped".
+type ChannelDelivery struct {
+	Channel string `json:"channel"`
+	Status  string `json:"status"`
+}
+
+type gp7InProgressKey struct{}
+
+// notificationEventAliases maps non-canonical F-710 event aliases to canonical registry codes
+// without inflating the closed 69-code table (F-710).
+var notificationEventAliases = map[string]string{
+	"site_blocked":       "site_blocked_run_ended",
+	"connection_expired": "reconnect_required",
+	"new_device_login":   "account_security_notice",
+}
+
+func normalizeEventKind(eventKind string) string {
+	k := strings.TrimSpace(eventKind)
+	if canonical, ok := notificationEventAliases[k]; ok {
+		return canonical
+	}
+	return k
+}
 
 // NotificationRule defines one entry of the closed 69-code F-710 importance table.
 type NotificationRule struct {
@@ -56,6 +90,8 @@ type Notification struct {
 	TargetRef   string                 `json:"target_ref,omitempty"`
 	ApprovalID  string                 `json:"approval_id,omitempty"`
 	RunID       string                 `json:"run_id,omitempty"`
+	Count       int                    `json:"count,omitempty"`
+	Channels    []ChannelDelivery      `json:"channels,omitempty"`
 	CreatedAt   string                 `json:"created_at"`
 }
 
@@ -84,6 +120,9 @@ type NotifyInput struct {
 	RunID               string
 	SSEEventType        string // optional override, defaults to "notification"
 	Settings            *UserSettings
+	Ctx                 context.Context
+	RespondChannels     []string
+	IsTestRun           bool
 }
 
 // NotificationRouter implements CP-32 F-710 single importance routing, quiet hours,
@@ -92,22 +131,33 @@ type NotificationRouter struct {
 	clock func() time.Time
 	rules map[string]NotificationRule
 
-	mu            sync.RWMutex
-	byWorkspace   map[string][]*Notification // workspaceID -> notifications newest first
-	dedupeLast    map[string]time.Time       // dedupeKey -> last emitted time
-	hourlyBucket  map[string][]time.Time     // wsID:acctID -> timestamps in past hour
-	heldCount     map[string]int             // wsID:acctID -> count of held notifications
-	nextSeq       int64
-	outbox        []OutboxEvent
-	subscribers   map[uint64]*sseSubscriber
-	nextSubID     uint64
+	mu           sync.RWMutex
+	gp7Checker   GP7CheckFunc
+	byWorkspace  map[string][]*Notification // workspaceID -> notifications newest first
+	dedupeLast   map[string]time.Time       // dedupeKey -> last emitted time
+	dedupeNotif  map[string]*Notification   // dedupeKey -> active notification pointer
+	hourlyBucket map[string][]time.Time     // wsID:acctID -> timestamps in past hour
+	heldCount    map[string]int             // wsID:acctID -> count of held notifications
+	nextSeq      int64
+	outbox       []OutboxEvent
+	subscribers  map[uint64]*sseSubscriber
+	nextSubID    uint64
 }
 
 type sseSubscriber struct {
 	id          uint64
 	accountID   string
+	sessionID   string
 	workspaceID string
 	ch          chan OutboxEvent
+	closeCh     chan struct{}
+	closeOnce   sync.Once
+}
+
+func (s *sseSubscriber) close() {
+	s.closeOnce.Do(func() {
+		close(s.closeCh)
+	})
 }
 
 // NewNotificationRouter constructs a CP-32 F-710 NotificationRouter with all 69 registry rules.
@@ -124,11 +174,19 @@ func NewNotificationRouter(clock func() time.Time) *NotificationRouter {
 		rules:        rules,
 		byWorkspace:  make(map[string][]*Notification),
 		dedupeLast:   make(map[string]time.Time),
+		dedupeNotif:  make(map[string]*Notification),
 		hourlyBucket: make(map[string][]time.Time),
 		heldCount:    make(map[string]int),
 		outbox:       make([]OutboxEvent, 0, 128),
 		subscribers:  make(map[uint64]*sseSubscriber),
 	}
+}
+
+// SetGP7Checker configures the Guard GP-7 checker used by Route before delivery (F-701).
+func (nr *NotificationRouter) SetGP7Checker(fn GP7CheckFunc) {
+	nr.mu.Lock()
+	nr.gp7Checker = fn
+	nr.mu.Unlock()
 }
 
 // RuleCount returns the number of F-710 registered notification event codes.
@@ -137,14 +195,16 @@ func (nr *NotificationRouter) RuleCount() int {
 }
 
 // ResolveImportance resolves importance strictly from the F-710 single table (OD-84).
+// Known aliases are normalized to canonical F-710 codes without growing the 69-code table.
 // Unlisted codes fall back to "normal" (AC-710-4); agent_notice clamps "urgent" to "normal".
 func (nr *NotificationRouter) ResolveImportance(eventKind string, requested NotificationImportance) NotificationRule {
-	rule, ok := nr.rules[eventKind]
+	canonical := normalizeEventKind(eventKind)
+	rule, ok := nr.rules[canonical]
 	if !ok {
 		rule = nr.rules["unlisted_event"]
-		rule.Code = eventKind
+		rule.Code = canonical
 	}
-	if eventKind == "agent_notice" {
+	if canonical == "agent_notice" {
 		if requested == ImportanceLow {
 			rule.Importance = ImportanceLow
 			rule.PlaySound = false
@@ -157,39 +217,151 @@ func (nr *NotificationRouter) ResolveImportance(eventKind string, requested Noti
 	return rule
 }
 
-// Route evaluates F-710 importance, 10-minute dedupe, quiet hours, and hourly rate cap,
-// persists the notification, and publishes a realtime event onto the SSE outbox.
+func (nr *NotificationRouter) findActiveDedupeLocked(wsID, dedupeKey string) *Notification {
+	ref := nr.dedupeNotif[dedupeKey]
+	if ref == nil {
+		return nil
+	}
+	for _, n := range nr.byWorkspace[wsID] {
+		if n == ref || (n != nil && n.ID == ref.ID) {
+			return n
+		}
+	}
+	delete(nr.dedupeNotif, dedupeKey)
+	delete(nr.dedupeLast, dedupeKey)
+	return nil
+}
+
+// Route evaluates F-701 GP-7 checks & Respond channel routing, F-710 importance,
+// 10-minute dedupe (incrementing Count on hit), IANA timezone quiet hours, and hourly rate cap,
+// persists the notification FIRST, and publishes a realtime event onto the SSE outbox.
 func (nr *NotificationRouter) Route(in NotifyInput) (*Notification, bool) {
-	rule := nr.ResolveImportance(in.EventKind, in.RequestedImportance)
+	// F-322 MUST NOT 4 / OD-43: test runs MUST suppress all notifications.
+	if in.IsTestRun {
+		return nil, false
+	}
+
+	canonicalKind := normalizeEventKind(in.EventKind)
+	rule := nr.ResolveImportance(canonicalKind, in.RequestedImportance)
 	now := nr.clock().UTC()
 
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = rule.TemplateKo
 	}
+	body := strings.TrimSpace(in.Body)
 
-	dedupeKey := fmt.Sprintf("%s|%s|%s|%s", in.WorkspaceID, in.AgentID, in.EventKind, in.TargetRef)
+	dedupeKey := fmt.Sprintf("%s|%s|%s|%s", in.WorkspaceID, in.AgentID, canonicalKind, in.TargetRef)
 	rateKey := fmt.Sprintf("%s|%s", in.WorkspaceID, in.AccountID)
 
+	// Fast-path 10-minute deduplication for identical non-urgent alerts (F-714) before GP-7.
 	nr.mu.Lock()
-	// 10-minute deduplication for identical non-urgent alerts (F-714).
 	if rule.Importance != ImportanceUrgent && in.TargetRef != "" {
 		if last, seen := nr.dedupeLast[dedupeKey]; seen && now.Sub(last) < notifyDedupeWindow {
-			nr.mu.Unlock()
-			return nil, false
+			if existing := nr.findActiveDedupeLocked(in.WorkspaceID, dedupeKey); existing != nil {
+				if existing.Count < 1 {
+					existing.Count = 1
+				}
+				existing.Count++
+				existing.CreatedAt = now.Format(time.RFC3339)
+				nr.mu.Unlock()
+				return nil, false
+			}
 		}
 	}
-	nr.dedupeLast[dedupeKey] = now
+	checker := nr.gp7Checker
+	nr.mu.Unlock()
 
-	// Check quiet hours & hourly cap.
+	// F-701 GP-7 check for in_app delivery (fail-closed, AC-701-2).
+	ctx := in.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	inGP7Recursion := ctx.Value(gp7InProgressKey{}) != nil
+	gp7Ctx := context.WithValue(ctx, gp7InProgressKey{}, true)
+
+	inAppStatus := "sent"
+	gp7FailedOrBlocked := false
+	if checker != nil && !(inGP7Recursion && canonicalKind == "security_block") {
+		prov := manifest.ProvenancePlatform
+		if strings.TrimSpace(in.AgentID) != "" {
+			prov = manifest.ProvenanceModel
+		}
+		resp, err := checker(gp7Ctx, rpc.GuardCheckReq{
+			GP:          rpc.GP7,
+			WorkspaceID: in.WorkspaceID,
+			AgentID:     in.AgentID,
+			RunID:       in.RunID,
+			Provenance:  prov,
+			ChannelKind: rpc.ChannelInApp,
+			Content:     title + "\n" + body,
+		})
+		if err != nil || resp == nil {
+			// AC-701-2 fail-closed: persist fixed failure notice only, zero external channels.
+			title = "알림을 보내지 못했어요"
+			body = ""
+			inAppStatus = "failed"
+			gp7FailedOrBlocked = true
+		} else {
+			switch resp.Verdict {
+			case rpc.VerdictAllow:
+				inAppStatus = "sent"
+			case rpc.VerdictMask:
+				inAppStatus = "sent"
+				if resp.SanitizedText == "" {
+					title = rule.TemplateKo
+					body = ""
+				} else if sanTitle, sanBody, hasNL := strings.Cut(resp.SanitizedText, "\n"); hasNL {
+					if t := strings.TrimSpace(sanTitle); t != "" {
+						title = t
+					} else {
+						title = rule.TemplateKo
+					}
+					body = strings.TrimSpace(sanBody)
+				} else {
+					body = strings.TrimSpace(resp.SanitizedText)
+				}
+			default:
+				// VerdictBlock (or any non-allow/non-mask verdict): safe template only, zero external channels.
+				if rule.TemplateKo != "" {
+					title = rule.TemplateKo
+				} else {
+					title = "확인이 필요한 알림이 있어요"
+				}
+				body = ""
+				inAppStatus = "blocked"
+				gp7FailedOrBlocked = true
+			}
+		}
+	}
+
+	channels := []ChannelDelivery{{Channel: rpc.ChannelInApp, Status: inAppStatus}}
+
+	nr.mu.Lock()
+	// Re-check 10-minute dedupe under lock in case of concurrent Route calls during GP-7.
+	if rule.Importance != ImportanceUrgent && in.TargetRef != "" {
+		if last, seen := nr.dedupeLast[dedupeKey]; seen && now.Sub(last) < notifyDedupeWindow {
+			if existing := nr.findActiveDedupeLocked(in.WorkspaceID, dedupeKey); existing != nil {
+				if existing.Count < 1 {
+					existing.Count = 1
+				}
+				existing.Count++
+				existing.CreatedAt = now.Format(time.RFC3339)
+				nr.mu.Unlock()
+				return nil, false
+			}
+		}
+	}
+
+	// Check quiet hours in user's IANA timezone (F-713; fail-closed if tz missing/invalid).
 	held := false
-	if in.Settings != nil && in.Settings.QuietHoursEnabled && isWithinQuietHours(now, in.Settings.QuietStart, in.Settings.QuietEnd) {
+	if in.Settings != nil && in.Settings.QuietHoursEnabled && isWithinQuietHoursInTZ(now, in.Settings.QuietStart, in.Settings.QuietEnd, in.Settings.Timezone) {
 		if rule.Importance != ImportanceUrgent || !in.Settings.AllowUrgentInQuietHours {
 			held = true
 		}
 	}
 
-	// Hourly cap enforcement (urgent alerts always bypass hourly cap).
+	// Hourly cap enforcement (urgent alerts and held_notifications_summary always bypass hourly cap; F-714).
 	cutoff := now.Add(-time.Hour)
 	bucket := nr.hourlyBucket[rateKey]
 	kept := bucket[:0]
@@ -198,12 +370,12 @@ func (nr *NotificationRouter) Route(in NotifyInput) (*Notification, bool) {
 			kept = append(kept, ts)
 		}
 	}
-	if !held && rule.Importance != ImportanceUrgent && len(kept) >= notifyHourlyCap {
+	if !held && rule.Importance != ImportanceUrgent && canonicalKind != "held_notifications_summary" && len(kept) >= notifyHourlyCap {
 		held = true
 	}
 	if held {
 		nr.heldCount[rateKey]++
-	} else {
+	} else if rule.Importance != ImportanceUrgent && canonicalKind != "held_notifications_summary" {
 		kept = append(kept, now)
 	}
 	nr.hourlyBucket[rateKey] = kept
@@ -214,10 +386,10 @@ func (nr *NotificationRouter) Route(in NotifyInput) (*Notification, bool) {
 		AccountID:   in.AccountID,
 		AgentID:     in.AgentID,
 		AgentName:   in.AgentName,
-		EventKind:   in.EventKind,
+		EventKind:   canonicalKind,
 		Importance:  rule.Importance,
 		Title:       title,
-		Body:        strings.TrimSpace(in.Body),
+		Body:        body,
 		Read:        false,
 		Held:        held,
 		PlaySound:   rule.PlaySound && !held,
@@ -225,15 +397,71 @@ func (nr *NotificationRouter) Route(in NotifyInput) (*Notification, bool) {
 		TargetRef:   in.TargetRef,
 		ApprovalID:  in.ApprovalID,
 		RunID:       in.RunID,
+		Count:       1,
+		Channels:    append([]ChannelDelivery(nil), channels...),
 		CreatedAt:   now.Format(time.RFC3339),
 	}
 
+	// F-701 MUST: persist to in-app notification inbox FIRST before external channel dispatch or SSE.
 	list := append([]*Notification{n}, nr.byWorkspace[in.WorkspaceID]...)
 	if len(list) > 200 {
 		list = list[:200]
 	}
 	nr.byWorkspace[in.WorkspaceID] = list
+	if !gp7FailedOrBlocked {
+		nr.dedupeLast[dedupeKey] = now
+		nr.dedupeNotif[dedupeKey] = n
+	}
+	ret := cloneNotification(n)
 	nr.mu.Unlock()
+
+	// F-701 / F-707 Respond channel routing: external channels after in_app persist.
+	if !gp7FailedOrBlocked && len(in.RespondChannels) > 0 && rule.Importance != ImportanceLow {
+		seenCh := map[string]bool{rpc.ChannelInApp: true}
+		extPayload := rule.TemplateKo
+		if extPayload == "" {
+			extPayload = "확인할 일이 있어요"
+		}
+		var extDeliveries []ChannelDelivery
+		for _, rawCh := range in.RespondChannels {
+			ch := strings.ToLower(strings.TrimSpace(rawCh))
+			if ch == "" || seenCh[ch] {
+				continue
+			}
+			seenCh[ch] = true
+			if held {
+				extDeliveries = append(extDeliveries, ChannelDelivery{Channel: ch, Status: "skipped"})
+				continue
+			}
+			status := "sent"
+			if checker != nil && !(inGP7Recursion && canonicalKind == "security_block") {
+				extResp, extErr := checker(gp7Ctx, rpc.GuardCheckReq{
+					GP:          rpc.GP7,
+					WorkspaceID: in.WorkspaceID,
+					AgentID:     in.AgentID,
+					RunID:       in.RunID,
+					Provenance:  manifest.ProvenancePlatform,
+					ChannelKind: ch,
+					Content:     extPayload,
+				})
+				if extErr != nil || extResp == nil {
+					status = "failed"
+				} else if extResp.Verdict == rpc.VerdictAllow || extResp.Verdict == rpc.VerdictMask {
+					status = "sent"
+				} else {
+					status = "blocked"
+				}
+			}
+			extDeliveries = append(extDeliveries, ChannelDelivery{Channel: ch, Status: status})
+		}
+		if len(extDeliveries) > 0 {
+			finalChannels := append(channels, extDeliveries...)
+			nr.mu.Lock()
+			n.Channels = append([]ChannelDelivery(nil), finalChannels...)
+			ret = cloneNotification(n)
+			nr.mu.Unlock()
+		}
+	}
 
 	if !held {
 		evType := in.SSEEventType
@@ -241,23 +469,85 @@ func (nr *NotificationRouter) Route(in NotifyInput) (*Notification, bool) {
 			evType = "notification"
 		}
 		nr.PublishSSE(evType, in.WorkspaceID, in.AccountID, map[string]any{
-			"id":          n.ID,
+			"id":          ret.ID,
 			"type":        evType,
-			"event_kind":  n.EventKind,
-			"importance":  n.Importance,
-			"title":       n.Title,
-			"body":        n.Body,
-			"agent_id":    n.AgentID,
-			"agent_name":  n.AgentName,
-			"target_ref":  n.TargetRef,
-			"approval_id": n.ApprovalID,
-			"run_id":      n.RunID,
-			"play_sound":  n.PlaySound,
-			"sound_token": n.SoundToken,
-			"created_at":  n.CreatedAt,
+			"event_kind":  ret.EventKind,
+			"importance":  ret.Importance,
+			"title":       ret.Title,
+			"body":        ret.Body,
+			"count":       ret.Count,
+			"channels":    ret.Channels,
+			"agent_id":    ret.AgentID,
+			"agent_name":  ret.AgentName,
+			"target_ref":  ret.TargetRef,
+			"approval_id": ret.ApprovalID,
+			"run_id":      ret.RunID,
+			"play_sound":  ret.PlaySound,
+			"sound_token": ret.SoundToken,
+			"created_at":  ret.CreatedAt,
 		})
 	}
-	return cloneNotification(n), true
+	return ret, true
+}
+
+// FlushQuietHoursSummary emits a single held_notifications_summary notification and resets
+// the held counter once the user is outside quiet hours (F-713 AC-713-2).
+func (nr *NotificationRouter) FlushQuietHoursSummary(wsID, accountID string, settings *UserSettings) *Notification {
+	now := nr.clock().UTC()
+	if settings != nil && settings.QuietHoursEnabled && isWithinQuietHoursInTZ(now, settings.QuietStart, settings.QuietEnd, settings.Timezone) {
+		return nil
+	}
+
+	rateKey := fmt.Sprintf("%s|%s", wsID, accountID)
+	rule := nr.ResolveImportance("held_notifications_summary", "")
+
+	nr.mu.Lock()
+	count := nr.heldCount[rateKey]
+	if count <= 0 {
+		nr.mu.Unlock()
+		return nil
+	}
+	delete(nr.heldCount, rateKey)
+
+	n := &Notification{
+		ID:          newCoreID("ntf"),
+		WorkspaceID: wsID,
+		AccountID:   accountID,
+		EventKind:   "held_notifications_summary",
+		Importance:  rule.Importance,
+		Title:       fmt.Sprintf("그동안 알림 %d건이 있었어요", count),
+		Body:        "",
+		Read:        false,
+		Held:        false,
+		PlaySound:   rule.PlaySound,
+		SoundToken:  NotifySoundToken,
+		Count:       count,
+		Channels:    []ChannelDelivery{{Channel: rpc.ChannelInApp, Status: "sent"}},
+		CreatedAt:   now.Format(time.RFC3339),
+	}
+
+	list := append([]*Notification{n}, nr.byWorkspace[wsID]...)
+	if len(list) > 200 {
+		list = list[:200]
+	}
+	nr.byWorkspace[wsID] = list
+	ret := cloneNotification(n)
+	nr.mu.Unlock()
+
+	nr.PublishSSE("notification", wsID, accountID, map[string]any{
+		"id":          ret.ID,
+		"type":        "notification",
+		"event_kind":  ret.EventKind,
+		"importance":  ret.Importance,
+		"title":       ret.Title,
+		"body":        ret.Body,
+		"count":       ret.Count,
+		"channels":    ret.Channels,
+		"play_sound":  ret.PlaySound,
+		"sound_token": ret.SoundToken,
+		"created_at":  ret.CreatedAt,
+	})
+	return ret
 }
 
 // PublishSSE appends an event to the 24-hour ordered outbox and fans out to matching SSE clients.
@@ -382,8 +672,69 @@ func (nr *NotificationRouter) DeleteWorkspace(wsID string) int {
 	return deleted
 }
 
+// DisconnectSession immediately closes all active SSE streams bound to sessionID (F-702).
+func (nr *NotificationRouter) DisconnectSession(sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	nr.mu.Lock()
+	for id, sub := range nr.subscribers {
+		if sub.sessionID == sessionID {
+			sub.close()
+			delete(nr.subscribers, id)
+		}
+	}
+	nr.mu.Unlock()
+}
+
+// DisconnectAccount immediately closes all active SSE streams belonging to accountID (F-702).
+func (nr *NotificationRouter) DisconnectAccount(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	nr.mu.Lock()
+	for id, sub := range nr.subscribers {
+		if sub.accountID == accountID {
+			sub.close()
+			delete(nr.subscribers, id)
+		}
+	}
+	nr.mu.Unlock()
+}
+
+// DisconnectWorkspaceMember immediately closes active SSE streams for accountID in workspaceID (F-702).
+func (nr *NotificationRouter) DisconnectWorkspaceMember(workspaceID, accountID string) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	accountID = strings.TrimSpace(accountID)
+	if workspaceID == "" || accountID == "" {
+		return
+	}
+	nr.mu.Lock()
+	for id, sub := range nr.subscribers {
+		if sub.workspaceID == workspaceID && sub.accountID == accountID {
+			sub.close()
+			delete(nr.subscribers, id)
+		}
+	}
+	nr.mu.Unlock()
+}
+
 // ServeStream handles GET /api/v1/events/stream with Last-Event-ID replay (OD-168, M-03 §2.2).
 func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request, accountID, workspaceID string) {
+	nr.ServeStreamWithAuth(w, r, accountID, "", workspaceID, nil, 0)
+}
+
+// ServeStreamWithAuth handles GET /api/v1/events/stream with Last-Event-ID replay,
+// active session revocation, and per-event/periodic membership validation (F-702).
+func (nr *NotificationRouter) ServeStreamWithAuth(
+	w http.ResponseWriter,
+	r *http.Request,
+	accountID, sessionID, workspaceID string,
+	validator func(acctID, sessID, wsID string) bool,
+	checkInterval time.Duration,
+) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -394,6 +745,12 @@ func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+
+	if validator != nil && !validator(accountID, sessionID, workspaceID) {
+		_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"unauthorized\"}\n\n")
+		flusher.Flush()
+		return
+	}
 
 	// Parse Last-Event-ID if present.
 	var lastID int64
@@ -407,8 +764,10 @@ func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request
 
 	sub := &sseSubscriber{
 		accountID:   accountID,
+		sessionID:   sessionID,
 		workspaceID: workspaceID,
 		ch:          make(chan OutboxEvent, 64),
+		closeCh:     make(chan struct{}),
 	}
 
 	nr.mu.Lock()
@@ -449,6 +808,18 @@ func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request
 		flusher.Flush()
 	} else {
 		for _, ev := range replay {
+			select {
+			case <-sub.closeCh:
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"session_revoked\"}\n\n")
+				flusher.Flush()
+				return
+			default:
+			}
+			if validator != nil && !validator(accountID, sessionID, workspaceID) {
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"unauthorized\"}\n\n")
+				flusher.Flush()
+				return
+			}
 			writeSSEEvent(w, ev)
 		}
 		_, _ = fmt.Fprintf(w, ": connected\n\n")
@@ -458,15 +829,59 @@ func (nr *NotificationRouter) ServeStream(w http.ResponseWriter, r *http.Request
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 
+	var authTickC <-chan time.Time
+	if validator != nil {
+		if checkInterval <= 0 {
+			checkInterval = defaultSSEAuthTick
+		}
+		authTicker := time.NewTicker(checkInterval)
+		defer authTicker.Stop()
+		authTickC = authTicker.C
+	}
+
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sub.closeCh:
+			_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"session_revoked\"}\n\n")
+			flusher.Flush()
+			return
+		case <-authTickC:
+			if !validator(accountID, sessionID, workspaceID) {
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"unauthorized\"}\n\n")
+				flusher.Flush()
+				return
+			}
 		case ev := <-sub.ch:
+			select {
+			case <-sub.closeCh:
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"session_revoked\"}\n\n")
+				flusher.Flush()
+				return
+			default:
+			}
+			if validator != nil && !validator(accountID, sessionID, workspaceID) {
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"unauthorized\"}\n\n")
+				flusher.Flush()
+				return
+			}
 			writeSSEEvent(w, ev)
 			flusher.Flush()
 		case <-keepalive.C:
+			select {
+			case <-sub.closeCh:
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"session_revoked\"}\n\n")
+				flusher.Flush()
+				return
+			default:
+			}
+			if validator != nil && !validator(accountID, sessionID, workspaceID) {
+				_, _ = fmt.Fprintf(w, "event: session_ended\ndata: {\"reason\":\"unauthorized\"}\n\n")
+				flusher.Flush()
+				return
+			}
 			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
 		}
@@ -491,6 +906,51 @@ func (nr *NotificationRouter) List(wsID string) []*Notification {
 		out[i] = cloneNotification(n)
 	}
 	return out
+}
+
+// Get returns a single notification in wsID by notifID (F-723).
+func (nr *NotificationRouter) Get(wsID, notifID string) (*Notification, bool) {
+	wsID = strings.TrimSpace(wsID)
+	notifID = strings.TrimSpace(notifID)
+	if wsID == "" || notifID == "" {
+		return nil, false
+	}
+	nr.mu.RLock()
+	defer nr.mu.RUnlock()
+	for _, n := range nr.byWorkspace[wsID] {
+		if n != nil && n.ID == notifID {
+			return cloneNotification(n), true
+		}
+	}
+	return nil, false
+}
+
+// Delete physically removes a single notification in wsID by notifID and returns the deleted copy (F-723).
+func (nr *NotificationRouter) Delete(wsID, notifID string) (*Notification, bool) {
+	wsID = strings.TrimSpace(wsID)
+	notifID = strings.TrimSpace(notifID)
+	if wsID == "" || notifID == "" {
+		return nil, false
+	}
+	nr.mu.Lock()
+	defer nr.mu.Unlock()
+	list := nr.byWorkspace[wsID]
+	for i, n := range list {
+		if n != nil && n.ID == notifID {
+			removed := cloneNotification(n)
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = nil
+			nr.byWorkspace[wsID] = list[:len(list)-1]
+			for k, ref := range nr.dedupeNotif {
+				if ref != nil && ref.ID == notifID {
+					delete(nr.dedupeNotif, k)
+					delete(nr.dedupeLast, k)
+				}
+			}
+			return removed, true
+		}
+	}
+	return nil, false
 }
 
 // MarkAllRead marks all notifications in wsID as read.
@@ -548,13 +1008,24 @@ func (nr *NotificationRouter) ImportSnapshot(snap NotificationSnapshot) {
 	}
 }
 
-func isWithinQuietHours(now time.Time, startHHMM, endHHMM string) bool {
+func isWithinQuietHoursInTZ(nowUTC time.Time, startHHMM, endHHMM, tz string) bool {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		// F-713 TC-713-3: fail-closed to quiet when timezone is missing.
+		return true
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		// F-713: fail-closed to quiet when timezone is invalid.
+		return true
+	}
 	sMin, ok1 := parseHHMM(startHHMM)
 	eMin, ok2 := parseHHMM(endHHMM)
 	if !ok1 || !ok2 || sMin == eMin {
 		return false
 	}
-	cur := now.Hour()*60 + now.Minute()
+	local := nowUTC.In(loc)
+	cur := local.Hour()*60 + local.Minute()
 	if sMin < eMin {
 		return cur >= sMin && cur < eMin
 	}
@@ -580,6 +1051,9 @@ func cloneNotification(n *Notification) *Notification {
 		return nil
 	}
 	cp := *n
+	if len(n.Channels) > 0 {
+		cp.Channels = append([]ChannelDelivery(nil), n.Channels...)
+	}
 	return &cp
 }
 

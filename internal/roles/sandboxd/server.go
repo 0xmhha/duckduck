@@ -742,6 +742,7 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:       now,
 		SourceKind:      d21.SourceRun,
 	})
+	s.d21.BindAgent(req.WorkspaceID, req.AgentID, sandboxID, req.RunID)
 	endReason := "completed"
 	defer func() {
 		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
@@ -1032,6 +1033,7 @@ func (s *Server) handleWebRead(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: req.WorkspaceID,
 		SandboxID:   sandboxID,
 		RunID:       req.RunID,
+		AgentID:     req.AgentID,
 		SourceKind:  d21.SourceRun,
 		SizeBytes:   len(result.CleanText),
 		CreatedAt:   s.now().UTC(),
@@ -1330,6 +1332,7 @@ func (s *Server) handleMCPExec(w http.ResponseWriter, r *http.Request) {
 		SourceKind:      d21.SourceRun,
 		TargetID:        req.PluginID,
 	})
+	s.d21.BindAgent(req.WorkspaceID, req.AgentID, sandboxID, req.RunID)
 	endReason := "completed"
 	defer func() {
 		s.d21.MarkDestroyed(sandboxID, endReason, 0, s.now().UTC())
@@ -1439,6 +1442,7 @@ func (s *Server) handleMCPExec(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: req.WorkspaceID,
 		SandboxID:   sandboxID,
 		RunID:       req.RunID,
+		AgentID:     req.AgentID,
 		SourceKind:  d21.SourceRun,
 		TargetID:    req.PluginID,
 		SizeBytes:   len(resp.Output),
@@ -1482,6 +1486,26 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request) {
 		if err := s.driver.CleanupRun(r.Context(), req.WorkspaceID, req.RunID); err != nil {
 			failedScopes = append(failedScopes, "runtime_run:"+err.Error())
 		}
+	case "agent":
+		// F-103 agent cascade cleanup: terminate active runtime sandboxes for any runs belonging
+		// to TargetID (agentID) inside WorkspaceID, revoke their surrogates, then purge D-21
+		// records/scans/artifacts below (preserving public plugin_check records per AC-552-3).
+		if req.WorkspaceID != "" && req.TargetID != "" {
+			for _, rid := range s.d21.RunIDsForAgent(req.WorkspaceID, req.TargetID) {
+				if err := s.driver.CleanupRun(r.Context(), req.WorkspaceID, rid); err != nil {
+					failedScopes = append(failedScopes, "runtime_agent_run:"+err.Error())
+				}
+			}
+			if s.surrogates != nil {
+				for _, sid := range s.d21.SandboxIDsForAgent(req.WorkspaceID, req.TargetID) {
+					_, _ = s.surrogates.RevokeSurrogate(r.Context(), rpc.RevokeSurrogateReq{
+						WorkspaceID: req.WorkspaceID,
+						SandboxID:   sid,
+						Reason:      "agent_deleted",
+					})
+				}
+			}
+		}
 	case "workspace":
 		killed, err := s.driver.CleanupWorkspace(r.Context(), req.WorkspaceID)
 		deleted += killed
@@ -1511,7 +1535,7 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	deleted += s.d21.Cleanup(scope, req.WorkspaceID, req.RunID, req.TargetID, refNow)
 
-	if deleted > 0 || scope == "workspace" || scope == "data_item" {
+	if deleted > 0 || scope == "workspace" || scope == "data_item" || scope == "agent" {
 		chainScope := "workspace"
 		if req.WorkspaceID == "" {
 			chainScope = "platform"

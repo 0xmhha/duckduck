@@ -98,6 +98,7 @@ func TestPRCScheduleTriggerTimezoneDedupeOverlapAndLateSkip(t *testing.T) {
 	}
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// 1. TC-302-4: Reject <5 minute schedule expressions (including burst "0,2 * * * *")!
 	for _, badCron := range []string{"* * * * *", "*/2 * * * *", "0,2 * * * *"} {
@@ -240,6 +241,7 @@ func TestPRCConditionWatchCapsEdgeTriggerSiteBlockAndResumeCarryover(t *testing.
 	rec = cli.do(http.MethodPost, "/api/v1/agents", map[string]any{"name": "PriceWatcher", "template_id": "blank"}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// 1. Refuse missing caps (unlimited), <5m interval, >90d duration, >30,000 KRW cost, and M0 logged-in browser (OD-112)!
 	invalidPayloads := []map[string]any{
@@ -435,6 +437,7 @@ func TestPRCGP8WebhookSanitizationAndGuardEventMetadata(t *testing.T) {
 	rec := cli.do(http.MethodPost, "/api/v1/agents", map[string]any{"name": "HookBot", "template_id": "blank"}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 	evAgentID.Store(ag.ID)
 
 	// 1. Verify Guard events in Core include enriched AgentID, AgentName, Rule, Destination (F-421)!

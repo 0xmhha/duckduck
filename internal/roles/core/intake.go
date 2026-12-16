@@ -62,6 +62,8 @@ type IntakeRequest struct {
 	RequestedRevisionID  string
 	DelegatedFromAgentID string
 	InputText            string
+	ActorAccountID       string
+	ConversationID       string
 }
 
 // IntakeDecision is the deterministic result of F-305 Trigger Intake Gate evaluation.
@@ -234,6 +236,13 @@ func (s *Server) EvaluateTriggerIntake(ctx context.Context, req IntakeRequest) I
 		pinned = true
 	}
 
+	// F-217 MUST NOT: Ephemeral Brain TestSnapshot IDs (D-35) can NEVER enter production Trigger Intake!
+	if targetRevID != "" {
+		if snap, sErr := s.brainStore.GetTestSnapshot(targetRevID); sErr == nil && snap != nil {
+			return reject(http.StatusBadRequest, "test_snapshot_forbidden", "저장 전 Brain 시험 스냅샷은 운영 실행에 사용할 수 없어요.", pinned, targetRevID)
+		}
+	}
+
 	var targetRev *AgentRevision
 	for i := range ag.Revisions {
 		if ag.Revisions[i].ID == targetRevID {
@@ -243,10 +252,21 @@ func (s *Server) EvaluateTriggerIntake(ctx context.Context, req IntakeRequest) I
 		}
 	}
 
-	// Verify revision ContentHash if stored (SR-05).
+	// Verify revision ContentHash if stored (SR-05 + F-141 full revision hash).
 	if targetRev != nil && targetRev.ContentHash != "" {
-		expectedHash := ComputeRevisionHash(targetRev.RevisionNumber, targetRev.BrainHash, targetRev.Blocks)
-		if expectedHash != "" && targetRev.ContentHash != expectedHash {
+		if verifyRevisionIntegrity(*targetRev) != "valid" {
+			if pinned && req.TriggerID != "" {
+				s.pauseSingleTrigger(req.TriggerID)
+				s.notifyRouter.Route(NotifyInput{
+					WorkspaceID: req.WorkspaceID,
+					AgentID:     ag.ID,
+					AgentName:   ag.Name,
+					EventKind:   "pinned_assembly_unavailable",
+					Title:       fmt.Sprintf("\"%s\" Pin 트리거 일시 정지", ag.Name),
+					Body:        "Pin된 리비전의 무결성 검증에 실패해 해당 트리거를 쉬게 했어요.",
+					TargetRef:   req.TriggerID,
+				})
+			}
 			_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
 				EventKind:   "brain_integrity_failed",
 				WorkspaceID: req.WorkspaceID,
@@ -274,13 +294,13 @@ func (s *Server) EvaluateTriggerIntake(ctx context.Context, req IntakeRequest) I
 		if err := bVer.VerifyIntegrity(); err != nil {
 			if errors.Is(err, brain.ErrVersionErased) {
 				if pinned && req.TriggerID != "" {
-					// AC-305-10 / TC-305-19: NEVER fall back to live; pause pinned trigger and notify!
+					// AC-305-10 / F-142: NEVER fall back to live; pause pinned trigger and notify pinned_assembly_unavailable!
 					s.pauseSingleTrigger(req.TriggerID)
 					s.notifyRouter.Route(NotifyInput{
 						WorkspaceID: req.WorkspaceID,
 						AgentID:     ag.ID,
 						AgentName:   ag.Name,
-						EventKind:   "agent_stopped_security_incident",
+						EventKind:   "pinned_assembly_unavailable",
 						Title:       fmt.Sprintf("\"%s\" Pin 트리거 일시 정지", ag.Name),
 						Body:        "Pin된 리비전의 Brain 버전 내용이 지워져 해당 트리거를 쉬게 했어요.",
 						TargetRef:   req.TriggerID,
@@ -358,7 +378,7 @@ func (s *Server) EvaluateTriggerIntake(ctx context.Context, req IntakeRequest) I
 	}
 
 	// Build full immutable AgentRuntimeSpec (also verifies Brain integrity via F-204).
-	spec, err := s.buildRuntimeSpec(ctx, req.WorkspaceID, ag, targetRevID, req.InputText)
+	spec, err := s.buildRuntimeSpecWithContext(ctx, req.WorkspaceID, ag, targetRevID, req.InputText, req.ActorAccountID, req.ConversationID)
 	if err != nil {
 		return reject(http.StatusConflict, "brain_integrity_failed", "조립하지 못함", pinned, targetRevID)
 	}
@@ -650,6 +670,11 @@ func (s *Server) buildLivePolicySnapshot(wsID, agentID string) *rpc.PolicySnapsh
 	if !aut.Valid() {
 		aut = ag.AutonomyLevel
 	}
+	var budCopy *rpc.RunBudgetConfig
+	if bVer.Budgets != nil {
+		b := *bVer.Budgets
+		budCopy = &b
+	}
 	return &rpc.PolicySnapshot{
 		BrainVersionID:   bVer.ID,
 		BrainContentHash: bVer.SHA256,
@@ -659,6 +684,7 @@ func (s *Server) buildLivePolicySnapshot(wsID, agentID string) *rpc.PolicySnapsh
 		PolicyDont:       append([]string(nil), bVer.PolicyDont...),
 		PolicyAskFirst:   append([]string(nil), bVer.PolicyAskFirst...),
 		AllowedDomains:   append([]string(nil), bVer.AllowedDomains...),
+		Budgets:          budCopy,
 	}
 }
 
@@ -697,33 +723,55 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 	var newAppr *Approval
 	var agentName string
 	var matchedTriggerID string
+	var isTestRun bool
+	var runCopy *Run
+	var agCopy *Agent
 	s.mu.Lock()
+	existing := s.runs[req.Run.RunID]
+	isTestRun = req.IsTestRun || req.Run.IsTestRun || (existing != nil && existing.IsTestRun)
+
 	ag := s.agents[req.AgentID]
 	if ag != nil && ag.WorkspaceID == req.WorkspaceID {
 		agentName = ag.Name
-		ag.LastRunStatus = req.Run.Status
-		ag.LastRunAt = nowStr
-		if req.AutoPauseAgent {
-			ag.State = "stopped"
-			ag.UpdatedAt = nowStr
+		agCopy = cloneAgent(ag)
+		// F-322: Test runs NEVER mutate agent operational status or auto-pause!
+		if !isTestRun {
+			ag.LastRunStatus = req.Run.Status
+			ag.LastRunAt = nowStr
+			if req.AutoPauseAgent {
+				ag.State = "stopped"
+				ag.UpdatedAt = nowStr
+			}
 		}
 	}
-	existing := s.runs[req.Run.RunID]
 	if existing == nil {
 		existing = &Run{
-			ID:             req.Run.RunID,
-			WorkspaceID:    req.WorkspaceID,
-			AgentID:        req.AgentID,
-			AgentName:      agentName,
-			RevisionID:     req.Run.RevisionID,
-			StartedAt:      nowStr,
+			ID:          req.Run.RunID,
+			WorkspaceID: req.WorkspaceID,
+			AgentID:     req.AgentID,
+			AgentName:   agentName,
+			RevisionID:  req.Run.RevisionID,
+			IsTestRun:   isTestRun,
+			StartedAt:   nowStr,
 		}
 		s.runs[req.Run.RunID] = existing
 	}
+	existing.IsTestRun = isTestRun
 	existing.Status = req.Run.Status
+	existing.OverallStatus = req.Run.OverallStatus
+	existing.TerminationReason = req.Run.TerminationReason
+	existing.ExternalReadMark = req.Run.ExternalReadMark
 	existing.OutputText = req.Run.ResponseText
 	existing.Steps = mapRPCSteps(req.Run.Steps)
 	existing.DurationMs = req.Run.LatencyMs
+	existing.PromptTokens = req.Run.PromptTokens
+	existing.OutputTokens = req.Run.OutputTokens
+	existing.GuardBlocks = req.Run.GuardBlocks
+	existing.SimulatedActions = append([]rpc.SimulatedAction(nil), req.Run.SimulatedActions...)
+	existing.WouldRequireApprovals = append([]rpc.WouldApproveRecord(nil), req.Run.WouldRequireApprovals...)
+	existing.FilteredInstructions = append([]rpc.FilteredInstruction(nil), req.Run.FilteredInstructions...)
+	existing.ContextUsedItemIDs = append([]string(nil), req.Run.ContextUsedItemIDs...)
+	existing.ContextIndexStateID = req.Run.ContextIndexStateID
 	isTerminal := req.Run.Status == "completed" || req.Run.Status == "failed" || req.Run.Status == "stopped" || req.Run.Status == "expired"
 	if isTerminal {
 		existing.FinishedAt = nowStr
@@ -745,7 +793,8 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	if req.Run.PendingApproval != nil {
+	// F-322: Test runs NEVER create real pending approval cards!
+	if !isTestRun && req.Run.PendingApproval != nil {
 		if existingAppr, dup := s.approvals[req.Run.PendingApproval.ApprovalID]; !dup {
 			newAppr = approvalFromPendingRPC(req.WorkspaceID, req.Run.RunID, req.AgentID, agentName, req.Run.PendingApproval, now)
 			s.approvals[newAppr.ID] = newAppr
@@ -761,6 +810,7 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 	} else {
 		existing.PendingApprovalID = ""
 	}
+	runCopy = cloneRun(existing)
 	if strings.TrimSpace(existing.OutputText) != "" && ag != nil && ag.WorkspaceID == req.WorkspaceID {
 		chatKey := req.WorkspaceID + ":" + req.AgentID
 		hist := s.chatHistory[chatKey]
@@ -795,38 +845,40 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 		"agent_id": req.AgentID,
 		"status":   req.Run.Status,
 	})
-	if newAppr != nil {
+	if !isTestRun && newAppr != nil {
 		s.notifyRouter.Route(NotifyInput{
-			WorkspaceID:  req.WorkspaceID,
-			AgentID:      req.AgentID,
-			AgentName:    agentName,
-			EventKind:    "approval_request",
-			Title:        fmt.Sprintf("%s · 승인 요청", agentName),
-			Body:         fmt.Sprintf("%s 실행 전 확인이 필요해요.", newAppr.ActionName),
-			TargetRef:    newAppr.ID,
-			ApprovalID:   newAppr.ID,
-			RunID:        req.Run.RunID,
-			SSEEventType: "approval_created",
+			WorkspaceID:     req.WorkspaceID,
+			AgentID:         req.AgentID,
+			AgentName:       agentName,
+			EventKind:       "approval_request",
+			Title:           fmt.Sprintf("%s · 승인 요청", agentName),
+			Body:            fmt.Sprintf("%s 실행 전 확인이 필요해요.", newAppr.ActionName),
+			TargetRef:       newAppr.ID,
+			ApprovalID:      newAppr.ID,
+			RunID:           req.Run.RunID,
+			SSEEventType:    "approval_created",
+			RespondChannels: s.agentRespondChannels(req.WorkspaceID, req.AgentID),
 		})
 	}
-	if req.EventKind != "" {
+	if !isTestRun && req.EventKind != "" {
 		title := strings.TrimSpace(req.NotificationTitle)
 		body := strings.TrimSpace(req.NotificationBody)
 		if title == "" {
 			title = fmt.Sprintf("%s · 실행 알림", agentName)
 		}
 		s.notifyRouter.Route(NotifyInput{
-			WorkspaceID: req.WorkspaceID,
-			AgentID:     req.AgentID,
-			AgentName:   agentName,
-			EventKind:   req.EventKind,
-			Title:       title,
-			Body:        body,
-			TargetRef:   req.Run.RunID,
-			RunID:       req.Run.RunID,
+			WorkspaceID:     req.WorkspaceID,
+			AgentID:         req.AgentID,
+			AgentName:       agentName,
+			EventKind:       req.EventKind,
+			Title:           title,
+			Body:            body,
+			TargetRef:       req.Run.RunID,
+			RunID:           req.Run.RunID,
+			RespondChannels: s.agentRespondChannels(req.WorkspaceID, req.AgentID),
 		})
 	}
-	if req.AutoPauseAgent {
+	if !isTestRun && req.AutoPauseAgent {
 		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
 			EventKind:   "agent_emergency_stopped",
 			WorkspaceID: req.WorkspaceID,
@@ -839,8 +891,20 @@ func (s *Server) handleInternalRunUpdate(w http.ResponseWriter, r *http.Request)
 	if matchedTriggerID != "" && isTerminal {
 		s.recordScheduleTriggerOutcome(r.Context(), matchedTriggerID, req.WorkspaceID, req.AgentID, agentName, req.Run.Status, req.Run.TerminationReason)
 	}
+	// F-906/F-907: Commit structured memory candidates on completed non-test detached Runs.
+	if !isTestRun && req.Run.Status == "completed" && agCopy != nil && runCopy != nil {
+		if saved := s.commitRunMemoryCandidates(r.Context(), req.WorkspaceID, agCopy, runCopy, req.Run, ""); saved > 0 {
+			s.mu.Lock()
+			if cur := s.runs[req.Run.RunID]; cur != nil {
+				cur.SavedMemoryCount = runCopy.SavedMemoryCount
+				cur.SavedMemoryNotice = runCopy.SavedMemoryNotice
+			}
+			_ = s.saveSnapshotLocked()
+			s.mu.Unlock()
+		}
+	}
 	// F-670: Track numeric-only completed plugin runs for rating eligibility (non-test runs only).
-	if req.Run.Status == "completed" && !existing.IsTestRun && len(req.Run.UsedPluginIDs) > 0 {
+	if req.Run.Status == "completed" && !isTestRun && len(req.Run.UsedPluginIDs) > 0 {
 		ownerAcct := ""
 		s.mu.RLock()
 		if ws := s.workspaces[req.WorkspaceID]; ws != nil {

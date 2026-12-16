@@ -114,34 +114,101 @@ export function formatTime(iso?: string): string {
 export function formatRunStatus(status: string): {
   label: string;
   variant: "success" | "warning" | "danger" | "info" | "attention" | "neutral";
+  icon?: "auto" | "shield" | "hand" | "lock" | "check" | "warn" | "danger" | "info" | "clock" | "question";
 } {
-  switch (status) {
+  switch ((status || "").toLowerCase()) {
     case "completed":
     case "done":
     case "allow":
-      return { label: "완료", variant: "success" };
+    case "succeeded":
+      return { label: "완료", variant: "success", icon: "check" };
     case "waiting_approval":
+      return { label: "승인 대기", variant: "attention", icon: "hand" };
+    case "waiting_takeover":
+      return { label: "직접 입력 대기", variant: "attention", icon: "hand" };
     case "pending":
-      return { label: "승인 기다림", variant: "attention" };
-    case "blocked":
-    case "block":
-      return { label: "차단됨", variant: "warning" };
-    case "masked":
-    case "mask":
-      return { label: "가림 처리", variant: "warning" };
+    case "queued":
+      return { label: "대기", variant: "neutral", icon: "clock" };
     case "running":
     case "in_progress":
-      return { label: "실행 중", variant: "info" };
+      return { label: "실행 중", variant: "info", icon: "info" };
+    case "stopping":
+      return { label: "멈추는 중", variant: "warning", icon: "clock" };
     case "stopped":
-      return { label: "멈춤", variant: "neutral" };
+      return { label: "멈춤", variant: "neutral", icon: "clock" };
+    case "unknown_outcome":
+      return { label: "결과 모름", variant: "warning", icon: "question" };
+    case "blocked":
+    case "block":
+    case "site_blocked":
+      return { label: "차단됨", variant: "warning", icon: "shield" };
+    case "masked":
+    case "mask":
+      return { label: "가림 처리", variant: "warning", icon: "shield" };
     case "cancelled":
     case "canceled":
-      return { label: "취소됨", variant: "neutral" };
+      return { label: "취소됨", variant: "neutral", icon: "clock" };
+    case "expired":
+      return { label: "기한 만료", variant: "neutral", icon: "clock" };
     case "failed":
     case "error":
-      return { label: "실패", variant: "danger" };
+      return { label: "실패", variant: "danger", icon: "danger" };
     default:
-      return { label: status || "대기", variant: "neutral" };
+      return { label: status || "대기", variant: "neutral", icon: "clock" };
+  }
+}
+
+export function formatTerminationReason(reason?: string): string {
+  if (!reason) return "";
+  const trimmed = reason.trim();
+  if (!trimmed) return "";
+  const low = trimmed.toLowerCase();
+  switch (low) {
+    case "completed":
+    case "done":
+      return "정상 완료";
+    case "policy_changed":
+    case "policy가 바뀜":
+      return "규칙이 바뀜";
+    case "site_blocked":
+      return "사이트가 막음";
+    case "unknown_outcome":
+      return "결과 모름";
+    case "budget_exceeded":
+    case "budget":
+      return "예산 한도 도달";
+    case "consecutive_failures":
+      return "연속 실패";
+    case "loop_detected":
+      return "반복 감지";
+    case "user_stopped":
+    case "emergency_stop":
+    case "stopped":
+      return "사용자가 멈춤";
+    case "approval_expired":
+    case "expired":
+      return "승인 기한 만료";
+    case "approval_rejected":
+    case "rejected":
+      return "승인 거절";
+    case "guard_blocked":
+      return "가드 차단";
+    case "plugin_revoked":
+      return "플러그인 회수";
+    case "context_load_failed":
+      return "앞 대화를 불러오지 못함";
+    case "takeover_timeout":
+      return "직접 입력 시간 초과";
+    case "cancelled":
+    case "canceled":
+      return "취소됨";
+    case "rate_limited":
+      return "실행 속도 한도 도달";
+    default:
+      if (trimmed.includes("Policy가 바뀜")) {
+        return trimmed.replace(/Policy가 바뀜/g, "규칙이 바뀜");
+      }
+      return trimmed;
   }
 }
 
