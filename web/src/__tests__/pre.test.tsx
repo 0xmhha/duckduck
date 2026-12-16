@@ -17,8 +17,8 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   setActiveWorkspaceId(null);
-  if (typeof window !== "undefined" && window.location.search) {
-    window.history.replaceState({}, "", window.location.pathname);
+  if (typeof window !== "undefined") {
+    window.history.replaceState({}, "", "/");
   }
 });
 

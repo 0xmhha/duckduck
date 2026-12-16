@@ -323,6 +323,17 @@ func (c *webClient) mustCreateAgent(name string) core.Agent {
 	if err := json.Unmarshal(rec.Body.Bytes(), &ag); err != nil {
 		c.t.Fatalf("decode agent: %v", err)
 	}
+	// F-101 AC-101-1: New agents start in "paused" ("꺼짐") state; explicitly activate for E2E active runs!
+	if ag.State != "paused" {
+		c.t.Fatalf("F-101 AC-101-1 expected new agent in paused state, got %q", ag.State)
+	}
+	actRec := c.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
+	if actRec.Code != http.StatusOK {
+		c.t.Fatalf("activate agent expected 200, got %d: %s", actRec.Code, actRec.Body.String())
+	}
+	if err := json.Unmarshal(actRec.Body.Bytes(), &ag); err != nil {
+		c.t.Fatalf("decode activated agent: %v", err)
+	}
 	return ag
 }
 
@@ -851,7 +862,7 @@ func TestSixRoleM0HardeningEndToEnd(t *testing.T) {
 	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/unpause", map[string]any{}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("unpause agent expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "재개 후 정상 인사 및 핵심 업무 정리해 줘"}, nil); rec.Code != http.StatusOK {
+	if rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{"message": "재개 후 정상 인사해 줘. 참고로 나는 매주 화요일 10시 주간 회의를 선호해 기억해 줘"}, nil); rec.Code != http.StatusOK {
 		t.Fatalf("P0-5 regression: chat after unpause expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 

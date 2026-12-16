@@ -1619,6 +1619,35 @@ func (s *Service) ListActiveSessions(accountID, currentSessionID string) []Publi
 	return out
 }
 
+func (s *Service) nowUTC() time.Time {
+	if s.clock == nil {
+		return time.Now().UTC()
+	}
+	return s.clock().UTC()
+}
+
+// IsSessionActive reports whether sessionID exists, belongs to accountID, is not revoked,
+// and has not expired (F-702 active session check).
+func (s *Service) IsSessionActive(accountID, sessionID string) bool {
+	if accountID == "" || sessionID == "" {
+		return false
+	}
+	now := s.nowUTC()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessionsByID[sessionID]
+	if !ok || sess == nil {
+		return false
+	}
+	if sess.AccountID != accountID || sess.Revoked {
+		return false
+	}
+	if acct, exists := s.accountsByID[accountID]; exists && acct != nil && acct.Status != "active" {
+		return false
+	}
+	return now.Before(sess.ExpiresAt)
+}
+
 // RevokeSessionForAccount revokes sessionID only if it belongs to accountID (ownership check, F-804).
 func (s *Service) RevokeSessionForAccount(accountID, sessionID string) bool {
 	s.mu.Lock()

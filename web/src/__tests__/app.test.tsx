@@ -22,6 +22,9 @@ import { contrastRatio, DESIGN_TOKENS } from "../styles/designTokens";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  if (typeof window !== "undefined") {
+    window.history.replaceState({}, "", "/");
+  }
 });
 
 describe("SafeMarkdown security renderer (TH-04, TH-12, SR-19, SR-20)", () => {

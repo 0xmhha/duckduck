@@ -88,9 +88,18 @@ type runCheckpointPayload struct {
 	OutputTokens            int                     `json:"output_tokens"`
 	ExternalReadMark        bool                    `json:"external_read_mark"`
 	SensitiveReadMark       bool                    `json:"sensitive_read_mark"`
-	MaxDataClass            manifest.DataClass      `json:"max_data_class,omitempty"`
-	MemoryCandidates        []string                `json:"memory_candidates,omitempty"`
-	UsedPluginIDs           []string                `json:"used_plugin_ids,omitempty"`
+	MaxDataClass               manifest.DataClass        `json:"max_data_class,omitempty"`
+	MemoryCandidates           []string                  `json:"memory_candidates,omitempty"`
+	StructuredMemoryCandidates []rpc.MemoryCandidate     `json:"structured_memory_candidates,omitempty"`
+	FilteredInstructions       []rpc.FilteredInstruction `json:"filtered_instructions,omitempty"`
+	SimulatedActions           []rpc.SimulatedAction     `json:"simulated_actions,omitempty"`
+	WouldRequireApprovals      []rpc.WouldApproveRecord  `json:"would_require_approvals,omitempty"`
+	ContextUsedItemIDs         []string                  `json:"context_used_item_ids,omitempty"`
+	ContextDroppedCounts       map[string]int            `json:"context_dropped_counts,omitempty"`
+	ContextIndexStateID        string                    `json:"context_index_state_id,omitempty"`
+	SourceConnectionIDs        []string                  `json:"source_connection_ids,omitempty"`
+	OriginRefIDs               []string                  `json:"origin_ref_ids,omitempty"`
+	UsedPluginIDs              []string                  `json:"used_plugin_ids,omitempty"`
 	SandboxUsed             bool                    `json:"sandbox_used"`
 	Messages                []rpc.ChatMessage       `json:"messages,omitempty"`
 	Iteration               int                     `json:"iteration"`
@@ -171,11 +180,13 @@ func (s *Server) buildCheckpointPayloadLocked(st *runState) runCheckpointPayload
 	var wpCopy *approval.PolicyRuleSet
 	if st.wakeupPolicy != nil {
 		c := *st.wakeupPolicy
+		c.Budgets = approval.CloneBudgetConfig(st.wakeupPolicy.Budgets)
 		wpCopy = &c
 	}
 	var plpCopy *approval.PolicyRuleSet
 	if st.pendingLivePolicy != nil {
 		c := *st.pendingLivePolicy
+		c.Budgets = approval.CloneBudgetConfig(st.pendingLivePolicy.Budgets)
 		plpCopy = &c
 	}
 	var succWrites []string
@@ -234,9 +245,18 @@ func (s *Server) buildCheckpointPayloadLocked(st *runState) runCheckpointPayload
 		OutputTokens:            st.outputTokens,
 		ExternalReadMark:        st.externalReadMark,
 		SensitiveReadMark:       st.sensitiveReadMark,
-		MaxDataClass:            st.maxDataClass,
-		MemoryCandidates:        append([]string(nil), st.memoryCandidates...),
-		UsedPluginIDs:           append([]string(nil), st.usedPluginIDs...),
+		MaxDataClass:               st.maxDataClass,
+		MemoryCandidates:           append([]string(nil), st.memoryCandidates...),
+		StructuredMemoryCandidates: cloneMemoryCandidates(st.structuredMemoryCandidates),
+		FilteredInstructions:       append([]rpc.FilteredInstruction(nil), st.filteredInstructions...),
+		SimulatedActions:           append([]rpc.SimulatedAction(nil), st.simulatedActions...),
+		WouldRequireApprovals:      append([]rpc.WouldApproveRecord(nil), st.wouldRequireApprovals...),
+		ContextUsedItemIDs:         append([]string(nil), st.contextUsedItemIDs...),
+		ContextDroppedCounts:       copyIntMap(st.contextDroppedCounts),
+		ContextIndexStateID:        st.contextIndexStateID,
+		SourceConnectionIDs:        append([]string(nil), st.sourceConnectionIDs...),
+		OriginRefIDs:               append([]string(nil), st.originRefIDs...),
+		UsedPluginIDs:              append([]string(nil), st.usedPluginIDs...),
 		SandboxUsed:             st.sandboxUsed,
 		Messages:                append([]rpc.ChatMessage(nil), st.messages...),
 		Iteration:               st.iteration,
@@ -828,9 +848,18 @@ func (s *Server) hydrateRunState(p *runCheckpointPayload) *runState {
 		outputTokens:            p.OutputTokens,
 		externalReadMark:        p.ExternalReadMark,
 		sensitiveReadMark:       p.SensitiveReadMark,
-		maxDataClass:            p.MaxDataClass,
-		memoryCandidates:        append([]string(nil), p.MemoryCandidates...),
-		usedPluginIDs:           append([]string(nil), p.UsedPluginIDs...),
+		maxDataClass:               p.MaxDataClass,
+		memoryCandidates:           append([]string(nil), p.MemoryCandidates...),
+		structuredMemoryCandidates: cloneMemoryCandidates(p.StructuredMemoryCandidates),
+		filteredInstructions:       append([]rpc.FilteredInstruction(nil), p.FilteredInstructions...),
+		simulatedActions:           append([]rpc.SimulatedAction(nil), p.SimulatedActions...),
+		wouldRequireApprovals:      append([]rpc.WouldApproveRecord(nil), p.WouldRequireApprovals...),
+		contextUsedItemIDs:         append([]string(nil), p.ContextUsedItemIDs...),
+		contextDroppedCounts:       copyIntMap(p.ContextDroppedCounts),
+		contextIndexStateID:        p.ContextIndexStateID,
+		sourceConnectionIDs:        append([]string(nil), p.SourceConnectionIDs...),
+		originRefIDs:               append([]string(nil), p.OriginRefIDs...),
+		usedPluginIDs:              append([]string(nil), p.UsedPluginIDs...),
 		sandboxUsed:             p.SandboxUsed,
 		messages:                append([]rpc.ChatMessage(nil), p.Messages...),
 		iteration:               p.Iteration,
@@ -941,6 +970,7 @@ func (s *Server) notifyCoreRunUpdate(st *runState) {
 	_ = s.core.PostJSON(ctx, "/internal/v1/run/update", "run.update", rpc.RunUpdateNotifyReq{
 		WorkspaceID: st.workspaceID,
 		AgentID:     st.agentID,
+		IsTestRun:   snap.IsTestRun,
 		Run:         snap,
 	}, &resp)
 }

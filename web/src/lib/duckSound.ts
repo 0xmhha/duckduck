@@ -20,6 +20,7 @@ export interface DuckNotifyOptions {
   quietHoursEnabled: boolean;
   quietStart: string; // "HH:MM"
   quietEnd: string; // "HH:MM"
+  timezone?: string; // IANA timezone e.g. "Asia/Seoul" (F-711)
   allowUrgentInQuietHours?: boolean;
   dedupeKey?: string;
   viewingSameContext?: boolean;
@@ -47,8 +48,37 @@ function parseMinutes(hhmm: string, fallbackMinutes: number): number {
   return Math.max(0, Math.min(23, h)) * 60 + Math.max(0, Math.min(59, m));
 }
 
-export function isWithinQuietHours(now: Date, quietStart: string, quietEnd: string): boolean {
-  const current = now.getHours() * 60 + now.getMinutes();
+export function isWithinQuietHours(
+  now: Date,
+  quietStart: string,
+  quietEnd: string,
+  timezone?: string
+): boolean {
+  let current: number;
+  if (timezone && timezone.trim()) {
+    try {
+      const formatter = new Intl.DateTimeFormat("en-GB", {
+        timeZone: timezone.trim(),
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      });
+      const parts = formatter.formatToParts(now);
+      const hourPart = parts.find((p) => p.type === "hour")?.value;
+      const minPart = parts.find((p) => p.type === "minute")?.value;
+      const h = Number(hourPart);
+      const m = Number(minPart);
+      if (!Number.isFinite(h) || !Number.isFinite(m)) {
+        return true; // fail-closed
+      }
+      current = (h % 24) * 60 + m;
+    } catch {
+      // Invalid IANA timezone -> fail-closed (treat as quiet hours so sound does not startle)
+      return true;
+    }
+  } else {
+    current = now.getHours() * 60 + now.getMinutes();
+  }
   const start = parseMinutes(quietStart, 22 * 60);
   const end = parseMinutes(quietEnd, 7 * 60);
   if (start === end) return false;
@@ -197,8 +227,11 @@ export class DuckDuckSoundEngine {
     if (options.viewingSameContext) {
       return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "viewing_context", durationMs: 0 };
     }
-    // Quiet hours check
-    if (options.quietHoursEnabled && isWithinQuietHours(now, options.quietStart, options.quietEnd)) {
+    // Quiet hours check (F-711 IANA timezone)
+    if (
+      options.quietHoursEnabled &&
+      isWithinQuietHours(now, options.quietStart, options.quietEnd, options.timezone)
+    ) {
       const urgentAllowed = options.importance === "urgent" && Boolean(options.allowUrgentInQuietHours);
       if (!urgentAllowed) {
         return { sounded: false, vibrated: false, edgeGlow: false, suppressedReason: "quiet_hours", durationMs: 0 };

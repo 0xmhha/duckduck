@@ -13,7 +13,7 @@ import {
 } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { AUTONOMY_META, formatRunStatus, formatTime, IMPORTANCE_LABELS } from "../lib/format";
-import type { Agent, Approval, Notification } from "../lib/types";
+import type { Agent, AgentDeleteImpact, Approval, Notification } from "../lib/types";
 
 export interface HomeScreenProps {
   agents: Agent[];
@@ -24,8 +24,11 @@ export interface HomeScreenProps {
   onToggleAgentState: (agent: Agent) => Promise<void>;
   onUnpauseAgent?: (agent: Agent) => Promise<void>;
   onEmergencyStop: (agent: Agent) => Promise<void>;
+  onGetAgentDeleteImpact?: (agentId: string) => Promise<AgentDeleteImpact>;
   onDeleteAgent: (agentId: string) => Promise<void>;
+  onRestoreAgent?: (agentId: string) => Promise<void>;
   onGoApprovals: () => void;
+  onGoNotifications?: () => void;
   onMarkAllRead: () => Promise<void>;
 }
 
@@ -38,17 +41,41 @@ export function HomeScreen({
   onToggleAgentState,
   onUnpauseAgent,
   onEmergencyStop,
+  onGetAgentDeleteImpact,
   onDeleteAgent,
+  onRestoreAgent,
   onGoApprovals,
+  onGoNotifications,
   onMarkAllRead,
 }: HomeScreenProps) {
   const [deleteTarget, setDeleteTarget] = useState<Agent | null>(null);
+  const [deleteImpact, setDeleteImpact] = useState<AgentDeleteImpact | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const activeAgents = agents.filter((a) => a.state !== "deleting" && !a.delete_after);
+  const deletingAgents = agents.filter((a) => a.state === "deleting" || Boolean(a.delete_after));
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   useEffect(() => {
-    if (!deleteTarget) return;
+    if (!deleteTarget) {
+      setDeleteImpact(null);
+      return;
+    }
+    let cancelled = false;
+    if (onGetAgentDeleteImpact) {
+      setImpactLoading(true);
+      onGetAgentDeleteImpact(deleteTarget.id)
+        .then((res) => {
+          if (!cancelled) setDeleteImpact(res);
+        })
+        .catch(() => {
+          if (!cancelled) setDeleteImpact(null);
+        })
+        .finally(() => {
+          if (!cancelled) setImpactLoading(false);
+        });
+    }
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape" && busyId !== deleteTarget?.id) {
         e.preventDefault();
@@ -56,8 +83,11 @@ export function HomeScreen({
       }
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deleteTarget, busyId]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [deleteTarget, busyId, onGetAgentDeleteImpact]);
 
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
@@ -67,6 +97,16 @@ export function HomeScreen({
       setDeleteTarget(null);
     } catch {
       // Error toast is already displayed by App handler
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRestore(agentId: string) {
+    if (!onRestoreAgent) return;
+    setBusyId(`restore:${agentId}`);
+    try {
+      await onRestoreAgent(agentId);
     } finally {
       setBusyId(null);
     }
@@ -82,7 +122,7 @@ export function HomeScreen({
             나 대신 정해 둔 일을 해 주는 도우미들이 기본 가드 안에서 안전하게 일하고 있어요.
           </p>
         </div>
-        {agents.length > 0 && (
+        {activeAgents.length > 0 && (
           <button type="button" className="dd-btn dd-btn--primary" onClick={onCreateNew}>
             <PlusIcon size={18} />
             <span>새 에이전트</span>
@@ -91,7 +131,7 @@ export function HomeScreen({
       </div>
 
       {/* Empty State — Single Large CTA (UX-S-01) */}
-      {agents.length === 0 ? (
+      {activeAgents.length === 0 ? (
         <section className="dd-card" style={{ textAlign: "center", padding: "var(--space-12) var(--space-6)" }}>
           <div className="dd-stack" style={{ alignItems: "center", maxWidth: 460, margin: "0 auto" }}>
             <span className="dd-brand__mark" style={{ width: 56, height: 56, borderRadius: "var(--radius-lg)" }}>
@@ -109,7 +149,7 @@ export function HomeScreen({
         </section>
       ) : (
         <section aria-label="에이전트 목록" className="dd-grid dd-grid--2">
-          {agents.map((agent) => {
+          {activeAgents.map((agent) => {
             const isActive = agent.state === "active";
             const isEmergencyPaused = agent.state === "stopped";
             const autonomy = AUTONOMY_META[agent.autonomy_level] ?? AUTONOMY_META.L1;
@@ -191,7 +231,16 @@ export function HomeScreen({
                     label={agent.guard_active === false ? "가드 점검 필요" : "보호 중"}
                     icon={agent.guard_active === false ? "danger" : "shield"}
                   />
-                  {runMeta && <StatusBadge variant={runMeta.variant} label={`마지막 실행: ${runMeta.label}`} />}
+                  {agent.needs_connection && (
+                    <StatusBadge variant="warning" label="외부 연결 필요" icon="warn" />
+                  )}
+                  {runMeta && (
+                    <StatusBadge
+                      variant={runMeta.variant}
+                      label={`마지막 실행: ${runMeta.label}`}
+                      icon={runMeta.icon}
+                    />
+                  )}
                 </div>
 
                 {agentApprovals.length > 0 && (
@@ -213,7 +262,7 @@ export function HomeScreen({
                         color: "var(--status-attention-text)",
                       }}
                     >
-                      <HandIcon size={16} /> 승인 기다림 {agentApprovals.length}건
+                      <HandIcon size={16} /> 승인 대기 {agentApprovals.length}건
                     </span>
                     <button type="button" className="dd-btn dd-btn--secondary dd-btn--sm" onClick={onGoApprovals}>
                       승인하러 가기
@@ -270,7 +319,53 @@ export function HomeScreen({
         </section>
       )}
 
-      {/* Notification Inbox (UX-S-01) */}
+      {/* Scheduled-for-Deletion Agents Restore Section (F-103 30-day restore window) */}
+      {deletingAgents.length > 0 && (
+        <section className="dd-card dd-stack" aria-labelledby="restore-agents-heading" data-testid="deleting-agents-restore">
+          <div className="dd-row dd-row--between">
+            <div>
+              <h2 id="restore-agents-heading" style={{ margin: 0, fontSize: 18 }}>
+                삭제 예정 에이전트 복원 ({deletingAgents.length})
+              </h2>
+              <p className="dd-help" style={{ margin: "2px 0 0" }}>
+                삭제 요청 후 30일 안에는 꺼짐 상태로 안전하게 복원할 수 있어요.
+              </p>
+            </div>
+          </div>
+          <div className="dd-stack dd-stack--sm">
+            {deletingAgents.map((ag) => (
+              <div
+                key={ag.id}
+                className="dd-row dd-row--between"
+                style={{
+                  padding: "var(--space-3) var(--space-4)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-sunken)",
+                }}
+              >
+                <div>
+                  <strong>{ag.name}</strong>
+                  <div className="dd-help">
+                    {ag.delete_after ? `영구 삭제 예정: ${formatTime(ag.delete_after)}` : "30일 복원 대기 중"}
+                  </div>
+                </div>
+                {onRestoreAgent && (
+                  <button
+                    type="button"
+                    className="dd-btn dd-btn--secondary dd-btn--sm"
+                    onClick={() => void handleRestore(ag.id)}
+                    disabled={busyId === `restore:${ag.id}`}
+                  >
+                    {busyId === `restore:${ag.id}` ? "복원 중..." : "에이전트 복원하기"}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Notification Inbox Summary (UX-S-01, F-723) */}
       <section className="dd-card dd-stack" aria-labelledby="inbox-heading">
         <div className="dd-row dd-row--between">
           <div className="dd-row">
@@ -279,16 +374,27 @@ export function HomeScreen({
             </h2>
             {unreadCount > 0 && <StatusBadge variant="attention" label={`읽지 않음 ${unreadCount}건`} icon="info" />}
           </div>
-          {notifications.length > 0 && (
-            <button
-              type="button"
-              className="dd-btn dd-btn--secondary dd-btn--sm"
-              onClick={() => void onMarkAllRead()}
-              disabled={unreadCount === 0}
-            >
-              모두 읽음으로
-            </button>
-          )}
+          <div className="dd-row" style={{ gap: 8 }}>
+            {onGoNotifications && (
+              <button
+                type="button"
+                className="dd-btn dd-btn--ghost dd-btn--sm"
+                onClick={onGoNotifications}
+              >
+                알림함 전체 보기
+              </button>
+            )}
+            {notifications.length > 0 && (
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary dd-btn--sm"
+                onClick={() => void onMarkAllRead()}
+                disabled={unreadCount === 0}
+              >
+                모두 읽음으로
+              </button>
+            )}
+          </div>
         </div>
 
         {notifications.length === 0 ? (
@@ -348,16 +454,69 @@ export function HomeScreen({
         )}
       </section>
 
-      {/* Delete Confirmation Modal (F-103, UX-P-06) */}
+      {/* Delete Confirmation Modal with 3-Section Impact Summary + 30-day Restore Notice (F-103) */}
       {deleteTarget && (
         <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-agent-title">
-          <div className="dd-modal dd-stack">
+          <div className="dd-modal dd-stack" data-testid="agent-delete-impact-modal">
             <h2 id="delete-agent-title" style={{ margin: 0, fontSize: 20 }}>
-              "{deleteTarget.name}" 에이전트를 삭제할까요?
+              &quot;{deleteTarget.name}&quot; 에이전트를 삭제할까요?
             </h2>
-            <p className="dd-card__desc">
-              이 에이전트와 연결된 조립, 뇌 버전이 함께 지워져요. 되돌릴 수 없으니 한 번 더 확인해 주세요.
-            </p>
+
+            {impactLoading ? (
+              <p className="dd-help">삭제 영향을 확인하고 있어요...</p>
+            ) : (
+              <div className="dd-stack dd-stack--sm">
+                {/* 1. 함께 지워지는 것 */}
+                <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3) var(--space-4)" }}>
+                  <strong style={{ fontSize: 14 }}>1. 삭제되는 항목</strong>
+                  <div className="dd-help">
+                    조립 버전 {deleteImpact?.will_delete?.revisions ?? deleteTarget.revisions?.length ?? 1}개 ·
+                    뇌 버전 {deleteImpact?.will_delete?.brain_versions ?? deleteTarget.brain_versions?.length ?? 1}개 ·
+                    실행 기록 {deleteImpact?.will_delete?.runs ?? 0}건 ·
+                    기억 {deleteImpact?.will_delete?.memories ?? 0}건 ·
+                    트리거 {deleteImpact?.will_delete?.triggers ?? 0}개 ·
+                    대화 기록 {deleteImpact?.will_delete?.chat_messages ?? 0}건
+                  </div>
+                  {deleteImpact?.will_delete?.items?.map((item, idx) => (
+                    <div key={idx} className="dd-help">· {item}</div>
+                  ))}
+                </div>
+
+                {/* 2. 유지되는 것 + 단독 연결 */}
+                <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3) var(--space-4)" }}>
+                  <strong style={{ fontSize: 14 }}>2. 유지되는 항목</strong>
+                  <div className="dd-help">
+                    보안 감사 기록과 작업 공간 공유 자료({deleteImpact?.will_keep?.knowledge_docs ?? 0}건)는 그대로 유지돼요.
+                  </div>
+                  {(deleteImpact?.will_keep?.connections ?? []).length > 0 && (
+                    <div className="dd-stack dd-stack--sm">
+                      {deleteImpact!.will_keep.connections!.map((conn) => (
+                        <div key={conn.id} className="dd-row" style={{ gap: 6, fontSize: 13 }}>
+                          <span>외부 연결: <strong>{conn.service_name}</strong></span>
+                          {conn.sole_user && (
+                            <StatusBadge variant="warning" label="이 에이전트만 쓰던 단독 연결" icon="warn" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. 외부 미삭제 + 30일 복원 안내 */}
+                <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3) var(--space-4)" }}>
+                  <strong style={{ fontSize: 14 }}>3. 바깥에 남아 지워지지 않는 항목 · 30일 복원 안내</strong>
+                  <div className="dd-help">
+                    {(deleteImpact?.external_not_deleted && deleteImpact.external_not_deleted.length > 0)
+                      ? deleteImpact.external_not_deleted.join(" / ")
+                      : "이미 외부 서비스로 발송한 메일·메시지·수정 기록은 바깥 서비스에서 지워지지 않아요."}
+                  </div>
+                  <div className="dd-help" style={{ fontWeight: 600, color: "var(--status-info-text)" }}>
+                    삭제 요청 후 {deleteImpact?.restore_window_days ?? 30}일 동안 홈 화면에서 복원할 수 있어요.
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="dd-row" style={{ justifyContent: "flex-end" }}>
               <button
                 type="button"

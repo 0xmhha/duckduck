@@ -1052,8 +1052,11 @@ func (s *Server) handleDeleteConnectionV2(w http.ResponseWriter, r *http.Request
 	}
 	s.marketSvc.CompleteDisconnectSecretBindings(ra.wsID, "", connID)
 
-	// Step 5 (OD-52): Derived memories default to delete unless delete_memories=false.
+	// Step 5 (F-912 / OD-52 / OD-71): Delete conversation summaries linked to this connection;
+	// derived memories default to delete unless delete_memories=false (in which case mark disconnected!).
+	deletedSummaries := s.knowledgeSvc.DeleteSummariesForConnection(ra.wsID, connID)
 	deletedMems := 0
+	markedDisconnectedMems := 0
 	if !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("delete_memories")), "false") {
 		ids := s.knowledgeSvc.DeleteByConnection(ra.wsID, connID)
 		deletedMems = len(ids)
@@ -1068,6 +1071,8 @@ func (s *Server) handleDeleteConnectionV2(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
+	} else {
+		markedDisconnectedMems = s.knowledgeSvc.MarkConnectionMemoriesDisconnected(ra.wsID, connID)
 	}
 
 	s.persistState()
@@ -1095,12 +1100,14 @@ func (s *Server) handleDeleteConnectionV2(w http.ResponseWriter, r *http.Request
 		manualNotice = fmt.Sprintf("%s 서비스 콘솔에서도 발급한 API 키를 직접 폐기해 주세요.", cp.ServiceName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted":              true,
-		"status":               "disconnected",
-		"deleted_docs":         len(syncedDocs),
-		"deleted_memories":     deletedMems,
-		"retained_notice":      "이전 대화 기록과 실행(Run) 이력은 보존 기한 정책에 따라 별도로 남아요.",
-		"manual_revoke_notice": manualNotice,
+		"deleted":                      true,
+		"status":                       "disconnected",
+		"deleted_docs":                 len(syncedDocs),
+		"deleted_memories":             deletedMems,
+		"deleted_summaries":            len(deletedSummaries),
+		"marked_disconnected_memories": markedDisconnectedMems,
+		"retained_notice":              "이전 대화 기록과 실행(Run) 이력은 보존 기한 정책에 따라 별도로 남아요.",
+		"manual_revoke_notice":         manualNotice,
 	})
 }
 

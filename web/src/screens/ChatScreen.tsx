@@ -1,13 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
-import { BlocksIcon, BrainIcon, DuckIcon, HandIcon, MessageIcon, ShieldIcon } from "../components/Icons";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  BlocksIcon,
+  BrainIcon,
+  DuckIcon,
+  HandIcon,
+  MessageIcon,
+  ShieldIcon,
+  TrashIcon,
+} from "../components/Icons";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { StatusBadge } from "../components/StatusBadge";
 import { ReauthCancelledError } from "../lib/api";
 import { formatGuardVerdict, formatRiskLevel, formatRunStatus, formatTime } from "../lib/format";
-import type { Agent, Approval, ApprovalDecision, ApprovalScope, ChatMessage, ModelProvider } from "../lib/types";
+import type {
+  Agent,
+  Approval,
+  ApprovalDecision,
+  ApprovalScope,
+  ChatMessage,
+  ForgetCard,
+  ForgetReceipt,
+  ModelProvider,
+} from "../lib/types";
 
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB (F-530/F-901)
+const BINARY_EXTENSIONS = [".pdf", ".docx", ".xlsx"];
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 export interface ChatScreenProps {
   agent: Agent;
@@ -15,9 +43,21 @@ export interface ChatScreenProps {
   pendingApprovals: Approval[];
   modelProviders?: ModelProvider[];
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
+  onOpenRunTimeline?: (runId: string) => void;
   onGoSettings?: () => void;
   onSendMessage: (message: string, isTestRun: boolean) => Promise<void>;
-  onUploadAttachment: (filename: string, content: string) => Promise<void>;
+  onDeleteMessage?: (messageId: string) => Promise<void>;
+  onUploadAttachment: (
+    filename: string,
+    content: string,
+    opts?: { content_base64?: string; temporary?: boolean; agent_ids?: string[]; conversation_id?: string }
+  ) => Promise<void>;
+  onPromoteTempDoc?: (docId: string) => Promise<void>;
+  onConfirmForgetCard?: (
+    cardId: string,
+    selectedIds: string[],
+    cancel?: boolean
+  ) => Promise<ForgetReceipt | void>;
   onDecideApproval: (
     approvalId: string,
     decision: ApprovalDecision,
@@ -29,12 +69,13 @@ export interface ChatScreenProps {
 }
 
 /**
- * UX-S-10 — Chat & Live 4-Stage Flow Trace ("이렇게 했어요")
- * - SafeMarkdown rendering (TH-04, TH-12)
- * - Test Run toggle (`is_test_run`)
- * - Quick "이거 잊어줘" memory deletion (F-913, OD-69)
- * - Document attachment upload
- * - Synchronized inline Approval Card
+ * UX-S-10 / F-722 / F-726 / F-901 / F-906 / F-913 — Chat & Live 4-Stage Flow Trace
+ * - SafeMarkdown rendering with provenance & externalRead propagation
+ * - Per-message "이 메시지 지우기" + OD-69 notice
+ * - GP-1 "가드가 민감정보를 가렸어요" badge on masked user input
+ * - 24h temporary attachment badges ("임시 자료 · 24시간 후 만료", "자료로 저장") & expired state ("지워진 임시 자료", ZERO filename, "다시 올리기")
+ * - Interactive ForgetCard 2-step checkbox confirmation + ForgetReceipt
+ * - "기억한 것 N개" footer + exact run.id timeline deep-link
  */
 export function ChatScreen({
   agent,
@@ -42,9 +83,13 @@ export function ChatScreen({
   pendingApprovals,
   modelProviders = [],
   onSwitchSubTab,
+  onOpenRunTimeline,
   onGoSettings,
   onSendMessage,
+  onDeleteMessage,
   onUploadAttachment,
+  onPromoteTempDoc,
+  onConfirmForgetCard,
   onDecideApproval,
   onResumeAgent,
   onUnpauseAgent,
@@ -56,10 +101,21 @@ export function ChatScreen({
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+  const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
+  const [promotingDocId, setPromotingDocId] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
   const [editedDrafts, setEditedDrafts] = useState<Record<string, string>>({});
+
+  // F-913 ForgetCard interactive checkbox selection & local receipt state
+  const [forgetSelections, setForgetSelections] = useState<Record<string, Record<string, boolean>>>({});
+  const [forgetBusyCardId, setForgetBusyCardId] = useState<string | null>(null);
+  const [forgetReceipts, setForgetReceipts] = useState<Record<string, ForgetReceipt>>({});
+  const [forgetCancelled, setForgetCancelled] = useState<Record<string, boolean>>({});
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Reset local state whenever switching between agents (P0-6)
   useEffect(() => {
@@ -67,19 +123,19 @@ export function ChatScreen({
     setSendError(null);
     setUploadNotice(null);
     setUploadError(null);
+    setDeleteNotice(null);
     setExpandedTraces({});
     setEditingApprovalId(null);
     setEditedDrafts({});
+    setForgetSelections({});
+    setForgetReceipts({});
+    setForgetCancelled({});
   }, [agent.id]);
 
-  // F-104 (OD-73 / OD-95):
-  // - stopped (emergency paused): blocks BOTH normal and test runs -> must use dedicated unpause!
-  // - paused ("꺼짐"): blocks normal runs, allows isTestRun=true!
   const isEmergencyStopped = agent.state === "stopped";
   const isTurnedOff = agent.state === "paused";
   const isSendBlocked = isEmergencyStopped || (isTurnedOff && !isTestRun);
 
-  // Determine effective model provider for this agent (F-814 UX visibility)
   const modelBlock = (agent.blocks ?? []).find((b) => b.kind === "model" && b.enabled);
   const pinnedProviderId = modelBlock?.config?.model_provider_id;
   const pinnedProvider = pinnedProviderId
@@ -100,6 +156,62 @@ export function ChatScreen({
   const agentApprovals = pendingApprovals.filter(
     (a) => a.agent_id === agent.id && a.status === "pending"
   );
+
+  function getForgetCardChecked(card: ForgetCard, itemId: string): boolean {
+    const map = forgetSelections[card.id];
+    if (map && itemId in map) return map[itemId];
+    return true; // pre-selected by default so user can uncheck items to keep
+  }
+
+  function toggleForgetItem(card: ForgetCard, itemId: string) {
+    setForgetSelections((prev) => {
+      const current = prev[card.id] ?? {};
+      const nextVal = !(itemId in current ? current[itemId] : true);
+      return {
+        ...prev,
+        [card.id]: { ...current, [itemId]: nextVal },
+      };
+    });
+  }
+
+  function resolveForgetItems(card: ForgetCard) {
+    if (Array.isArray(card.items) && card.items.length > 0) return card.items;
+    return [
+      ...(card.memories ?? []).map((it) => ({ ...it, kind: it.kind || "memory" })),
+      ...(card.documents ?? []).map((it) => ({ ...it, kind: it.kind || "knowledge" })),
+      ...(card.messages ?? []).map((it) => ({ ...it, kind: it.kind || "chat_message" })),
+    ];
+  }
+
+  async function handleConfirmForget(card: ForgetCard, cancel: boolean) {
+    if (!onConfirmForgetCard) return;
+    setForgetBusyCardId(card.id);
+    setSendError(null);
+    try {
+      const cardItems = resolveForgetItems(card);
+      const selectedIds = cancel
+        ? []
+        : cardItems.filter((it) => getForgetCardChecked(card, it.id)).map((it) => it.id);
+      const receipt = await onConfirmForgetCard(card.id, selectedIds, cancel);
+      if (cancel) {
+        setForgetCancelled((prev) => ({ ...prev, [card.id]: true }));
+      } else if (receipt) {
+        setForgetReceipts((prev) => ({ ...prev, [card.id]: receipt }));
+      } else {
+        setForgetReceipts((prev) => ({
+          ...prev,
+          [card.id]: {
+            deleted_count: selectedIds.length,
+            retained_notice: "실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요.",
+          },
+        }));
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "잊기 요청을 처리하지 못했어요.");
+    } finally {
+      setForgetBusyCardId(null);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -131,6 +243,34 @@ export function ChatScreen({
     }
   }
 
+  async function handleDeleteMsg(msgId: string) {
+    if (!onDeleteMessage) return;
+    setDeletingMsgId(msgId);
+    setSendError(null);
+    try {
+      await onDeleteMessage(msgId);
+      setDeleteNotice("대화 메시지를 지웠어요. 실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요 (OD-69).");
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "메시지를 지우지 못했어요.");
+    } finally {
+      setDeletingMsgId(null);
+    }
+  }
+
+  async function handlePromoteDoc(docId: string) {
+    if (!onPromoteTempDoc) return;
+    setPromotingDocId(docId);
+    setSendError(null);
+    try {
+      await onPromoteTempDoc(docId);
+      setUploadNotice("임시 자료를 자료실에 영구 저장했어요.");
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "자료로 저장하지 못했어요.");
+    } finally {
+      setPromotingDocId(null);
+    }
+  }
+
   async function handleResume() {
     const fn = isEmergencyStopped ? onUnpauseAgent ?? onResumeAgent : onResumeAgent;
     if (!fn || resuming) return;
@@ -158,12 +298,29 @@ export function ChatScreen({
     setUploadError(null);
     try {
       if (file.size > MAX_ATTACHMENT_BYTES) {
-        setUploadError("첨부 파일은 10 MiB 이하만 올릴 수 있어요.");
+        setUploadError("첨부 파일은 25 MiB 이하만 올릴 수 있어요.");
         return;
       }
-      const text = await file.text();
-      await onUploadAttachment(file.name, text);
-      setUploadNotice(`"${file.name}" 자료를 안전하게 올렸어요 (출처: 외부 자료).`);
+      const lowerName = file.name.toLowerCase();
+      const isBinary = BINARY_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+      if (isBinary) {
+        const buf = await file.arrayBuffer();
+        const b64 = arrayBufferToBase64(buf);
+        await onUploadAttachment(file.name, "", {
+          content_base64: b64,
+          temporary: true,
+          agent_ids: [agent.id],
+          conversation_id: `conv-${agent.id}`,
+        });
+      } else {
+        const text = await file.text();
+        await onUploadAttachment(file.name, text, {
+          temporary: true,
+          agent_ids: [agent.id],
+          conversation_id: `conv-${agent.id}`,
+        });
+      }
+      setUploadNotice(`"${file.name}" 임시 자료를 올렸어요 (임시 자료 · 24시간 후 만료, 출처: 외부 자료).`);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "자료 첨부에 실패했어요. 다시 시도해 주세요.");
     } finally {
@@ -313,6 +470,17 @@ export function ChatScreen({
         </div>
       )}
 
+      {deleteNotice && (
+        <div role="status" className="dd-card dd-row dd-row--between" style={{ padding: "var(--space-3) var(--space-4)" }}>
+          <span className="dd-help" style={{ fontWeight: 600, color: "var(--text-default)" }}>
+            {deleteNotice}
+          </span>
+          <button type="button" className="dd-btn dd-btn--ghost dd-btn--sm" onClick={() => setDeleteNotice(null)}>
+            닫기
+          </button>
+        </div>
+      )}
+
       {/* Message Stream */}
       <section className="dd-card dd-chat-box" aria-label="대화 내용">
         {messages.length === 0 ? (
@@ -329,38 +497,236 @@ export function ChatScreen({
           messages.map((msg) => {
             const traceOpen = Boolean(expandedTraces[msg.id]);
             const steps = msg.run?.steps ?? [];
+            const forgetCard = msg.forget_card ?? msg.run?.forget_card;
+            const resolvedReceipt =
+              (forgetCard ? forgetReceipts[forgetCard.id] ?? forgetCard.receipt : undefined) ??
+              msg.forget_receipt ??
+              msg.run?.forget_receipt;
+            const isCardCancelled = forgetCard ? Boolean(forgetCancelled[forgetCard.id] || forgetCard.cancelled) : false;
 
             return (
               <div
                 key={msg.id}
+                data-testid={`chat-bubble-${msg.id}`}
                 className={`dd-chat-bubble dd-chat-bubble--${msg.role}`}
               >
                 <div className="dd-row dd-row--between" style={{ marginBottom: 6 }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>
-                    {msg.role === "user" ? "나" : msg.role === "assistant" ? agent.name : "플랫폼 안내"}
-                  </span>
+                  <div className="dd-row" style={{ gap: 6 }}>
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>
+                      {msg.role === "user" ? "나" : msg.role === "assistant" ? agent.name : "플랫폼 안내"}
+                    </span>
+                    {msg.role === "user" && msg.input_masked && (
+                      <StatusBadge
+                        variant="warning"
+                        label="가드가 민감정보를 가렸어요"
+                        icon="shield"
+                      />
+                    )}
+                  </div>
                   <div className="dd-row" style={{ gap: 6 }}>
                     {msg.is_test_run && <StatusBadge variant="warning" label="시험 실행" />}
                     <span className="dd-help">{formatTime(msg.timestamp)}</span>
+                    {onDeleteMessage && (
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--ghost dd-btn--sm"
+                        style={{ minHeight: 32, padding: "0 8px", fontSize: 12 }}
+                        onClick={() => void handleDeleteMsg(msg.id)}
+                        disabled={deletingMsgId === msg.id}
+                        aria-label="이 메시지 지우기"
+                      >
+                        <TrashIcon size={13} />
+                        <span>{deletingMsgId === msg.id ? "지우는 중..." : "이 메시지 지우기"}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <SafeMarkdown source={msg.content} provenance={msg.provenance} />
+                {/* Attachments on message (F-722 / F-901 24h temp lifetime & expired zero-filename state) */}
+                {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
+                  <div className="dd-stack dd-stack--sm" style={{ marginBottom: 8 }}>
+                    {msg.attachments.map((att, idx) => {
+                      const docId = att.doc_id || att.id || `att-${idx}`;
+                      if (att.expired) {
+                        return (
+                          <div
+                            key={docId}
+                            data-testid={`expired-attachment-${docId}`}
+                            className="dd-row dd-row--between"
+                            style={{
+                              padding: "6px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--bg-sunken)",
+                              border: "1px solid var(--border-default)",
+                            }}
+                          >
+                            <StatusBadge variant="neutral" label="지워진 임시 자료" icon="clock" />
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--secondary dd-btn--sm"
+                              style={{ minHeight: 32, fontSize: 12 }}
+                              onClick={() => fileInputRef.current?.click()}
+                            >
+                              다시 올리기
+                            </button>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div
+                          key={docId}
+                          data-testid={`active-attachment-${docId}`}
+                          className="dd-row dd-row--between"
+                          style={{
+                            padding: "6px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            background: "var(--bg-sunken)",
+                            border: "1px solid var(--border-default)",
+                          }}
+                        >
+                          <div className="dd-row" style={{ gap: 6 }}>
+                            <strong style={{ fontSize: 13 }}>{att.filename || "첨부 자료"}</strong>
+                            {att.temporary && !att.promoted && (
+                              <StatusBadge variant="info" label="임시 자료 · 24시간 후 만료" icon="clock" />
+                            )}
+                            {att.promoted && (
+                              <StatusBadge variant="success" label="자료실에 저장됨" icon="check" />
+                            )}
+                          </div>
+                          {att.temporary && !att.promoted && onPromoteTempDoc && (att.doc_id || att.id) && (
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--secondary dd-btn--sm"
+                              style={{ minHeight: 32, fontSize: 12 }}
+                              disabled={promotingDocId === (att.doc_id || att.id)}
+                              onClick={() => void handlePromoteDoc((att.doc_id || att.id)!)}
+                            >
+                              {promotingDocId === (att.doc_id || att.id) ? "저장 중..." : "자료로 저장"}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <SafeMarkdown
+                  source={msg.content}
+                  provenance={msg.provenance}
+                  externalRead={msg.run?.external_read_mark}
+                />
+
+                {/* F-913 Interactive 2-Step ForgetCard */}
+                {forgetCard && !resolvedReceipt && !isCardCancelled && (() => {
+                  const cardItems = resolveForgetItems(forgetCard);
+                  return (
+                  <div
+                    data-testid={`forget-card-${forgetCard.id}`}
+                    className="dd-card dd-card--attention dd-stack dd-stack--sm"
+                    style={{ marginTop: 10, padding: "var(--space-4)" }}
+                  >
+                    <div className="dd-row dd-row--between">
+                      <strong>지울 항목을 확인해 주세요 (F-913)</strong>
+                      <StatusBadge variant="warning" label={`후보 ${cardItems.length}건`} icon="shield" />
+                    </div>
+                    <p className="dd-help" style={{ margin: 0 }}>
+                      선택한 기억·자료·대화만 바로 잊어요. 원하지 않는 항목은 체크를 풀어 주세요.
+                    </p>
+                    <div className="dd-stack dd-stack--sm">
+                      {cardItems.map((item) => (
+                        <label
+                          key={item.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            padding: "6px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            background: "var(--bg-sunken)",
+                            cursor: "pointer",
+                            fontSize: 14,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={getForgetCardChecked(forgetCard, item.id)}
+                            onChange={() => toggleForgetItem(forgetCard, item.id)}
+                            style={{ width: 18, height: 18, marginTop: 2, accentColor: "var(--color-primary-600)" }}
+                          />
+                          <div>
+                            <div className="dd-row" style={{ gap: 6 }}>
+                              <span className="dd-pill-mini">
+                                {item.kind === "knowledge"
+                                  ? "자료"
+                                  : item.kind === "chat_message"
+                                    ? "대화"
+                                    : "기억"}
+                              </span>
+                              <strong>{item.label || item.title || "항목"}</strong>
+                            </div>
+                            <div className="dd-help">{item.preview}</div>
+                          </div>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--secondary dd-btn--sm"
+                        disabled={forgetBusyCardId === forgetCard.id}
+                        onClick={() => void handleConfirmForget(forgetCard, true)}
+                      >
+                        취소
+                      </button>
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--danger dd-btn--sm"
+                        disabled={
+                          forgetBusyCardId === forgetCard.id ||
+                          cardItems.every((it) => !getForgetCardChecked(forgetCard, it.id))
+                        }
+                        onClick={() => void handleConfirmForget(forgetCard, false)}
+                      >
+                        {forgetBusyCardId === forgetCard.id ? "지우는 중..." : "선택 항목 지우기"}
+                      </button>
+                    </div>
+                  </div>
+                  );
+                })()}
+
+                {forgetCard && isCardCancelled && !resolvedReceipt && (
+                  <div className="dd-help" style={{ marginTop: 8 }}>
+                    잊기 요청을 취소해 아무것도 지우지 않았어요.
+                  </div>
+                )}
 
                 {/* Forget Receipt Notice (F-913, OD-69) */}
-                {msg.run?.forget_receipt && (
+                {resolvedReceipt && (
                   <div
+                    data-testid="forget-receipt-card"
                     className="dd-card dd-card--sunken"
                     style={{ marginTop: 10, padding: "var(--space-3)" }}
                   >
                     <div style={{ fontWeight: 600, fontSize: 14 }}>
-                      기억 {msg.run.forget_receipt.deleted_count}건을 잊었어요.
+                      기억 {resolvedReceipt.deleted_count}건을 잊었어요.
                     </div>
-                    <div className="dd-help">{msg.run.forget_receipt.retained_notice}</div>
+                    <div className="dd-help">{resolvedReceipt.retained_notice}</div>
                   </div>
                 )}
 
-                {/* Collapsible "이렇게 했어요" 4-Stage Flow Trace (UX-S-10, R-06) */}
+                {/* Saved Memory Footer (F-906) */}
+                {msg.run?.saved_memory_count !== undefined && msg.run.saved_memory_count > 0 && (
+                  <div
+                    data-testid={`saved-memory-footer-${msg.id}`}
+                    className="dd-help"
+                    style={{ marginTop: 8, fontWeight: 600 }}
+                  >
+                    기억한 것 {msg.run.saved_memory_count}개
+                    {msg.run.saved_memory_notice ? ` · ${msg.run.saved_memory_notice}` : ""}
+                  </div>
+                )}
+
+                {/* Collapsible "이렇게 했어요" 4-Stage Flow Trace (UX-S-10, R-06, F-726 deep-link) */}
                 {msg.run && (
                   <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border-default)" }}>
                     <div className="dd-row dd-row--between">
@@ -376,7 +742,13 @@ export function ChatScreen({
                       <button
                         type="button"
                         className="dd-btn dd-btn--ghost dd-btn--sm"
-                        onClick={() => onSwitchSubTab("activity")}
+                        onClick={() => {
+                          if (onOpenRunTimeline && msg.run?.id) {
+                            onOpenRunTimeline(msg.run.id);
+                          } else {
+                            onSwitchSubTab("activity");
+                          }
+                        }}
                       >
                         활동 기록에서 보기
                       </button>
@@ -398,17 +770,18 @@ export function ChatScreen({
                             <li key={idx} style={{ fontSize: 14 }}>
                               <div className="dd-row" style={{ gap: 8 }}>
                                 <strong>{step.title || step.stage}</strong>
-                                <StatusBadge variant={status.variant} label={status.label} />
-                                {step.guard_verdict && (() => {
-                                  const gv = formatGuardVerdict(step.guard_verdict);
-                                  return (
-                                    <StatusBadge
-                                      variant={gv.variant}
-                                      label={`가드: ${gv.label}`}
-                                      icon="shield"
-                                    />
-                                  );
-                                })()}
+                                <StatusBadge variant={status.variant} label={status.label} icon={status.icon} />
+                                {step.guard_verdict &&
+                                  (() => {
+                                    const gv = formatGuardVerdict(step.guard_verdict);
+                                    return (
+                                      <StatusBadge
+                                        variant={gv.variant}
+                                        label={`가드: ${gv.label}`}
+                                        icon="shield"
+                                      />
+                                    );
+                                  })()}
                                 <span>{step.summary}</span>
                               </div>
                             </li>
@@ -451,7 +824,8 @@ export function ChatScreen({
               </div>
 
               <div className="dd-help">
-                받는 곳: {appr.destination || "지정 없음"} · 이유: {appr.reason || (isGuardBlock ? `가드 규칙 (${appr.guard_rule || "민감정보 보호"})` : "외부 행동 확인")}
+                받는 곳: {appr.destination || "지정 없음"} · 이유:{" "}
+                {appr.reason || (isGuardBlock ? `가드 규칙 (${appr.guard_rule || "민감정보 보호"})` : "외부 행동 확인")}
               </div>
 
               {appr.masked_preview && (
@@ -633,8 +1007,9 @@ export function ChatScreen({
             <label className="dd-btn dd-btn--secondary dd-btn--sm" style={{ cursor: "pointer" }}>
               자료 첨부
               <input
+                ref={fileInputRef}
                 type="file"
-                accept=".txt,.md,.csv,.json"
+                accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.json"
                 onChange={(e) => void handleFileSelect(e)}
                 style={{ display: "none" }}
               />
@@ -648,7 +1023,9 @@ export function ChatScreen({
               이거 잊어줘
             </button>
           </div>
-          <span className="dd-help">외부 이미지·스크립트는 자동으로 차단돼요. (첨부 최대 10 MiB)</span>
+          <span className="dd-help">
+            임시 첨부 자료는 24시간 뒤 자동 만료되며, 외부 이미지·스크립트는 차단돼요. (최대 25 MiB)
+          </span>
         </div>
       </form>
     </div>

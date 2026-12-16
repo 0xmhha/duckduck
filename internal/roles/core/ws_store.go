@@ -48,6 +48,9 @@ type workspacePersistedState struct {
 	TriggerSecrets         map[string]string              `json:"trigger_secrets,omitempty"`
 	ChatHistory            map[string][]ChatMessageRecord   `json:"chat_history,omitempty"`
 	CompareBatches         map[string]*storedCompareBatch   `json:"compare_batches,omitempty"`
+	WorkingCopies          map[string]*AssemblyWorkingCopy  `json:"working_copies,omitempty"`
+	WorkspaceTemplates     map[string]*WorkspaceTemplate    `json:"workspace_templates,omitempty"`
+	ForgetCards            map[string]*ForgetCard           `json:"forget_cards,omitempty"`
 	RelaxApprovals         map[string]*RelaxApprovalRequest `json:"relax_approvals,omitempty"`
 	Brain                  brain.Snapshot                   `json:"brain,omitempty"`
 	IntakeRecords          []IntakeRecord                 `json:"intake_records,omitempty"`
@@ -83,6 +86,9 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 		TriggerSecrets:         make(map[string]string),
 		ChatHistory:            make(map[string][]ChatMessageRecord),
 		CompareBatches:         make(map[string]*storedCompareBatch),
+		WorkingCopies:          make(map[string]*AssemblyWorkingCopy),
+		WorkspaceTemplates:     make(map[string]*WorkspaceTemplate),
+		ForgetCards:            make(map[string]*ForgetCard),
 		RelaxApprovals:         make(map[string]*RelaxApprovalRequest),
 		ProcessedWebhookEvents: make(map[string]time.Time),
 		RequestIDToRun:         make(map[string]string),
@@ -151,6 +157,21 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 			out.CompareBatches[id] = cb
 		}
 	}
+	for id, wc := range s.workingCopies {
+		if wc != nil && wc.WorkspaceID == wsID {
+			out.WorkingCopies[id] = wc
+		}
+	}
+	for id, tpl := range s.workspaceTemplates {
+		if tpl != nil && tpl.WorkspaceID == wsID {
+			out.WorkspaceTemplates[id] = tpl
+		}
+	}
+	for id, fc := range s.forgetCards {
+		if fc != nil && fc.WorkspaceID == wsID {
+			out.ForgetCards[id] = fc
+		}
+	}
 	for id, ra := range s.relaxApprovals {
 		if ra != nil && ra.WorkspaceID == wsID {
 			out.RelaxApprovals[id] = ra
@@ -158,9 +179,11 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 	}
 	fullBrain := s.brainStore.ExportSnapshot()
 	wsBrain := brain.Snapshot{
-		ByAgent: make(map[string][]*brain.Version),
-		LiveVer: make(map[string]int),
-		CandVer: make(map[string]int),
+		ByAgent:     make(map[string][]*brain.Version),
+		LiveVer:     make(map[string]int),
+		CandVer:     make(map[string]int),
+		LabelMoves:  make(map[string][]brain.LabelMove),
+		TestResults: make(map[string][]*brain.TestResult),
 	}
 	for agID, vers := range fullBrain.ByAgent {
 		if _, belongs := agentIDs[agID]; belongs {
@@ -170,6 +193,34 @@ func (s *Server) buildWorkspaceStateLocked(wsID string) *workspacePersistedState
 			}
 			if cv, ok := fullBrain.CandVer[agID]; ok {
 				wsBrain.CandVer[agID] = cv
+			}
+		}
+	}
+	for agID, moves := range fullBrain.LabelMoves {
+		if _, belongs := agentIDs[agID]; belongs {
+			wsBrain.LabelMoves[agID] = moves
+		}
+	}
+	for agID, results := range fullBrain.TestResults {
+		if _, belongs := agentIDs[agID]; belongs {
+			wsBrain.TestResults[agID] = results
+		}
+	}
+	for _, wc := range fullBrain.WorkingCopies {
+		if wc != nil && (wc.WorkspaceID == wsID || agentIDs[wc.AgentID] == struct{}{}) {
+			if wc.WorkspaceID == wsID {
+				wsBrain.WorkingCopies = append(wsBrain.WorkingCopies, wc)
+			} else if _, belongs := agentIDs[wc.AgentID]; belongs {
+				wsBrain.WorkingCopies = append(wsBrain.WorkingCopies, wc)
+			}
+		}
+	}
+	for _, ts := range fullBrain.TestSnapshots {
+		if ts != nil {
+			if ts.WorkspaceID == wsID {
+				wsBrain.TestSnapshots = append(wsBrain.TestSnapshots, ts)
+			} else if _, belongs := agentIDs[ts.AgentID]; belongs {
+				wsBrain.TestSnapshots = append(wsBrain.TestSnapshots, ts)
 			}
 		}
 	}
@@ -267,12 +318,27 @@ func (s *Server) mergeWorkspaceStateLocked(wsID string, wsSnap *workspacePersist
 			s.compareBatches[id] = cb
 		}
 	}
+	for id, wc := range wsSnap.WorkingCopies {
+		if wc != nil {
+			s.workingCopies[id] = wc
+		}
+	}
+	for id, tpl := range wsSnap.WorkspaceTemplates {
+		if tpl != nil {
+			s.workspaceTemplates[id] = tpl
+		}
+	}
+	for id, fc := range wsSnap.ForgetCards {
+		if fc != nil {
+			s.forgetCards[id] = fc
+		}
+	}
 	for id, ra := range wsSnap.RelaxApprovals {
 		if ra != nil {
 			s.relaxApprovals[id] = ra
 		}
 	}
-	if len(wsSnap.Brain.ByAgent) > 0 {
+	if len(wsSnap.Brain.ByAgent) > 0 || len(wsSnap.Brain.WorkingCopies) > 0 || len(wsSnap.Brain.LabelMoves) > 0 || len(wsSnap.Brain.TestSnapshots) > 0 || len(wsSnap.Brain.TestResults) > 0 {
 		merged := s.brainStore.ExportSnapshot()
 		if merged.ByAgent == nil {
 			merged.ByAgent = make(map[string][]*brain.Version)
@@ -283,6 +349,12 @@ func (s *Server) mergeWorkspaceStateLocked(wsID string, wsSnap *workspacePersist
 		if merged.CandVer == nil {
 			merged.CandVer = make(map[string]int)
 		}
+		if merged.LabelMoves == nil {
+			merged.LabelMoves = make(map[string][]brain.LabelMove)
+		}
+		if merged.TestResults == nil {
+			merged.TestResults = make(map[string][]*brain.TestResult)
+		}
 		for agID, vers := range wsSnap.Brain.ByAgent {
 			merged.ByAgent[agID] = vers
 		}
@@ -291,6 +363,36 @@ func (s *Server) mergeWorkspaceStateLocked(wsID string, wsSnap *workspacePersist
 		}
 		for agID, cv := range wsSnap.Brain.CandVer {
 			merged.CandVer[agID] = cv
+		}
+		for agID, moves := range wsSnap.Brain.LabelMoves {
+			merged.LabelMoves[agID] = moves
+		}
+		for agID, results := range wsSnap.Brain.TestResults {
+			merged.TestResults[agID] = results
+		}
+		wcSeen := make(map[string]bool, len(merged.WorkingCopies))
+		for _, wc := range merged.WorkingCopies {
+			if wc != nil {
+				wcSeen[wc.ID] = true
+			}
+		}
+		for _, wc := range wsSnap.Brain.WorkingCopies {
+			if wc != nil && !wcSeen[wc.ID] {
+				wcSeen[wc.ID] = true
+				merged.WorkingCopies = append(merged.WorkingCopies, wc)
+			}
+		}
+		tsSeen := make(map[string]bool, len(merged.TestSnapshots))
+		for _, ts := range merged.TestSnapshots {
+			if ts != nil {
+				tsSeen[ts.ID] = true
+			}
+		}
+		for _, ts := range wsSnap.Brain.TestSnapshots {
+			if ts != nil && !tsSeen[ts.ID] {
+				tsSeen[ts.ID] = true
+				merged.TestSnapshots = append(merged.TestSnapshots, ts)
+			}
 		}
 		s.brainStore.ImportSnapshot(merged)
 	}

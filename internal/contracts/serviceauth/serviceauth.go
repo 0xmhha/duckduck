@@ -367,6 +367,7 @@ var compiledAllowlist = map[string]struct{}{
 	"core->engine:run.compare":          {},
 	"core->engine:run.status":           {},
 	"core->engine:agent.unpause":        {},
+	"core->engine:agent.purge":          {},
 	"core->engine:plugin.invalidate":    {},
 	"core->engine:plugin.storage_purge": {},
 	"core->engine:plugin.storage_op":    {},

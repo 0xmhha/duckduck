@@ -86,16 +86,22 @@ type DeletionCompletionRecord struct {
 	AuditEventID       string    `json:"audit_event_id,omitempty"`
 }
 
-// RelaxApprovalRequest tracks a D-39 owner relax-approval request with 72-hour expiry (F-821).
+// RelaxApprovalRequest tracks a D-39 owner relax-approval request with 72-hour expiry (F-215/F-821).
 type RelaxApprovalRequest struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	AgentID     string    `json:"agent_id,omitempty"`
-	RequestedBy string    `json:"requested_by"`
-	Reason      string    `json:"reason,omitempty"`
-	Status      string    `json:"status"` // pending | approved | rejected | expired
-	CreatedAt   time.Time `json:"created_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	ID              string                   `json:"id"`
+	WorkspaceID     string                   `json:"workspace_id"`
+	AgentID         string                   `json:"agent_id,omitempty"`
+	RequestedBy     string                   `json:"requested_by"`
+	Kind            string                   `json:"kind,omitempty"` // brain_relax | assembly_relax
+	Reason          string                   `json:"reason,omitempty"`
+	BaseLiveVersion int                      `json:"base_live_version,omitempty"`
+	BaseRevisionID  string                   `json:"base_revision_id,omitempty"`
+	Findings        []brain.RelaxationFinding `json:"findings,omitempty"`
+	FrozenBrain     *brain.Content           `json:"frozen_brain,omitempty"`
+	FrozenBlocks    []RuntimeBlock           `json:"frozen_blocks,omitempty"`
+	Status          string                   `json:"status"` // pending | approved | rejected | expired
+	CreatedAt       time.Time                `json:"created_at"`
+	ExpiresAt       time.Time                `json:"expires_at"`
 }
 
 // Workspace represents a tenant workspace (E-05).
@@ -174,44 +180,126 @@ type RuntimeBlock struct {
 	Config           map[string]any `json:"config,omitempty"`
 }
 
+// RevisionLabelMove records an append-only F-142 label movement (D-29/E-34).
+type RevisionLabelMove struct {
+	ID               string    `json:"id"`
+	AgentID          string    `json:"agent_id"`
+	Label            string    `json:"label"` // live | candidate | latest
+	FromRevisionID   string    `json:"from_revision_id,omitempty"`
+	FromRevisionNum  int       `json:"from_revision_number,omitempty"`
+	ToRevisionID     string    `json:"to_revision_id,omitempty"`
+	ToRevisionNum    int       `json:"to_revision_number,omitempty"`
+	ActorAccountID   string    `json:"actor_account_id,omitempty"`
+	ActorDisplayName string    `json:"actor_display_name,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+	MovedAt          time.Time `json:"moved_at"`
+}
+
+// AssemblyWorkingCopy stores a per-editor server-side D-28 assembly draft (F-140).
+type AssemblyWorkingCopy struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	AgentID          string         `json:"agent_id"`
+	EditorAccountID  string         `json:"editor_account_id"`
+	BaseRevisionID   string         `json:"base_revision_id"`
+	BaseRevisionNum  int            `json:"base_revision_number"`
+	Blocks           []RuntimeBlock `json:"blocks"`
+	ChangeCount      int            `json:"change_count"`
+	LastTouchedAt    time.Time      `json:"last_touched_at"`
+	ExpiryWarnedAt   *time.Time     `json:"expiry_warned_at,omitempty"`
+	DeleteAfter      time.Time      `json:"delete_after"`
+}
+
+// WorkspaceTemplate stores a workspace-scoped custom agent template (F-110).
+type WorkspaceTemplate struct {
+	ID                  string                 `json:"id"`
+	WorkspaceID         string                 `json:"workspace_id"`
+	Name                string                 `json:"name"`
+	Summary             string                 `json:"summary"`
+	Description         string                 `json:"description,omitempty"`
+	Edition             int                    `json:"edition"`
+	AutonomyLevel       manifest.AutonomyLevel `json:"autonomy_level"`
+	Blocks              []RuntimeBlock         `json:"blocks"`
+	BrainContent        brain.Content          `json:"brain_content"`
+	RequiredConnections []string               `json:"required_connections,omitempty"`
+	HasExternalSend     bool                   `json:"has_external_send,omitempty"`
+	HasCost             bool                   `json:"has_cost,omitempty"`
+	HasAccountAccess    bool                   `json:"has_account_access,omitempty"`
+	TestInputExample    string                 `json:"test_input_example,omitempty"`
+	CreatedBy           string                 `json:"created_by,omitempty"`
+	CreatedAt           time.Time              `json:"created_at"`
+}
+
 // AgentRevision is an immutable snapshot combining Assembly + BrainVersion (CP-16, E-32).
 type AgentRevision struct {
-	ID             string         `json:"id"`
-	RevisionNumber int            `json:"revision_number"`
-	Label          string         `json:"label"` // "live" | "candidate" | "archived"
-	Labels         []string       `json:"labels,omitempty"`
-	BrainVersion   int            `json:"brain_version"`
-	BrainVersionID string         `json:"brain_version_id,omitempty"`
-	BrainHash      string         `json:"brain_hash,omitempty"`
-	ContentHash    string         `json:"content_hash"`
-	Blocks         []RuntimeBlock `json:"blocks"`
-	CreatedAt      string         `json:"created_at"`
-	Summary        string         `json:"summary,omitempty"`
+	ID                   string         `json:"id"`
+	WorkspaceID          string         `json:"workspace_id,omitempty"`
+	RevisionNumber       int            `json:"revision_number"`
+	Label                string         `json:"label"` // "live" | "candidate" | "archived"
+	Labels               []string       `json:"labels,omitempty"`
+	BrainVersion         int            `json:"brain_version"`
+	BrainVersionID       string         `json:"brain_version_id,omitempty"`
+	BrainHash            string         `json:"brain_hash,omitempty"`
+	SlotTableEdition     int            `json:"slot_table_edition,omitempty"`
+	TriggerEdition       int            `json:"trigger_edition,omitempty"`
+	ParentRevisionID     string         `json:"parent_revision_id,omitempty"`
+	ParentRevisionNumber int            `json:"parent_revision_number,omitempty"`
+	Source               string         `json:"source,omitempty"` // initial | assembly_apply | brain_save | rollback | plugin_change
+	CreatedBy            string         `json:"created_by,omitempty"`
+	CreatedByDisplayName string         `json:"created_by_display_name,omitempty"`
+	Reason               string         `json:"reason,omitempty"`
+	ContentHash          string         `json:"content_hash"`
+	IntegrityStatus      string         `json:"integrity_status,omitempty"` // valid | corrupted | unverified (computed on read)
+	Blocks               []RuntimeBlock `json:"blocks"`
+	CreatedAt            string         `json:"created_at"`
+	Summary              string         `json:"summary,omitempty"`
 }
 
 // Agent matches web/src/lib/types.ts Agent interface.
 type Agent struct {
-	ID                  string                 `json:"id"`
-	WorkspaceID         string                 `json:"workspace_id,omitempty"`
-	Name                string                 `json:"name"`
-	Description         string                 `json:"description"`
-	State               string                 `json:"state"` // "active" | "paused" | "stopped" | "draft" | "deleting"
-	AutonomyLevel       manifest.AutonomyLevel `json:"autonomy_level"`
-	TemplateID          string                 `json:"template_id,omitempty"`
-	LiveRevisionID      string                 `json:"live_revision_id,omitempty"`
-	LiveRevisionNumber  int                    `json:"live_revision_number,omitempty"`
-	LatestRevisionID    string                 `json:"latest_revision_id,omitempty"`
-	CandidateRevisionID string                 `json:"candidate_revision_id,omitempty"`
-	LiveBrainVersion    int                    `json:"live_brain_version,omitempty"`
-	GuardActive         bool                   `json:"guard_active"`
-	LastRunStatus       string                 `json:"last_run_status,omitempty"`
-	LastRunAt           string                 `json:"last_run_at,omitempty"`
-	Blocks              []RuntimeBlock         `json:"blocks"`
-	Revisions           []AgentRevision        `json:"revisions"`
-	Brain               *brain.Version         `json:"brain,omitempty"`
-	BrainVersions       []*brain.Version       `json:"brain_versions,omitempty"`
-	CreatedAt           string                 `json:"created_at"`
-	UpdatedAt           string                 `json:"updated_at"`
+	ID                      string                 `json:"id"`
+	WorkspaceID             string                 `json:"workspace_id,omitempty"`
+	OwnerID                 string                 `json:"owner_id,omitempty"`
+	AvatarID                string                 `json:"avatar_id,omitempty"`
+	Name                    string                 `json:"name"`
+	Description             string                 `json:"description"`
+	State                   string                 `json:"state"` // "active" | "paused" | "stopped" | "draft" | "deleting"
+	AutonomyLevel           manifest.AutonomyLevel `json:"autonomy_level"`
+	ApprovalWaitSecs        int                    `json:"approval_wait_secs,omitempty"`
+	NeedsConnection         bool                   `json:"needs_connection,omitempty"`
+	TemplateID              string                 `json:"template_id,omitempty"`
+	TemplateEdition         int                    `json:"template_edition,omitempty"`
+	TriggerEdition          int                    `json:"trigger_edition,omitempty"`
+	MemoryAutoWrite         *bool                  `json:"memory_auto_write,omitempty"`
+	ExcludeExternalMemories bool                   `json:"exclude_external_memories,omitempty"`
+	ExcludeSuspiciousDocs   bool                   `json:"exclude_suspicious_docs,omitempty"`
+	DeleteRequestedAt       *time.Time             `json:"delete_requested_at,omitempty"`
+	DeleteAfter             *time.Time             `json:"delete_after,omitempty"`
+	DeleteStopConfirmed     bool                   `json:"delete_stop_confirmed,omitempty"`
+	DraftExpiryWarnedAt     *time.Time             `json:"draft_expiry_warned_at,omitempty"`
+	LiveRevisionID          string                 `json:"live_revision_id,omitempty"`
+	LiveRevisionNumber      int                    `json:"live_revision_number,omitempty"`
+	LatestRevisionID        string                 `json:"latest_revision_id,omitempty"`
+	CandidateRevisionID     string                 `json:"candidate_revision_id,omitempty"`
+	LiveBrainVersion        int                    `json:"live_brain_version,omitempty"`
+	GuardActive             bool                   `json:"guard_active"`
+	LastRunStatus           string                 `json:"last_run_status,omitempty"`
+	LastRunAt               string                 `json:"last_run_at,omitempty"`
+	Blocks                  []RuntimeBlock         `json:"blocks"`
+	Revisions               []AgentRevision        `json:"revisions"`
+	LabelMoves              []RevisionLabelMove    `json:"label_moves,omitempty"`
+	Brain                   *brain.Version         `json:"brain,omitempty"`
+	BrainVersions           []*brain.Version       `json:"brain_versions,omitempty"`
+	CreatedAt               string                 `json:"created_at"`
+	UpdatedAt               string                 `json:"updated_at"`
+}
+
+// EffectiveMemoryAutoWrite resolves per-agent auto-memory setting with OD-70 workspace defaults.
+func (a *Agent) EffectiveMemoryAutoWrite(wsKind string) bool {
+	if a != nil && a.MemoryAutoWrite != nil {
+		return *a.MemoryAutoWrite
+	}
+	return wsKind != "team"
 }
 
 // RunStep matches web/src/lib/types.ts RunStep interface.
@@ -228,32 +316,80 @@ type RunStep struct {
 	Detail       string `json:"detail,omitempty"`
 }
 
+// ForgetCandidateItem describes a selectable asset inside an F-913 confirmation card.
+type ForgetCandidateItem struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"` // memory | document | message
+	Preview    string `json:"preview"`
+	Provenance string `json:"provenance,omitempty"`
+	Subject    string `json:"subject,omitempty"`
+	CreatedAt  string `json:"created_at,omitempty"`
+}
+
+// ForgetCard persists an F-913 2-step conversational forget confirmation card (24h TTL).
+type ForgetCard struct {
+	ID                     string                `json:"id"`
+	WorkspaceID            string                `json:"workspace_id"`
+	AgentID                string                `json:"agent_id"`
+	ActorAccountID         string                `json:"actor_account_id"`
+	ConversationID         string                `json:"conversation_id,omitempty"`
+	QueryText              string                `json:"query_text,omitempty"`
+	IsTestRun              bool                  `json:"is_test_run,omitempty"`
+	Memories               []ForgetCandidateItem `json:"memories"`
+	Documents              []ForgetCandidateItem `json:"documents"`
+	Messages               []ForgetCandidateItem `json:"messages"`
+	TotalMatched           int                   `json:"total_matched"`
+	RedirectToMemoryScreen bool                  `json:"redirect_to_memory_screen,omitempty"`
+	Status                 string                `json:"status"` // pending | confirmed | cancelled | expired
+	CreatedAt              time.Time             `json:"created_at"`
+	ExpiresAt              time.Time             `json:"expires_at"`
+}
+
 // ForgetReceiptDTO matches web/src/lib/types.ts Run.forget_receipt.
 type ForgetReceiptDTO struct {
-	DeletedCount   int    `json:"deleted_count"`
-	RetainedNotice string `json:"retained_notice"`
+	DeletedCount      int      `json:"deleted_count"`
+	DeletedMemories   int      `json:"deleted_memories,omitempty"`
+	DeletedDocuments  int      `json:"deleted_documents,omitempty"`
+	DeletedMessages   int      `json:"deleted_messages,omitempty"`
+	Simulated         bool     `json:"simulated,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
+	RetainedNotice    string   `json:"retained_notice"`
 }
 
 // Run matches web/src/lib/types.ts Run interface.
 type Run struct {
-	ID                string            `json:"id"`
-	WorkspaceID       string            `json:"workspace_id,omitempty"`
-	AgentID           string            `json:"agent_id"`
-	AgentName         string            `json:"agent_name,omitempty"`
-	TriggerLabel      string            `json:"trigger_label,omitempty"`
-	InputText         string            `json:"input_text,omitempty"`
-	OutputText        string            `json:"output_text,omitempty"`
-	Status            string            `json:"status"`
-	IsTestRun         bool              `json:"is_test_run,omitempty"`
-	RevisionID        string            `json:"revision_id,omitempty"`
-	RevisionNumber    int               `json:"revision_number,omitempty"`
-	BrainVersion      int               `json:"brain_version,omitempty"`
-	DurationMs        int64             `json:"duration_ms,omitempty"`
-	StartedAt         string            `json:"started_at"`
-	FinishedAt        string            `json:"finished_at,omitempty"`
-	Steps             []RunStep         `json:"steps"`
-	PendingApprovalID string            `json:"pending_approval_id,omitempty"`
-	ForgetReceipt     *ForgetReceiptDTO `json:"forget_receipt,omitempty"`
+	ID                    string                    `json:"id"`
+	WorkspaceID           string                    `json:"workspace_id,omitempty"`
+	AgentID               string                    `json:"agent_id"`
+	AgentName             string                    `json:"agent_name,omitempty"`
+	TriggerLabel          string                    `json:"trigger_label,omitempty"`
+	InputText             string                    `json:"input_text,omitempty"`
+	OutputText            string                    `json:"output_text,omitempty"`
+	Status                string                    `json:"status"`
+	OverallStatus         string                    `json:"overall_status,omitempty"`
+	TerminationReason     string                    `json:"termination_reason,omitempty"`
+	ExternalReadMark      bool                      `json:"external_read_mark,omitempty"`
+	IsTestRun             bool                      `json:"is_test_run,omitempty"`
+	RevisionID            string                    `json:"revision_id,omitempty"`
+	RevisionNumber        int                       `json:"revision_number,omitempty"`
+	BrainVersion          int                       `json:"brain_version,omitempty"`
+	DurationMs            int64                     `json:"duration_ms,omitempty"`
+	PromptTokens          int                       `json:"prompt_tokens,omitempty"`
+	OutputTokens          int                       `json:"output_tokens,omitempty"`
+	GuardBlocks           int                       `json:"guard_blocks,omitempty"`
+	StartedAt             string                    `json:"started_at"`
+	FinishedAt            string                    `json:"finished_at,omitempty"`
+	Steps                 []RunStep                 `json:"steps"`
+	PendingApprovalID     string                    `json:"pending_approval_id,omitempty"`
+	SimulatedActions      []rpc.SimulatedAction     `json:"simulated_actions,omitempty"`
+	WouldRequireApprovals []rpc.WouldApproveRecord  `json:"would_require_approvals,omitempty"`
+	ForgetCard            *ForgetCard               `json:"forget_card,omitempty"`
+	ForgetReceipt         *ForgetReceiptDTO         `json:"forget_receipt,omitempty"`
+	SavedMemoryCount      int                       `json:"saved_memory_count,omitempty"`
+	SavedMemoryNotice     string                    `json:"saved_memory_notice,omitempty"`
+	FilteredInstructions  []rpc.FilteredInstruction `json:"filtered_instructions,omitempty"`
+	ContextUsedItemIDs    []string                  `json:"context_used_item_ids,omitempty"`
+	ContextIndexStateID   string                    `json:"context_index_state_id,omitempty"`
 }
 
 // Approval matches web/src/lib/types.ts Approval interface.
@@ -294,9 +430,10 @@ type AgentTrigger struct {
 	Timezone         string   `json:"timezone,omitempty"`        // F-302 IANA timezone (e.g. "Asia/Seoul")
 	SourceBlockID    string   `json:"source_block_id,omitempty"` // F-123/F-302 linked assembly block ID
 	NextFireTimes    []string `json:"next_fire_times,omitempty"` // F-727 upcoming fire timestamps
-	Prompt           string   `json:"prompt,omitempty"`
-	PinnedRevisionID string   `json:"pinned_revision_id,omitempty"` // F-142/F-305 trigger pin
-	Enabled          bool     `json:"enabled"`
+	Prompt             string   `json:"prompt,omitempty"`
+	PinnedRevisionID   string   `json:"pinned_revision_id,omitempty"`   // F-142/F-305 trigger pin
+	PinnedRevisionHash string   `json:"pinned_revision_hash,omitempty"` // F-142 integrity check on pin
+	Enabled            bool     `json:"enabled"`
 	SecretID         string   `json:"-"` // internal reference to keys vault only
 	WebhookPath      string   `json:"webhook_path,omitempty"`
 	WebhookURL       string   `json:"webhook_url,omitempty"`
@@ -355,6 +492,7 @@ type Connection struct {
 	CreatedBy       string   `json:"created_by,omitempty"`
 	PluginID        string   `json:"plugin_id,omitempty"`
 	ConnectionRef   string   `json:"connection_ref,omitempty"`
+	AllowedAgentIDs []string `json:"allowed_agent_ids,omitempty"` // OD-28 per-agent connection restriction (empty = all workspace agents)
 	TokenURL        string   `json:"token_url,omitempty"`
 	RevokeURL       string   `json:"revoke_url,omitempty"`
 	TestURL         string   `json:"test_url,omitempty"`
@@ -392,9 +530,10 @@ type AuditStatusDTO struct {
 	Error           string `json:"error,omitempty"`
 }
 
-// UserSettings matches web/src/lib/types.ts UserSettings interface (all 8 fields always serialized).
+// UserSettings matches web/src/lib/types.ts UserSettings interface (all fields always serialized).
 type UserSettings struct {
-	Theme                   string `json:"theme"`
+	Theme                   string `json:"theme"` // light | dark | system (F-731)
+	FontSizeScale           string `json:"font_size_scale,omitempty"` // normal | large | xlarge | xxlarge (F-731)
 	SoundEnabled            bool   `json:"sound_enabled"`
 	QuietHoursEnabled       bool   `json:"quiet_hours_enabled"`
 	QuietStart              string `json:"quiet_start"`
@@ -405,10 +544,11 @@ type UserSettings struct {
 	Timezone                string `json:"timezone,omitempty"`
 }
 
-// DefaultUserSettings returns the default DuckDuck user preferences.
+// DefaultUserSettings returns the default DuckDuck user preferences (F-711/F-731).
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Theme:                   "light",
+		Theme:                   "system",
+		FontSizeScale:           "normal",
 		SoundEnabled:            true,
 		QuietHoursEnabled:       true,
 		QuietStart:              "22:00",
@@ -416,51 +556,152 @@ func DefaultUserSettings() UserSettings {
 		AllowUrgentInQuietHours: false,
 		EdgeGlowEnabled:         false,
 		ReducedMotion:           false,
+		Timezone:                "Asia/Seoul",
 	}
 }
 
 // CompareSideMetrics matches web/src/lib/types.ts CompareSideMetrics (revealed only after pick!).
 type CompareSideMetrics struct {
-	RevisionID    string `json:"revision_id"`
-	RevisionLabel string `json:"revision_label,omitempty"`
-	LatencyMs     int64  `json:"latency_ms"`
-	Tokens        int    `json:"tokens,omitempty"`
-	GuardVerdict  string `json:"guard_verdict,omitempty"`
+	RevisionID      string `json:"revision_id"`
+	RevisionNumber  int    `json:"revision_number,omitempty"`
+	RevisionLabel   string `json:"revision_label,omitempty"`
+	LatencyMs       int64  `json:"latency_ms"`
+	Tokens          int    `json:"tokens,omitempty"`
+	CostKRW         float64 `json:"cost_krw,omitempty"`
+	GuardVerdict    string `json:"guard_verdict,omitempty"`
+	GuardBlocks     int    `json:"guard_blocks,omitempty"`
+	ApprovalPrompts int    `json:"approval_prompts,omitempty"`
+	Completed       bool   `json:"completed,omitempty"`
+}
+
+// CompareItemPublic is the blind view of one input pair in a multi-input F-151 batch (OD-75).
+type CompareItemPublic struct {
+	ItemID              string                `json:"item_id"`
+	InputText           string                `json:"input_text"`
+	LeftOutput          string                `json:"left_output"`
+	RightOutput         string                `json:"right_output"`
+	LeftSimulated       []rpc.SimulatedAction `json:"left_simulated_actions,omitempty"`
+	RightSimulated      []rpc.SimulatedAction `json:"right_simulated_actions,omitempty"`
+	Status              string                `json:"status"` // ready | uncomparable | both_failed
+	Choice              string                `json:"choice,omitempty"` // left | right | tie | both_bad
+	LeftRevisionID      string                `json:"left_revision_id,omitempty"`  // ONLY when revealed
+	RightRevisionID     string                `json:"right_revision_id,omitempty"` // ONLY when revealed
+}
+
+// CompareUnblindedSummary aggregates post-choice F-151 metrics with variability disclaimer.
+type CompareUnblindedSummary struct {
+	RevisionAID           string  `json:"revision_a_id"`
+	RevisionBID           string  `json:"revision_b_id"`
+	RevisionALabel        string  `json:"revision_a_label,omitempty"`
+	RevisionBLabel        string  `json:"revision_b_label,omitempty"`
+	WinsA                 int     `json:"wins_a"`
+	WinsB                 int     `json:"wins_b"`
+	Ties                  int     `json:"ties"`
+	BothBad               int     `json:"both_bad"`
+	Uncomparable          int     `json:"uncomparable"`
+	CompletionRateA       float64 `json:"completion_rate_a"`
+	CompletionRateB       float64 `json:"completion_rate_b"`
+	AvgLatencyMsA         int64   `json:"avg_latency_ms_a"`
+	AvgLatencyMsB         int64   `json:"avg_latency_ms_b"`
+	TotalTokensA          int     `json:"total_tokens_a"`
+	TotalTokensB          int     `json:"total_tokens_b"`
+	GuardBlocksA          int     `json:"guard_blocks_a"`
+	GuardBlocksB          int     `json:"guard_blocks_b"`
+	ApprovalPromptsA      int     `json:"approval_prompts_a"`
+	ApprovalPromptsB      int     `json:"approval_prompts_b"`
+	VariabilityDisclaimer string  `json:"variability_disclaimer"`
 }
 
 // CompareBatch matches web/src/lib/types.ts CompareBatch (OD-75 blind discipline).
 type CompareBatch struct {
-	BatchID   string              `json:"batch_id"`
-	InputText string              `json:"input_text"`
-	OutputA   string              `json:"output_a"`
-	OutputB   string              `json:"output_b"`
-	Winner    string              `json:"winner,omitempty"`
-	Revealed  bool                `json:"revealed"`
-	MetricsA  *CompareSideMetrics `json:"metrics_a,omitempty"`
-	MetricsB  *CompareSideMetrics `json:"metrics_b,omitempty"`
+	BatchID       string                   `json:"batch_id"`
+	Status        string                   `json:"status,omitempty"` // judging | completed
+	ModelOnlyDiff bool                     `json:"model_only_diff,omitempty"`
+	InputText     string                   `json:"input_text"`
+	OutputA       string                   `json:"output_a"`
+	OutputB       string                   `json:"output_b"`
+	Winner        string                   `json:"winner,omitempty"`
+	Revealed      bool                     `json:"revealed"`
+	Items         []CompareItemPublic      `json:"items,omitempty"`
+	MetricsA      *CompareSideMetrics      `json:"metrics_a,omitempty"`
+	MetricsB      *CompareSideMetrics      `json:"metrics_b,omitempty"`
+	Unblinded     *CompareUnblindedSummary `json:"unblinded,omitempty"`
+}
+
+type storedCompareItem struct {
+	ItemID          string                `json:"item_id"`
+	InputText       string                `json:"input_text"`
+	LeftIsA         bool                  `json:"left_is_a"`
+	LeftOutput      string                `json:"left_output"`
+	RightOutput     string                `json:"right_output"`
+	LeftSimulated   []rpc.SimulatedAction `json:"left_simulated,omitempty"`
+	RightSimulated  []rpc.SimulatedAction `json:"right_simulated,omitempty"`
+	Status          string                `json:"status"` // ready | uncomparable | both_failed
+	Choice          string                `json:"choice,omitempty"`
+	LeftMetrics     CompareSideMetrics    `json:"left_metrics"`
+	RightMetrics    CompareSideMetrics    `json:"right_metrics"`
 }
 
 type storedCompareBatch struct {
-	WorkspaceID string
-	AgentID     string
-	BatchID     string
-	InputText   string
-	OutputA     string
-	OutputB     string
-	Winner      string
-	Revealed    bool
-	HiddenA     CompareSideMetrics
-	HiddenB     CompareSideMetrics
-	CreatedAt   time.Time
+	WorkspaceID   string                   `json:"workspace_id"`
+	AgentID       string                   `json:"agent_id"`
+	BatchID       string                   `json:"batch_id"`
+	Status        string                   `json:"status,omitempty"` // judging | completed
+	RevAID        string                   `json:"rev_a_id,omitempty"`
+	RevBID        string                   `json:"rev_b_id,omitempty"`
+	RevALabel     string                   `json:"rev_a_label,omitempty"`
+	RevBLabel     string                   `json:"rev_b_label,omitempty"`
+	ModelOnlyDiff bool                     `json:"model_only_diff,omitempty"`
+	InputText     string                   `json:"input_text"`
+	OutputA       string                   `json:"output_a"`
+	OutputB       string                   `json:"output_b"`
+	Winner        string                   `json:"winner,omitempty"`
+	Revealed      bool                     `json:"revealed"`
+	Items         []storedCompareItem      `json:"items,omitempty"`
+	HiddenA       CompareSideMetrics       `json:"hidden_a"`
+	HiddenB       CompareSideMetrics       `json:"hidden_b"`
+	Unblinded     *CompareUnblindedSummary `json:"unblinded,omitempty"`
+	CreatedAt     time.Time                `json:"created_at"`
 }
 
 func (b *storedCompareBatch) PublicView() CompareBatch {
+	st := b.Status
+	if st == "" {
+		if b.Revealed {
+			st = "completed"
+		} else {
+			st = "judging"
+		}
+	}
 	out := CompareBatch{
-		BatchID:   b.BatchID,
-		InputText: b.InputText,
-		OutputA:   b.OutputA,
-		OutputB:   b.OutputB,
-		Revealed:  b.Revealed,
+		BatchID:       b.BatchID,
+		Status:        st,
+		ModelOnlyDiff: b.ModelOnlyDiff,
+		InputText:     b.InputText,
+		OutputA:       b.OutputA,
+		OutputB:       b.OutputB,
+		Revealed:      b.Revealed,
+	}
+	if len(b.Items) > 0 {
+		out.Items = make([]CompareItemPublic, 0, len(b.Items))
+		for _, it := range b.Items {
+			pub := CompareItemPublic{
+				ItemID:         it.ItemID,
+				InputText:      it.InputText,
+				LeftOutput:     it.LeftOutput,
+				RightOutput:    it.RightOutput,
+				LeftSimulated:  it.LeftSimulated,
+				RightSimulated: it.RightSimulated,
+				Status:         it.Status,
+				Choice:         it.Choice,
+			}
+			// OD-75: strictly omit revision IDs until batch is revealed!
+			if b.Revealed {
+				pub.LeftRevisionID = it.LeftMetrics.RevisionID
+				pub.RightRevisionID = it.RightMetrics.RevisionID
+			}
+			out.Items = append(out.Items, pub)
+		}
 	}
 	if b.Revealed {
 		out.Winner = b.Winner
@@ -468,20 +709,35 @@ func (b *storedCompareBatch) PublicView() CompareBatch {
 		mb := b.HiddenB
 		out.MetricsA = &ma
 		out.MetricsB = &mb
+		out.Unblinded = b.Unblinded
 	}
 	return out
 }
 
+// ChatAttachmentRef links a chat message to an uploaded document or 24h temporary attachment (F-722/F-901).
+type ChatAttachmentRef struct {
+	DocID     string `json:"doc_id"`
+	Filename  string `json:"filename,omitempty"` // cleared on 24h expiry (AC-722-8)
+	Temporary bool   `json:"temporary,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	Expired   bool   `json:"expired,omitempty"`
+}
+
 // ChatMessageRecord stores persistent CP-33 chat history per workspace & agent.
 type ChatMessageRecord struct {
-	ID         string              `json:"id"`
-	Role       string              `json:"role"` // "user" | "assistant" | "system"
-	Content    string              `json:"content"`
-	Provenance manifest.Provenance `json:"provenance"`
-	Timestamp  string              `json:"timestamp"`
-	RunID      string              `json:"run_id,omitempty"`
-	Run        *Run                `json:"run,omitempty"`
-	IsTestRun  bool                `json:"is_test_run,omitempty"`
+	ID                 string              `json:"id"`
+	ConversationID     string              `json:"conversation_id,omitempty"`
+	Role               string              `json:"role"` // "user" | "assistant" | "system"
+	Content            string              `json:"content"`
+	Provenance         manifest.Provenance `json:"provenance"`
+	DataClass          manifest.DataClass  `json:"data_class,omitempty"`
+	Timestamp          string              `json:"timestamp"`
+	RunID              string              `json:"run_id,omitempty"`
+	Run                *Run                `json:"run,omitempty"`
+	IsTestRun          bool                `json:"is_test_run,omitempty"`
+	InputMasked        bool                `json:"input_masked,omitempty"`
+	ExcludeFromContext bool                `json:"exclude_from_context,omitempty"`
+	Attachments        []ChatAttachmentRef `json:"attachments,omitempty"`
 }
 
 // MarketPluginBlockDTO matches web/src/lib/types.ts MarketPlugin.blocks item.
@@ -634,26 +890,47 @@ type CustomMarketDTO struct {
 
 // KnowledgeDocDTO matches web/src/lib/types.ts KnowledgeDoc interface.
 type KnowledgeDocDTO struct {
-	ID         string `json:"id"`
-	Filename   string `json:"filename"`
-	SizeBytes  int    `json:"size_bytes"`
-	ChunkCount int    `json:"chunk_count"`
-	Provenance string `json:"provenance"`
-	DataClass  string `json:"data_class,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	ID                 string   `json:"id"`
+	Filename           string   `json:"filename"`
+	Version            int      `json:"version,omitempty"`
+	Status             string   `json:"status,omitempty"`
+	SizeBytes          int      `json:"size_bytes"`
+	ChunkCount         int      `json:"chunk_count"`
+	Provenance         string   `json:"provenance"`
+	DataClass          string   `json:"data_class,omitempty"`
+	AgentIDs           []string `json:"agent_ids,omitempty"`
+	Temporary          bool     `json:"temporary,omitempty"`
+	ExpiresAt          string   `json:"expires_at,omitempty"`
+	ConversationID     string   `json:"conversation_id,omitempty"`
+	Expired            bool     `json:"expired,omitempty"`
+	Suspicion          bool     `json:"suspicion,omitempty"`
+	HiddenCount        int      `json:"hidden_count,omitempty"`
+	InspectionSummary  []string `json:"inspection_summary,omitempty"`
+	CreatedAt          string   `json:"created_at"`
 }
 
 // MemoryItemDTO matches web/src/lib/types.ts MemoryItem interface.
 type MemoryItemDTO struct {
-	ID         string `json:"id"`
-	AgentID    string `json:"agent_id,omitempty"`
-	AgentName  string `json:"agent_name,omitempty"`
-	Content    string `json:"content"`
-	Provenance string `json:"provenance,omitempty"`
-	Subject    string `json:"subject,omitempty"`
-	DataClass  string `json:"data_class,omitempty"`
-	ExpiresAt  string `json:"expires_at,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	ID                     string   `json:"id"`
+	AgentID                string   `json:"agent_id,omitempty"`
+	AgentName              string   `json:"agent_name,omitempty"`
+	Content                string   `json:"content"`
+	Provenance             string   `json:"provenance,omitempty"`
+	Usage                  string   `json:"usage,omitempty"`
+	Status                 string   `json:"status,omitempty"`
+	Subject                string   `json:"subject,omitempty"`
+	SubjectLabel           string   `json:"subject_label,omitempty"`
+	DataClass              string   `json:"data_class,omitempty"`
+	SourceDetail           string   `json:"source_detail,omitempty"`
+	SourceConnectionIDs    []string `json:"source_connection_ids,omitempty"`
+	ConnectionDisconnected bool     `json:"connection_disconnected,omitempty"`
+	ConfirmedByOwner       bool     `json:"confirmed_by_owner,omitempty"`
+	ReplacesID             string   `json:"replaces_id,omitempty"`
+	Pinned                 bool     `json:"pinned,omitempty"`
+	Suspicion              bool     `json:"suspicion,omitempty"`
+	ExpiringSoon           bool     `json:"expiring_soon,omitempty"`
+	ExpiresAt              string   `json:"expires_at,omitempty"`
+	CreatedAt              string   `json:"created_at"`
 }
 
 // BootstrapResponse matches web/src/lib/types.ts BootstrapResponse 100%.
@@ -662,6 +939,7 @@ type BootstrapResponse struct {
 	Authenticated        bool                        `json:"authenticated"`
 	PreviewMode          bool                        `json:"preview_mode"`
 	SetupCodeRequired    bool                        `json:"setup_code_required,omitempty"`
+	GuardBlocksEnabled   bool                        `json:"guard_blocks_enabled"`
 	User                 *UserDTO                    `json:"user,omitempty"`
 	Workspace            *Workspace                  `json:"workspace,omitempty"`
 	Workspaces           []WorkspaceSummaryDTO       `json:"workspaces,omitempty"`
@@ -669,6 +947,7 @@ type BootstrapResponse struct {
 	MarketSettings       *marketplace.MarketSettings `json:"market_settings,omitempty"`
 	SandboxStatus        SandboxStatusDTO            `json:"sandbox_status"`
 	Agents               []*Agent                    `json:"agents"`
+	Triggers             []*AgentTrigger             `json:"triggers,omitempty"`
 	Notifications        []*Notification             `json:"notifications"`
 	PendingApprovals     []*Approval                 `json:"pending_approvals"`
 	Marketplace          []MarketPluginDTO           `json:"marketplace"`
@@ -1262,6 +1541,9 @@ type persistedSnapshot struct {
 	Settings               map[string]UserSettings           `json:"settings"`
 	ChatHistory            map[string][]ChatMessageRecord    `json:"chat_history,omitempty"`
 	CompareBatches         map[string]*storedCompareBatch    `json:"compare_batches,omitempty"`
+	WorkingCopies          map[string]*AssemblyWorkingCopy   `json:"working_copies,omitempty"`
+	WorkspaceTemplates     map[string]*WorkspaceTemplate     `json:"workspace_templates,omitempty"`
+	ForgetCards            map[string]*ForgetCard            `json:"forget_cards,omitempty"`
 	RelaxApprovals         map[string]*RelaxApprovalRequest  `json:"relax_approvals,omitempty"`
 	DeletionCompletions    []DeletionCompletionRecord        `json:"deletion_completions,omitempty"`
 	IntakeRecords          []IntakeRecord                    `json:"intake_records,omitempty"`
@@ -1372,6 +1654,9 @@ func (s *Server) saveSnapshotLocked() error {
 			Settings:               s.settingsByAcct,
 			ChatHistory:            s.chatHistory,
 			CompareBatches:         s.compareBatches,
+			WorkingCopies:          s.workingCopies,
+			WorkspaceTemplates:     s.workspaceTemplates,
+			ForgetCards:            s.forgetCards,
 			RelaxApprovals:         s.relaxApprovals,
 			DeletionCompletions:    s.deletionCompletions,
 			IntakeRecords:          s.intakeRecords,
@@ -1486,6 +1771,15 @@ func (s *Server) applyInstallSnapshotLocked(snap *persistedSnapshot) {
 	}
 	if snap.CompareBatches != nil {
 		s.compareBatches = snap.CompareBatches
+	}
+	if snap.WorkingCopies != nil {
+		s.workingCopies = snap.WorkingCopies
+	}
+	if snap.WorkspaceTemplates != nil {
+		s.workspaceTemplates = snap.WorkspaceTemplates
+	}
+	if snap.ForgetCards != nil {
+		s.forgetCards = snap.ForgetCards
 	}
 	if snap.RelaxApprovals != nil {
 		s.relaxApprovals = snap.RelaxApprovals
@@ -1703,28 +1997,56 @@ func mapToMarketDTO(p *marketplace.CatalogPlugin, installed bool, agentIDs []str
 }
 
 func mapDocToDTO(d *knowledge.Document) KnowledgeDocDTO {
+	exp := ""
+	if d.ExpiresAt != nil && !d.ExpiresAt.IsZero() {
+		exp = d.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	return KnowledgeDocDTO{
-		ID:         d.ID,
-		Filename:   d.Filename,
-		SizeBytes:  d.SizeBytes,
-		ChunkCount: d.ChunkCount,
-		Provenance: string(d.Provenance),
-		DataClass:  string(d.DataClass),
-		CreatedAt:  d.CreatedAt.UTC().Format(time.RFC3339),
+		ID:                d.ID,
+		Filename:          d.Filename,
+		Version:           d.Version,
+		Status:            d.Status,
+		SizeBytes:         d.SizeBytes,
+		ChunkCount:        d.ChunkCount,
+		Provenance:        string(d.Provenance),
+		DataClass:         string(d.DataClass),
+		AgentIDs:          append([]string(nil), d.AgentIDs...),
+		Temporary:         d.Temporary,
+		ExpiresAt:         exp,
+		ConversationID:    d.ConversationID,
+		Suspicion:         d.Suspicion,
+		HiddenCount:       len(d.HiddenSegments),
+		InspectionSummary: append([]string(nil), d.InspectionSummary...),
+		CreatedAt:         d.CreatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
 func mapMemoryToDTO(m *knowledge.MemoryItem) MemoryItemDTO {
+	exp := ""
+	if !m.ExpiresAt.IsZero() {
+		exp = m.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	return MemoryItemDTO{
-		ID:         m.ID,
-		AgentID:    m.AgentID,
-		AgentName:  m.AgentName,
-		Content:    m.Content,
-		Provenance: string(m.Provenance),
-		Subject:    m.Subject,
-		DataClass:  string(m.DataClass),
-		ExpiresAt:  m.ExpiresAt.UTC().Format(time.RFC3339),
-		CreatedAt:  m.CreatedAt.UTC().Format(time.RFC3339),
+		ID:                     m.ID,
+		AgentID:                m.AgentID,
+		AgentName:              m.AgentName,
+		Content:                m.Content,
+		Provenance:             string(m.Provenance),
+		Usage:                  m.Usage,
+		Status:                 m.Status,
+		Subject:                m.Subject,
+		SubjectLabel:           m.SubjectLabel,
+		DataClass:              string(m.DataClass),
+		SourceDetail:           m.SourceDetail,
+		SourceConnectionIDs:    append([]string(nil), m.SourceConnectionIDs...),
+		ConnectionDisconnected: m.ConnectionDisconnected,
+		ConfirmedByOwner:       m.ConfirmedByOwner,
+		ReplacesID:             m.ReplacesID,
+		Pinned:                 m.Pinned,
+		Suspicion:              m.Suspicion,
+		ExpiringSoon:           m.ExpiringSoon,
+		ExpiresAt:              exp,
+		CreatedAt:              m.CreatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -1733,7 +2055,24 @@ func cloneAgent(a *Agent) *Agent {
 		return nil
 	}
 	cp := *a
+	if a.MemoryAutoWrite != nil {
+		v := *a.MemoryAutoWrite
+		cp.MemoryAutoWrite = &v
+	}
+	if a.DeleteRequestedAt != nil {
+		t := *a.DeleteRequestedAt
+		cp.DeleteRequestedAt = &t
+	}
+	if a.DeleteAfter != nil {
+		t := *a.DeleteAfter
+		cp.DeleteAfter = &t
+	}
+	if a.DraftExpiryWarnedAt != nil {
+		t := *a.DraftExpiryWarnedAt
+		cp.DraftExpiryWarnedAt = &t
+	}
 	cp.Blocks = append([]RuntimeBlock(nil), a.Blocks...)
+	cp.LabelMoves = append([]RevisionLabelMove(nil), a.LabelMoves...)
 	cp.Revisions = make([]AgentRevision, len(a.Revisions))
 	for i, r := range a.Revisions {
 		rCopy := r
@@ -1750,8 +2089,20 @@ func cloneRun(r *Run) *Run {
 	}
 	cp := *r
 	cp.Steps = append([]RunStep(nil), r.Steps...)
+	cp.SimulatedActions = append([]rpc.SimulatedAction(nil), r.SimulatedActions...)
+	cp.WouldRequireApprovals = append([]rpc.WouldApproveRecord(nil), r.WouldRequireApprovals...)
+	cp.FilteredInstructions = append([]rpc.FilteredInstruction(nil), r.FilteredInstructions...)
+	cp.ContextUsedItemIDs = append([]string(nil), r.ContextUsedItemIDs...)
+	if r.ForgetCard != nil {
+		fc := *r.ForgetCard
+		fc.Memories = append([]ForgetCandidateItem(nil), r.ForgetCard.Memories...)
+		fc.Documents = append([]ForgetCandidateItem(nil), r.ForgetCard.Documents...)
+		fc.Messages = append([]ForgetCandidateItem(nil), r.ForgetCard.Messages...)
+		cp.ForgetCard = &fc
+	}
 	if r.ForgetReceipt != nil {
 		fr := *r.ForgetReceipt
+		fr.Warnings = append([]string(nil), r.ForgetReceipt.Warnings...)
 		cp.ForgetReceipt = &fr
 	}
 	return &cp

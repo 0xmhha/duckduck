@@ -248,6 +248,7 @@ func TestPRD_F819_SinglePathDelete_PostRestartLedgerPrune_And_WorkspaceCryptoShr
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// Save Brain v2 (preserving PolicyAskFirst so it's a routine non-relaxing edit) so v1 is archived and erasable via F-214 tombstone!
 	askFirst := []string{}

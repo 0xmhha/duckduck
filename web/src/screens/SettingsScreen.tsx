@@ -7,6 +7,7 @@ import { ReauthCancelledError } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type {
   CreateModelProviderInput,
+  FontSizeScale,
   InviteRecord,
   ModelProvider,
   ModelProviderTestResult,
@@ -1924,11 +1925,21 @@ export function SettingsScreen({
 
         <hr className="dd-divider" />
 
-        {/* Quiet Hours */}
+        {/* Quiet Hours + Active IANA Timezone Indicator (F-711) */}
         <div className="dd-row dd-row--between">
           <div>
             <strong style={{ fontSize: 16 }}>방해 금지 시간</strong>
             <div className="dd-help">정한 시간 동안 알림 소리를 쉬고 화면 알림함에만 차곡차곡 모아 둬요.</div>
+            <div className="dd-help" data-testid="quiet-hours-timezone">
+              적용 시간대:{" "}
+              <strong>
+                {draft.timezone ||
+                  user?.timezone ||
+                  Intl.DateTimeFormat().resolvedOptions().timeZone ||
+                  "Asia/Seoul"}
+              </strong>{" "}
+              (프로필 시간대를 기준으로 계산해요)
+            </div>
           </div>
           <button
             type="button"
@@ -2018,26 +2029,76 @@ export function SettingsScreen({
         </div>
       </section>
 
-      {/* Theme & Motion Accessibility */}
+      {/* Theme, Font Size Scale & Motion Accessibility (F-731) */}
       <section className="dd-card dd-stack">
         <h2 style={{ margin: 0, fontSize: 19 }}>화면과 접근성</h2>
 
-        <div className="dd-row" role="radiogroup" aria-label="화면 테마 선택">
-          {(["light", "dark"] as ThemeMode[]).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={`dd-btn ${draft.theme === mode ? "dd-btn--secondary" : "dd-btn--ghost"}`}
-              style={{
-                borderColor: draft.theme === mode ? "var(--border-focus)" : "var(--border-default)",
-                borderWidth: draft.theme === mode ? 2 : 1,
-              }}
-              onClick={() => setDraft({ ...draft, theme: mode })}
-            >
-              {mode === "light" ? <SunIcon size={18} /> : <MoonIcon size={18} />}
-              <span>{mode === "light" ? "밝은 테마" : "어두운 테마"}</span>
-            </button>
-          ))}
+        <div className="dd-field">
+          <span className="dd-label">테마</span>
+          <div className="dd-row" role="radiogroup" aria-label="화면 테마 선택">
+            {(
+              [
+                { id: "light", label: "밝은 테마" },
+                { id: "dark", label: "어두운 테마" },
+                { id: "system", label: "기기 설정 따름" },
+              ] as Array<{ id: ThemeMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={draft.theme === opt.id}
+                className={`dd-btn ${draft.theme === opt.id ? "dd-btn--secondary" : "dd-btn--ghost"}`}
+                style={{
+                  borderColor: draft.theme === opt.id ? "var(--border-focus)" : "var(--border-default)",
+                  borderWidth: draft.theme === opt.id ? 2 : 1,
+                }}
+                onClick={() => setDraft({ ...draft, theme: opt.id })}
+              >
+                {opt.id === "light" ? (
+                  <SunIcon size={18} />
+                ) : opt.id === "dark" ? (
+                  <MoonIcon size={18} />
+                ) : (
+                  <ShieldIcon size={18} />
+                )}
+                <span>{opt.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="dd-field">
+          <span className="dd-label">글자 크기 조절</span>
+          <span className="dd-help">글자 크기를 최대 200%까지 키워도 화면이 잘리지 않고 읽을 수 있어요.</span>
+          <div className="dd-row" role="radiogroup" aria-label="글자 크기 조절">
+            {(
+              [
+                { id: "normal", label: "보통 (100%)" },
+                { id: "large", label: "크게 (125%)" },
+                { id: "xlarge", label: "아주 크게 (150%)" },
+                { id: "xxlarge", label: "최대 (200%)" },
+              ] as Array<{ id: FontSizeScale; label: string }>
+            ).map((scale) => {
+              const active = (draft.font_size_scale ?? "normal") === scale.id;
+              return (
+                <button
+                  key={scale.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`dd-btn ${active ? "dd-btn--secondary" : "dd-btn--ghost"} dd-btn--sm`}
+                  style={{
+                    borderColor: active ? "var(--border-focus)" : "var(--border-default)",
+                    borderWidth: active ? 2 : 1,
+                  }}
+                  onClick={() => setDraft({ ...draft, font_size_scale: scale.id })}
+                >
+                  {scale.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="dd-row dd-row--between">

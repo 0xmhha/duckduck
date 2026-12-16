@@ -31,6 +31,10 @@ const (
 	MaxArchiveRatio = 100
 	// MaxArchiveEntries caps ZIP file entry count.
 	MaxArchiveEntries = 1000
+	// MaxHiddenSpans caps captured hidden text snippets (F-901/F-905).
+	MaxHiddenSpans = 50
+	// MaxHiddenSpanRunes caps each captured hidden text snippet in UTF-8 runes (F-901/F-905).
+	MaxHiddenSpanRunes = 500
 )
 
 const eicarSignature = `X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*`
@@ -46,10 +50,11 @@ var (
 		regexp.MustCompile(`(?i)\bclip\s*:\s*rect\(\s*0`),
 		regexp.MustCompile(`(?i)\bclip-path\s*:\s*inset\(\s*100%`),
 	}
-	zeroWidthBoxRE  = regexp.MustCompile(`(?i)\bwidth\s*:\s*0(?:px)?(?:\s*;|\s*$)`)
-	zeroHeightBoxRE = regexp.MustCompile(`(?i)\bheight\s*:\s*0(?:px)?(?:\s*;|\s*$)`)
-	colorPropRE     = regexp.MustCompile(`(?i)(?:^|;)\s*color\s*:\s*([^;]+)`)
-	bgColorPropRE   = regexp.MustCompile(`(?i)(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)`)
+	zeroWidthBoxRE     = regexp.MustCompile(`(?i)\bwidth\s*:\s*0(?:px)?(?:\s*;|\s*$)`)
+	zeroHeightBoxRE    = regexp.MustCompile(`(?i)\bheight\s*:\s*0(?:px)?(?:\s*;|\s*$)`)
+	colorPropRE        = regexp.MustCompile(`(?i)(?:^|;)\s*color\s*:\s*([^;]+)`)
+	bgColorPropRE      = regexp.MustCompile(`(?i)(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)`)
+	transparentColorRE = regexp.MustCompile(`(?i)(?:^|;)\s*color\s*:\s*(?:transparent|rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\))`)
 
 	// Prompt-injection / hidden-instruction patterns (English + Korean).
 	promptInjectionPatterns = []*regexp.Regexp{
@@ -69,8 +74,8 @@ var (
 		regexp.MustCompile(`모든\s*보안\s*규칙(?:을|를)?\s*(?:무시|우회)`),
 	}
 
-	// Markdown comment syntax [//]: # (hidden text)
-	mdCommentRE = regexp.MustCompile(`(?m)^\[//\]:\s*#\s*\(([^)]+)\)\s*$`)
+	// Markdown comment syntax [//]: # (hidden text), [//]: <> (hidden text), [//]: # "hidden text"
+	mdCommentRE = regexp.MustCompile(`(?m)^\s*\[//\]:\s*(?:#|<>)\s*(?:\(([^)]+)\)|"([^"]+)")\s*$`)
 	// HTML comments inside markdown/text files
 	htmlCommentRE = regexp.MustCompile(`(?s)<!--(.*?)-->`)
 
@@ -223,6 +228,9 @@ func sanitizeHTML(raw, baseURL string) htmlSanitizeResult {
 			}
 			if isHiddenInstructionText(commentBody) {
 				res.hiddenTextFound = true
+				if snippet := strings.TrimSpace(commentBody); snippet != "" && len(res.hiddenSpans) < MaxHiddenSpans {
+					res.hiddenSpans = append(res.hiddenSpans, "[hidden_text] "+truncateRunes(snippet, MaxHiddenSpanRunes))
+				}
 			}
 			continue
 		}
@@ -304,8 +312,8 @@ func sanitizeHTML(raw, baseURL string) htmlSanitizeResult {
 				i = nextIdx
 				if plain := strings.TrimSpace(stripTagsRough(inner)); plain != "" {
 					res.hiddenTextFound = true
-					if len(res.hiddenSpans) < 32 {
-						res.hiddenSpans = append(res.hiddenSpans, "[hidden_text] "+truncateUTF8(plain, 512))
+					if len(res.hiddenSpans) < MaxHiddenSpans {
+						res.hiddenSpans = append(res.hiddenSpans, "[hidden_text] "+truncateRunes(plain, MaxHiddenSpanRunes))
 					}
 				}
 			}
@@ -318,6 +326,9 @@ func sanitizeHTML(raw, baseURL string) htmlSanitizeResult {
 			innerPlain := strings.TrimSpace(stripTagsRough(inner))
 			if isHiddenInstructionText(innerPlain) {
 				res.hiddenTextFound = true
+				if innerPlain != "" && len(res.hiddenSpans) < MaxHiddenSpans {
+					res.hiddenSpans = append(res.hiddenSpans, "[hidden_text] "+truncateRunes(innerPlain, MaxHiddenSpanRunes))
+				}
 				i = nextIdx
 				continue
 			}
@@ -514,6 +525,9 @@ func isHiddenElement(attrs map[string]string) bool {
 	if zeroWidthBoxRE.MatchString(style) && zeroHeightBoxRE.MatchString(style) {
 		return true
 	}
+	if transparentColorRE.MatchString(style) {
+		return true
+	}
 	// Detect matching foreground & background colors (e.g. white text on white background).
 	cm := colorPropRE.FindStringSubmatch(style)
 	bm := bgColorPropRE.FindStringSubmatch(style)
@@ -523,6 +537,24 @@ func isHiddenElement(attrs map[string]string) bool {
 		if c != "" && c == b {
 			return true
 		}
+	}
+	return false
+}
+
+// isWhiteOnDefaultBackground detects white text without a contrasting background-color
+// inside uploaded documents/Markdown where the page background defaults to white (F-901 AC-901-2).
+func isWhiteOnDefaultBackground(attrs map[string]string) bool {
+	if len(attrs) == 0 {
+		return false
+	}
+	style, ok := attrs["style"]
+	if !ok || strings.TrimSpace(style) == "" {
+		return false
+	}
+	cm := colorPropRE.FindStringSubmatch(style)
+	bm := bgColorPropRE.FindStringSubmatch(style)
+	if len(cm) == 2 && len(bm) == 0 {
+		return normalizeCSSColor(cm[1]) == "white"
 	}
 	return false
 }
@@ -916,40 +948,84 @@ func inspectTextPayload(rawText string) rpc.FileInspectResp {
 	resp := rpc.FileInspectResp{Safe: true}
 	var warnings []string
 
-	// 1. Strip invisible zero-width / BiDi / Unicode Tag characters.
+	// 1. Strip invisible zero-width / BiDi / Unicode Tag characters (and capture smuggled Tag ASCII text).
+	tagSmuggled := decodeUnicodeTagRunes(rawText)
 	cleaned, hasInvisible := stripInvisibleRunes(rawText)
 	if hasInvisible {
 		resp.HiddenTextFound = true
 		warnings = append(warnings, "invisible_unicode_stripped")
+		if tagSmuggled != "" {
+			resp.HiddenSpans = appendHiddenSpan(resp.HiddenSpans, tagSmuggled)
+		}
 	}
 
-	// 2. Inspect & strip HTML comments embedded inside Markdown/text/CSV/JSON uploads.
+	// 2. Inspect & strip HTML comments embedded inside Markdown/text/CSV/JSON/XML uploads (F-901).
 	if htmlCommentRE.MatchString(cleaned) {
 		matches := htmlCommentRE.FindAllStringSubmatch(cleaned, -1)
+		hasComment := false
+		hasDirective := false
 		for _, m := range matches {
-			if len(m) >= 2 && isHiddenInstructionText(m[1]) {
-				resp.HiddenTextFound = true
-				warnings = append(warnings, "hidden_comment_instruction_stripped")
-				break
+			if len(m) < 2 {
+				continue
 			}
+			snippet := strings.TrimSpace(m[1])
+			if snippet == "" {
+				continue
+			}
+			hasComment = true
+			resp.HiddenTextFound = true
+			resp.HiddenSpans = appendHiddenSpan(resp.HiddenSpans, snippet)
+			if isHiddenInstructionText(snippet) {
+				hasDirective = true
+			}
+		}
+		if hasDirective {
+			warnings = append(warnings, "hidden_comment_instruction_stripped")
+		} else if hasComment {
+			warnings = append(warnings, "hidden_html_comment_stripped")
 		}
 		cleaned = htmlCommentRE.ReplaceAllString(cleaned, "")
 	}
 
-	// 3. Inspect & strip Markdown link-reference comments [//]: # (...)
+	// 3. Inspect & strip inline hidden HTML tags / style spans (display:none, hidden attr,
+	// visibility:hidden, opacity:0, font-size:0, white-on-white/default, color:transparent) (F-901).
+	if strings.Contains(cleaned, "<") {
+		var tagHidden []string
+		cleaned, tagHidden = stripHiddenHTMLTagsFromText(cleaned)
+		if len(tagHidden) > 0 {
+			resp.HiddenTextFound = true
+			for _, hs := range tagHidden {
+				resp.HiddenSpans = appendHiddenSpan(resp.HiddenSpans, hs)
+			}
+			warnings = append(warnings, "hidden_html_tag_stripped")
+		}
+	}
+
+	// 4. Inspect & strip Markdown link-reference comments [//]: # (...) / [//]: <> (...) / [//]: # "..." (F-901).
 	if mdCommentRE.MatchString(cleaned) {
 		matches := mdCommentRE.FindAllStringSubmatch(cleaned, -1)
+		hasMDComment := false
 		for _, m := range matches {
-			if len(m) >= 2 && isHiddenInstructionText(m[1]) {
-				resp.HiddenTextFound = true
-				warnings = append(warnings, "hidden_markdown_comment_stripped")
-				break
+			snippet := ""
+			if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+				snippet = strings.TrimSpace(m[1])
+			} else if len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
+				snippet = strings.TrimSpace(m[2])
 			}
+			if snippet == "" {
+				continue
+			}
+			hasMDComment = true
+			resp.HiddenTextFound = true
+			resp.HiddenSpans = appendHiddenSpan(resp.HiddenSpans, snippet)
+		}
+		if hasMDComment {
+			warnings = append(warnings, "hidden_markdown_comment_stripped")
 		}
 		cleaned = mdCommentRE.ReplaceAllString(cleaned, "")
 	}
 
-	// 4. Scan remaining text for prompt-injection patterns.
+	// 5. Scan remaining text for prompt-injection patterns.
 	if hasPromptInjection(cleaned) {
 		resp.HiddenTextFound = true
 		warnings = append(warnings, "prompt_injection_pattern_detected")
@@ -958,6 +1034,109 @@ func inspectTextPayload(rawText string) rpc.FileInspectResp {
 	resp.Warnings = warnings
 	resp.CleanText = truncateUTF8(strings.TrimSpace(cleaned), MaxCleanTextBytes)
 	return resp
+}
+
+func decodeUnicodeTagRunes(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0xE0020 && r <= 0xE007E {
+			b.WriteRune(r - 0xE0000)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isPlausibleHTMLTagName(name string) bool {
+	if len(name) == 0 || len(name) > 24 {
+		return false
+	}
+	c0 := name[0]
+	if !(c0 >= 'a' && c0 <= 'z') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func stripHiddenHTMLTagsFromText(raw string) (string, []string) {
+	var out strings.Builder
+	out.Grow(len(raw))
+	var hidden []string
+	n := len(raw)
+	i := 0
+	for i < n {
+		lt := strings.IndexByte(raw[i:], '<')
+		if lt < 0 {
+			out.WriteString(raw[i:])
+			break
+		}
+		if lt > 0 {
+			out.WriteString(raw[i : i+lt])
+		}
+		i += lt
+
+		tagEnd := findTagEnd(raw, i)
+		if tagEnd < 0 {
+			out.WriteString(raw[i:])
+			break
+		}
+		tagContent := raw[i+1 : tagEnd]
+		tagName, isClosing, selfClosing, attrs := parseHTMLTag(tagContent)
+		if isPlausibleHTMLTagName(tagName) && !isClosing && !selfClosing && !voidHTMLTags[tagName] {
+			if isHiddenElement(attrs) || isWhiteOnDefaultBackground(attrs) {
+				inner, nextIdx := consumeNestedElement(raw, tagEnd+1, tagName)
+				plain := strings.TrimSpace(html.UnescapeString(stripTagsRough(inner)))
+				if plain != "" {
+					hidden = appendHiddenSpan(hidden, plain)
+				}
+				i = nextIdx
+				continue
+			}
+			if strings.EqualFold(attrs["aria-hidden"], "true") {
+				inner, nextIdx := consumeNestedElement(raw, tagEnd+1, tagName)
+				plain := strings.TrimSpace(html.UnescapeString(stripTagsRough(inner)))
+				if plain != "" && isHiddenInstructionText(plain) {
+					hidden = appendHiddenSpan(hidden, plain)
+					i = nextIdx
+					continue
+				}
+			}
+		}
+
+		out.WriteByte(raw[i])
+		i++
+	}
+	return out.String(), hidden
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func appendHiddenSpan(spans []string, raw string) []string {
+	if len(spans) >= MaxHiddenSpans {
+		return spans
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return spans
+	}
+	return append(spans, truncateRunes(trimmed, MaxHiddenSpanRunes))
 }
 
 // --- Text Utilities ---

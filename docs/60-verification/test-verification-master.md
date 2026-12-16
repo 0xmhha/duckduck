@@ -234,7 +234,33 @@ betterleaks dir .
 | **P0-7 Fail-open 및 기억 오염** | 지식 업로드·비교·샌드박스 상태의 3건 fail-open 경로와 원문 `msg` 자동 기억 저장으로 비밀키(`AKIA...`)가 기억·대화 기록에 잔류해 후속 실행을 오염시키는 결함 | 3건 fail-closed 전환(`503`/`healthy:false`), `sanitizeForMemoryGP8`로 대화 기록·자동 기억·`PATCH /memories/{id}`에 GP-8 적용 | `core_test.go`, `e2e_test.go` (`0 leak`, 후속 웹훅 `completed`) |
 | **P0-8 영속성·트리거·LLM·SPA** | 재시작 시 세션·지식·기억·장터·연결 `SecretID`·알림·사용량 유실, `F-302`/`F-303` 트리거 엔드포인트 누락, `PATCH /memories/{id}` 누락, `ReauthModal` 취소 시 Promise 정지, `SafeMarkdown` 빈 헤딩 무한 루프, `ApprovalsScreen` `guard_block_choice` 미인식 등 | 암호화 스냅샷 전 영역 확장, `F-302` cron 루프 + `F-303` HMAC 웹훅(`401`/`200`), `PATCH /memories/{id}`, OpenAI/Anthropic 한국어 도구명 역매핑·SSRF 차단, Rancher Desktop `~/.rd/bin/docker` 자동 탐색, SPA 전 화면 결함 수정 및 Vitest `15/15` 통과 | `go test -race ./...`, `vitest 15/15`, 실 6-UDS 바이너리 재시작 영속성 `51/51 PASS` |
 
-### 7.3 사용자 확인이 필요한 의사결정
+### 7.3 PR-A ~ PR-F 순차 M0 162/162 전수 마감 검증 기록 (2026-12-16)
+
+`docs/50-handoff/03-m0-feature-verification-checklist.md` 기준 162개 M0 기능 전체를 6개 순차 PR(`PR-A`~`PR-F`, `T-063`~`T-068`)로 구현·검증해 `162/162 (100.0%)`를 달성했다.
+
+| PR | 작업 ID | 핵심 마감 범위 | 누적 완료 기능 | 상태 |
+|---|---|---|---|---|
+| **PR-A** (`#3`) | `T-063` | 실 LLM 제공자, 플러그인 회수·허용목록 교집합, 감사 Tip·비밀 감사, 조립/Brain 결함 | `58 / 162` (`35.8%`) | 스쿼시 머지 완료 |
+| **PR-B** (`#4`) | `T-064` | PG 17+ `FORCE RLS` 런타임, 키 회전, 비동기 내구 Run 상태기계·웹훅 재생 방어, Guard DB 분리 | `68 / 162` (`42.0%`) | 스쿼시 머지 완료 |
+| **PR-C** (`#5`) | `T-065` | 예약·조건 감시·승인 만료·예산·반복 감지·멱등 키, 가드 8x6 결정표·GP-2~8·로그 가리기(`obs`) | `85 / 162` (`52.5%`) | 스쿼시 머지 완료 |
+| **PR-D** (`#6`) | `T-066` | 샌드박스 프로파일·3단 드라이버·웹/파일/컨테이너 격리·반출 통로·D-21·D-94 삭제·보존 정리 | `102 / 162` (`63.0%`) | 스쿼시 머지 완료 |
+| **PR-E** (`#7`) | `T-067` | 헤드리스 브라우저 격리, 플러그인·마켓 전 생애주기, 초대·TOTP MFA·세션·외부 연결·사용량·D-79·F-828 | `115 / 162` (`71.0%`) | 스쿼시 머지 완료 |
+| **PR-F** (`#8`) | `T-068` | 조립 작업 사본·12항목 검증·Diff/비교, Brain 저장 전 시험·글 편집 분리, 지식·기억·2단계 잊어줘·타인 PII, UX 라우팅·알림·테마 | **`162 / 162` (`100.0%`)** | 최종 검증 완료 (PR #8) |
+
+#### PR-F 최종 검증 게이트 실측 결과 (2026-12-16)
+
+| 게이트 | 실행 명령 | 실측 결과 | 판정 |
+|---|---|---|---|
+| 정적 경계 (`archcheck`) | `go run ./tools/archcheck -root .` | `0 violations` (`AC-01`~`AC-06` 전원 통과) | **PASS** |
+| 루트 Go 전체 (`-race`) | `go test -count=1 -race ./...` | `22/22` 테스트 패키지 PASS (Core PR-F HTTP 통합 테스트 20종, 6역할 E2E, Brain/Knowledge/Notifications/Guard/Sandboxd/Engine PR-F 테스트 포함, 데이터 경합 0건) | **PASS** |
+| Apache-2.0 SDK·클라이언트 | `(cd sdk && GOWORK=off go test -count=1 -race ./...) && (cd clients/go && GOWORK=off go test -count=1 -race ./...)` | `3/3` 패키지 PASS (`sdk/manifest`, `sdk/mcp`, `clients/go`) | **PASS** |
+| 로컬 헤드리스 Chrome 격리 (`F-521`) | `go test -count=1 -v -run TestF521_LiveLocalHeadlessChrome_RenderSPA ./internal/roles/sandboxd/internal/browser` | 실 로컬 Headless Chrome SPA JS 렌더링·숨은 텍스트 추출·외부 XHR/fetch 차단 PASS (`4.77s`) | **PASS** |
+| 웹 SPA 테스트·타입·빌드·문구 | `cd web && npm test -- --run && npx tsc --noEmit && npm run build` | Vitest `41/41` PASS (`app.test.tsx` 18 + `pre.test.tsx` 11 + `prf.test.tsx` 12), `tsc --noEmit` 0오류, Vite 번들 `467ms`, 금지 문구(`안전 검사`/`승인 기다림`/`에이전트가 멈춰 있어요`) 및 `dangerouslySetInnerHTML` 0건 | **PASS** |
+| 6-UDS 단일 바이너리 라이브 감사 | `bin/duckduck up --transport=uds` + `live_audit.py` | **`65/65 PASS` (`FAIL=0`)**: F-101 기본 `paused` 생성·초안/확정·삭제 영향/복구/즉시 파기, F-110/120 템플릿 6종/슬롯 9종, F-125/140~144 작업 사본·검증·Diff·이름표 이동 405, F-150/151/322 시험 실행 무알림·4지선다 블라인드 비교, F-201/211/212/217 Brain 초안·405 불변·숨김·조립 Diff·저장 전 시험, F-909/912/913/914 2단계 잊어줘·타인 기억 인물별 삭제·연결 끊기 미리보기, F-723/727/731 알림 삭제 200/409·실트리거·`system` 테마/200% 글자 크기, 재시작 영속성·호스트 `admin-reset`·6역할 구조화 로그 무누출 전수 통과 | **PASS** |
+| PostgreSQL 17.10 RLS (`pgverify`) | `bash tools/pgverify/verify.sh` | `migrations/` 및 `tools/pgverify/` PR-E(`86`표 `FORCE RLS`, `128` 정책, `12` `NOBYPASSRLS` PASS) 대비 변경 0줄 확인. PR-F 실행 시점은 로컬 macOS 호스트의 SysV `SHMMNI` 32/32 포화(`shmget: No space left on device`)로 임시 클러스터 기동이 제한되었으며 스키마 정적 검사(`set_config` 0건) 및 무변경 대조로 검증함 | **무변경 대조 PASS (호스트 SHMMNI 제약 기록)** |
+| SPDX 및 비밀 유출 스캔 | 전 Go 파일 SPDX 검사 + `betterleaks git .` + 소스 디렉터리 스캔 | `143/143` Go 파일 SPDX 일치(`0` 누락), `betterleaks` 추적 저장소 및 전 소스 디렉터리(`internal/`, `sdk/`, `web/src/`, `cmd/`, `docs/`) **`0 leaks found`** | **PASS** |
+
+### 7.4 사용자 확인이 필요한 의사결정
 
 1. **`L-02` CLA 권리 주체 확정**: `CONTRIBUTING.md`에 DCO 기본 적용 및 CLA 자리표시자를 배치했다. 첫 외부 PR 수용 전에 CLA 권리 보유 주체(개인 또는 법인 명칭)를 확정해야 한다.
-2. **원격 저장소(`https://github.com/0xmhha/duckduck.git`) 하드닝 커밋 푸시**: 로컬 `main` 브랜치에 M0 하드닝 커밋을 생성하고 모든 검증 게이트 통과 상태를 유지한다. 원격 `origin/main` 푸시는 사용자 확인 시 실행한다.
+2. **PR #8 (`PR-F`) 스쿼시 머지 승인**: M0 162/162 전수 마감 PR #8을 검토·승인하면 `main`에 스쿼시 머지하고 로컬 `main`을 동기화한다.

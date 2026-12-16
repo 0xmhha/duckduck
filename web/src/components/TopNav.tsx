@@ -4,7 +4,7 @@ import { BellIcon, DuckIcon, MoonIcon, PlusIcon, ShieldIcon, SunIcon } from "./I
 import { formatSandboxMode } from "../lib/format";
 import type { SandboxStatus, ThemeMode, User, Workspace, WorkspaceSummary } from "../lib/types";
 
-export type TopTab = "home" | "activity" | "approvals" | "market" | "security" | "settings";
+export type TopTab = "home" | "activity" | "approvals" | "notifications" | "market" | "security" | "settings";
 
 export interface TopNavProps {
   activeTab: TopTab;
@@ -61,6 +61,7 @@ export function TopNav({
   const [wsKind, setWsKind] = useState<"personal" | "team">("team");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const sandbox = formatSandboxMode(sandboxStatus.mode);
 
@@ -80,17 +81,22 @@ export function TopNav({
         : [];
 
   useEffect(() => {
-    if (!createOpen) return;
+    if (!createOpen && !moreOpen) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !creating) {
-        e.preventDefault();
-        setCreateOpen(false);
-        setCreateError(null);
+      if (e.key === "Escape") {
+        if (moreOpen) {
+          setMoreOpen(false);
+        }
+        if (createOpen && !creating) {
+          e.preventDefault();
+          setCreateOpen(false);
+          setCreateError(null);
+        }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createOpen, creating]);
+  }, [createOpen, creating, moreOpen]);
 
   async function handleCreateSubmit(e: FormEvent) {
     e.preventDefault();
@@ -235,14 +241,137 @@ export function TopNav({
               type="button"
               className="dd-btn dd-btn--ghost dd-btn--icon"
               onClick={onToggleTheme}
-              aria-label={theme === "light" ? "어두운 테마로 전환" : "밝은 테마로 전환"}
-              title={theme === "light" ? "어두운 테마로 전환" : "밝은 테마로 전환"}
+              aria-label={
+                theme === "dark"
+                  ? "밝은 테마로 전환"
+                  : theme === "system"
+                    ? "테마 전환 (현재 기기 설정 따름)"
+                    : "어두운 테마로 전환"
+              }
+              title={
+                theme === "dark"
+                  ? "밝은 테마로 전환"
+                  : theme === "system"
+                    ? "테마 전환 (기기 설정 따름)"
+                    : "어두운 테마로 전환"
+              }
             >
-              {theme === "light" ? <MoonIcon size={18} /> : <SunIcon size={18} />}
+              {theme === "dark" ? <SunIcon size={18} /> : <MoonIcon size={18} />}
             </button>
           </div>
         </div>
       </header>
+
+      {/* Mobile Bottom Navigation Bar (<= 768px, F-730, >=44px tap targets) */}
+      <nav className="dd-bottom-nav" aria-label="모바일 하단 메뉴" data-testid="mobile-bottom-nav">
+        <button
+          type="button"
+          className={`dd-bottom-nav__btn ${activeTab === "home" ? "is-active" : ""}`}
+          aria-current={activeTab === "home" ? "page" : undefined}
+          onClick={() => {
+            setMoreOpen(false);
+            onNavigate("home");
+          }}
+        >
+          <span>홈</span>
+        </button>
+        <button
+          type="button"
+          className={`dd-bottom-nav__btn ${activeTab === "activity" ? "is-active" : ""}`}
+          aria-current={activeTab === "activity" ? "page" : undefined}
+          onClick={() => {
+            setMoreOpen(false);
+            onNavigate("activity");
+          }}
+        >
+          <span>활동 기록</span>
+        </button>
+        <button
+          type="button"
+          className={`dd-bottom-nav__btn ${activeTab === "approvals" ? "is-active" : ""}`}
+          aria-current={activeTab === "approvals" ? "page" : undefined}
+          onClick={() => {
+            setMoreOpen(false);
+            onNavigate("approvals");
+          }}
+        >
+          <span>승인함</span>
+          {pendingApprovalCount > 0 && <span className="dd-nav-count">{pendingApprovalCount}</span>}
+        </button>
+        <button
+          type="button"
+          className={`dd-bottom-nav__btn ${activeTab === "market" ? "is-active" : ""}`}
+          aria-current={activeTab === "market" ? "page" : undefined}
+          onClick={() => {
+            setMoreOpen(false);
+            onNavigate("market");
+          }}
+        >
+          <span>마켓</span>
+        </button>
+        <div className="dd-bottom-nav__more-wrap">
+          <button
+            type="button"
+            className={`dd-bottom-nav__btn ${
+              moreOpen || activeTab === "security" || activeTab === "settings" || activeTab === "notifications"
+                ? "is-active"
+                : ""
+            }`}
+            aria-expanded={moreOpen}
+            aria-haspopup="menu"
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            <span>더 보기</span>
+          </button>
+          {moreOpen && (
+            <div
+              className="dd-bottom-nav__popover"
+              role="menu"
+              aria-label="추가 메뉴"
+              data-testid="mobile-more-popover"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className={`dd-bottom-nav__popover-item ${activeTab === "security" ? "is-active" : ""}`}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onNavigate("security");
+                }}
+              >
+                보안 센터
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`dd-bottom-nav__popover-item ${activeTab === "settings" ? "is-active" : ""}`}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onNavigate("settings");
+                }}
+              >
+                설정
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`dd-bottom-nav__popover-item ${activeTab === "notifications" ? "is-active" : ""}`}
+                onClick={() => {
+                  setMoreOpen(false);
+                  if (onOpenInbox) {
+                    onOpenInbox();
+                  } else {
+                    onNavigate("notifications");
+                  }
+                }}
+              >
+                <span>알림함</span>
+                {unreadNotificationCount > 0 && <span className="dd-nav-count">{unreadNotificationCount}</span>}
+              </button>
+            </div>
+          )}
+        </div>
+      </nav>
 
       {/* Quick Create Workspace Modal (F-806) */}
       {createOpen && (

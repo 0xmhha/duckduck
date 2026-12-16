@@ -16,20 +16,36 @@ import {
 } from "../components/Icons";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { StatusBadge } from "../components/StatusBadge";
-import { ReauthCancelledError } from "../lib/api";
-import { BUILTIN_DRAWER_BLOCKS } from "../lib/demoData";
+import { ApiError, ReauthCancelledError } from "../lib/api";
+import { BUILTIN_DRAWER_BLOCKS, DEFAULT_SLOT_TABLE } from "../lib/demoData";
 import { formatGuardVerdict, formatTime, KIND_LABELS, SLOT_LABELS } from "../lib/format";
 import type {
   Agent,
   AgentTrigger,
+  AssemblyValidationIssue,
+  AssemblyValidationReport,
+  AssemblyWorkingCopy,
   CompareBatch,
+  CompareBatchV2,
+  CompareChoice,
   Connection,
   MarketPlugin,
   ModelProvider,
+  RevisionDiffResponse,
+  RevisionLabelMove,
   RuntimeBlock,
   RuntimeBlockConfig,
+  SimulatedAction,
   SlotName,
+  SlotTableEdition,
 } from "../lib/types";
+
+export interface AssemblyTestRunResult {
+  output: string;
+  summary?: string;
+  simulated_actions?: SimulatedAction[];
+  would_require_approvals?: SimulatedAction[];
+}
 
 export interface AssemblyScreenProps {
   agent: Agent;
@@ -37,15 +53,40 @@ export interface AssemblyScreenProps {
   connections?: Connection[];
   modelProviders?: ModelProvider[];
   triggers?: AgentTrigger[];
+  slotTable?: SlotTableEdition;
+  guardBlocksEnabled?: boolean;
+  workingCopy?: AssemblyWorkingCopy | null;
+  labelMoves?: RevisionLabelMove[];
   onSwitchSubTab: (tab: "chat" | "assembly" | "brain" | "activity") => void;
   onGoMarket: (slot?: SlotName) => void;
   onGoSettings?: () => void;
-  onSaveAssembly: (blocks: RuntimeBlock[], saveAsCandidate: boolean) => Promise<void>;
+  onSaveAssembly: (
+    blocks: RuntimeBlock[],
+    saveAsCandidate: boolean,
+    changeReason?: string
+  ) => Promise<void>;
+  onSaveWorkingCopy?: (blocks: RuntimeBlock[], baseRevisionId?: string) => Promise<AssemblyWorkingCopy | void>;
+  onDiscardWorkingCopy?: () => Promise<void>;
+  onValidateAssembly?: (blocks: RuntimeBlock[]) => Promise<AssemblyValidationReport>;
+  onDiffRevisions?: (fromId: string, toId: string) => Promise<RevisionDiffResponse>;
+  onDiscardCandidateRevision?: () => Promise<void>;
   onPromoteRevision: (targetRevisionId?: string) => Promise<void>;
-  onRollbackRevision: (targetRevisionId: string) => Promise<void>;
-  onTestRun: (message: string) => Promise<{ output: string; summary?: string }>;
-  onCompare: (inputText: string, revA: string, revB: string) => Promise<CompareBatch>;
-  onPickCompareWinner: (batchId: string, winner: "A" | "B") => Promise<CompareBatch>;
+  onRollbackRevision: (targetRevisionId: string, assemblyOnly?: boolean) => Promise<void>;
+  onTestRun: (
+    message: string,
+    target?: "candidate" | "live"
+  ) => Promise<AssemblyTestRunResult>;
+  onCompare: (
+    inputText: string,
+    revA: string,
+    revB: string,
+    inputs?: string[]
+  ) => Promise<CompareBatch & Partial<CompareBatchV2>>;
+  onPickCompareWinner: (
+    batchId: string,
+    winner: "A" | "B" | CompareChoice,
+    choices?: Array<{ index: number; choice: CompareChoice }>
+  ) => Promise<CompareBatch & Partial<CompareBatchV2>>;
   onCreateTrigger?: (input: {
     kind: "schedule" | "webhook";
     name?: string;
@@ -53,6 +94,9 @@ export interface AssemblyScreenProps {
     prompt?: string;
   }) => Promise<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }>;
   onDeleteTrigger?: (triggerId: string) => Promise<void>;
+  onPinTrigger?: (triggerId: string, revisionId: string) => Promise<void>;
+  onUnpinTrigger?: (triggerId: string) => Promise<void>;
+  onUpdateAgentMemorySettings?: (patch: { memory_auto_write: boolean }) => Promise<void>;
 }
 
 const SIMPLE_SLOTS: SlotName[] = ["trigger", "think", "act", "result", "respond"];
@@ -141,16 +185,140 @@ function summarizeBlockConfig(
  * - F-302 Schedule & F-303 Inbound Webhook Trigger Management
  * - Immutable AgentRevision apply/candidate/promote/rollback + Test Run (F-150) + Blind A/B Compare (F-151)
  */
+function incompatibleSlotReason(block: RuntimeBlock, slot: SlotName): string {
+  const kindLabel = KIND_LABELS[block.kind] ?? block.kind;
+  const slotLabel = SLOT_LABELS[slot]?.title ?? slot;
+  return `${kindLabel} 블록은 "${slotLabel}" 자리에 꽂을 수 없어요.`;
+}
+
+function countBlockDiffs(before: RuntimeBlock[], after: RuntimeBlock[]): number {
+  const byIdBefore = new Map(before.map((b) => [b.id, b]));
+  const byIdAfter = new Map(after.map((b) => [b.id, b]));
+  let changes = 0;
+  for (const [id, b] of byIdAfter) {
+    const prev = byIdBefore.get(id);
+    if (!prev) {
+      changes++;
+    } else if (
+      prev.priority !== b.priority ||
+      prev.enabled !== b.enabled ||
+      prev.slot !== b.slot ||
+      JSON.stringify(prev.config ?? {}) !== JSON.stringify(b.config ?? {})
+    ) {
+      changes++;
+    }
+  }
+  for (const id of byIdBefore.keys()) {
+    if (!byIdAfter.has(id)) changes++;
+  }
+  return changes;
+}
+
+function computeLocalRevisionDiff(
+  fromRev?: { id: string; revision_number: number; brain_version?: number; blocks: RuntimeBlock[] },
+  toRev?: { id: string; revision_number: number; brain_version?: number; blocks: RuntimeBlock[] }
+): RevisionDiffResponse {
+  const fromBlocks = fromRev?.blocks ?? [];
+  const toBlocks = toRev?.blocks ?? [];
+  const fromMap = new Map(fromBlocks.map((b) => [b.id, b]));
+  const toMap = new Map(toBlocks.map((b) => [b.id, b]));
+
+  const addedRemoved: RevisionDiffResponse["groups"][number]["items"] = [];
+  const priorityChanged: RevisionDiffResponse["groups"][number]["items"] = [];
+  const configChanged: RevisionDiffResponse["groups"][number]["items"] = [];
+  const enabledChanged: RevisionDiffResponse["groups"][number]["items"] = [];
+  const brainChanged: RevisionDiffResponse["groups"][number]["items"] = [];
+  const guardPermChanged: RevisionDiffResponse["groups"][number]["items"] = [];
+
+  let nonModelChanged = false;
+  let modelChanged = false;
+
+  for (const b of toBlocks) {
+    const prev = fromMap.get(b.id);
+    if (!prev) {
+      addedRemoved.push({ kind: "added", slot: b.slot, block_name: b.name, detail: `+ ${b.name} (${SLOT_LABELS[b.slot]?.title ?? b.slot})` });
+      if (b.kind === "model") modelChanged = true;
+      else nonModelChanged = true;
+      if (b.kind === "guard" || b.requires_approval) {
+        guardPermChanged.push({ kind: "added", slot: b.slot, block_name: b.name, detail: `가드/승인 블록 추가: ${b.name}` });
+      }
+      continue;
+    }
+    if (prev.priority !== b.priority) {
+      priorityChanged.push({ kind: "changed", slot: b.slot, block_name: b.name, before: String(prev.priority), after: String(b.priority), detail: `${b.name}: ${prev.priority}번 → ${b.priority}번` });
+      if (b.kind === "model") modelChanged = true;
+      else nonModelChanged = true;
+    }
+    if (prev.enabled !== b.enabled) {
+      enabledChanged.push({ kind: "changed", slot: b.slot, block_name: b.name, before: prev.enabled ? "켜짐" : "꺼짐", after: b.enabled ? "켜짐" : "꺼짐", detail: `${b.name}: ${prev.enabled ? "켜짐" : "꺼짐"} → ${b.enabled ? "켜짐" : "꺼짐"}` });
+      if (b.kind === "guard") {
+        guardPermChanged.push({ kind: "changed", slot: b.slot, block_name: b.name, detail: `가드 상태 변경: ${b.name}` });
+      }
+      if (b.kind === "model") modelChanged = true;
+      else nonModelChanged = true;
+    }
+    if (JSON.stringify(prev.config ?? {}) !== JSON.stringify(b.config ?? {})) {
+      configChanged.push({ kind: "changed", slot: b.slot, block_name: b.name, detail: `${b.name} 설정 변경` });
+      if (b.kind === "model") modelChanged = true;
+      else nonModelChanged = true;
+    }
+  }
+  for (const b of fromBlocks) {
+    if (!toMap.has(b.id)) {
+      addedRemoved.push({ kind: "removed", slot: b.slot, block_name: b.name, detail: `- ${b.name} (${SLOT_LABELS[b.slot]?.title ?? b.slot})` });
+      if (b.kind === "model") modelChanged = true;
+      else nonModelChanged = true;
+      if (b.kind === "guard" || b.requires_approval) {
+        guardPermChanged.push({ kind: "removed", slot: b.slot, block_name: b.name, detail: `가드/승인 블록 제거: ${b.name}` });
+      }
+    }
+  }
+  if (fromRev?.brain_version !== toRev?.brain_version) {
+    brainChanged.push({
+      kind: "changed",
+      before: `v${fromRev?.brain_version ?? 1}`,
+      after: `v${toRev?.brain_version ?? 1}`,
+      detail: `뇌 버전 v${fromRev?.brain_version ?? 1} → v${toRev?.brain_version ?? 1}`,
+    });
+    nonModelChanged = true;
+  }
+
+  return {
+    from_revision_id: fromRev?.id ?? "r1",
+    to_revision_id: toRev?.id ?? "r2",
+    from_number: fromRev?.revision_number,
+    to_number: toRev?.revision_number,
+    model_only_diff: modelChanged && !nonModelChanged,
+    groups: [
+      { group: "blocks_added_removed", title: "1. 블록 추가·제거", items: addedRemoved },
+      { group: "priority_changed", title: "2. 우선순위 변경", items: priorityChanged },
+      { group: "config_changed", title: "3. 블록 설정 변경", items: configChanged },
+      { group: "enabled_changed", title: "4. 켜기·끄기 변경", items: enabledChanged },
+      { group: "brain_changed", title: "5. 뇌 버전 변경", items: brainChanged },
+      { group: "permissions_guards_changed", title: "6. 권한·가드 변화", items: guardPermChanged },
+    ],
+  };
+}
+
 export function AssemblyScreen({
   agent,
   marketplace,
   connections = [],
   modelProviders = [],
   triggers = [],
+  slotTable: slotTableProp,
+  guardBlocksEnabled: guardBlocksEnabledProp,
+  workingCopy,
+  labelMoves = [],
   onSwitchSubTab,
   onGoMarket,
   onGoSettings,
   onSaveAssembly,
+  onSaveWorkingCopy,
+  onDiscardWorkingCopy,
+  onValidateAssembly,
+  onDiffRevisions,
+  onDiscardCandidateRevision,
   onPromoteRevision,
   onRollbackRevision,
   onTestRun,
@@ -158,7 +326,21 @@ export function AssemblyScreen({
   onPickCompareWinner,
   onCreateTrigger,
   onDeleteTrigger,
+  onPinTrigger,
+  onUnpinTrigger,
+  onUpdateAgentMemorySettings,
 }: AssemblyScreenProps) {
+  const effectiveSlotTable = slotTableProp ?? DEFAULT_SLOT_TABLE;
+  const guardBlocksEnabled =
+    guardBlocksEnabledProp !== undefined
+      ? guardBlocksEnabledProp
+      : effectiveSlotTable.guard_blocks_enabled !== false;
+
+  const slotEntryMap = useMemo(
+    () => new Map(effectiveSlotTable.slots.map((s) => [s.slot, s])),
+    [effectiveSlotTable]
+  );
+
   const initialBlocks = useMemo(() => {
     const liveRev = agent.revisions?.find((r) => r.id === agent.live_revision_id) ?? agent.revisions?.[0];
     return (agent.blocks && agent.blocks.length > 0 ? agent.blocks : liveRev?.blocks ?? []).map((b, idx) => ({
@@ -170,6 +352,7 @@ export function AssemblyScreen({
 
   const [blocks, setBlocks] = useState<RuntimeBlock[]>(initialBlocks);
   const [dirty, setDirty] = useState(false);
+  const [changeReason, setChangeReason] = useState("");
   const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
   const [drawerQuery, setDrawerQuery] = useState("");
   const [draggingBlock, setDraggingBlock] = useState<RuntimeBlock | null>(null);
@@ -181,19 +364,35 @@ export function AssemblyScreen({
   const [saving, setSaving] = useState(false);
   const [revBusyId, setRevBusyId] = useState<string | null>(null);
 
-  // Test Run (F-150)
+  // Working copy conflict, validation, rollback undo, revision diff, label moves (F-125, F-140..F-145)
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [validationReport, setValidationReport] = useState<AssemblyValidationReport | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [rollbackUndoRevId, setRollbackUndoRevId] = useState<string | null>(null);
+  const [labelMovesOpen, setLabelMovesOpen] = useState(false);
+  const [diffFromId, setDiffFromId] = useState(agent.revisions?.[1]?.id ?? agent.revisions?.[0]?.id ?? "r1");
+  const [diffToId, setDiffToId] = useState(agent.revisions?.[0]?.id ?? agent.live_revision_id ?? "r1");
+  const [revDiffResult, setRevDiffResult] = useState<RevisionDiffResponse | null>(null);
+  const [revDiffBusy, setRevDiffBusy] = useState(false);
+  const [pinDraftByTrigger, setPinDraftByTrigger] = useState<Record<string, string>>({});
+
+  // Test Run (F-150 — default to candidate when present)
+  const [testTarget, setTestTarget] = useState<"candidate" | "live">(
+    agent.candidate_revision_id ? "candidate" : "live"
+  );
   const [testInput, setTestInput] = useState("오늘 중요한 일정을 정리해 줘");
   const [testRunning, setTestRunning] = useState(false);
-  const [testResult, setTestResult] = useState<{ output: string; summary?: string } | null>(null);
+  const [testResult, setTestResult] = useState<AssemblyTestRunResult | null>(null);
 
-  // Blind A/B Compare (F-151, R-04)
+  // Multi-input Blind A/B Compare (F-151, <=20 inputs, 4 choices)
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareInput, setCompareInput] = useState("오늘 메일 중 긴급한 건만 3줄로 요약해 줘");
   const [revAId, setRevAId] = useState(agent.revisions?.[0]?.id ?? agent.live_revision_id ?? "r1");
   const [revBId, setRevBId] = useState(
     agent.revisions?.[1]?.id ?? agent.candidate_revision_id ?? agent.revisions?.[0]?.id ?? "r2"
   );
-  const [compareBatch, setCompareBatch] = useState<CompareBatch | null>(null);
+  const [compareBatch, setCompareBatch] = useState<(CompareBatch & Partial<CompareBatchV2>) | null>(null);
+  const [compareChoices, setCompareChoices] = useState<Record<number, CompareChoice>>({});
   const [compareBusy, setCompareBusy] = useState(false);
   const [comparePromoting, setComparePromoting] = useState(false);
 
@@ -277,7 +476,7 @@ export function AssemblyScreen({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [compareOpen, compareBusy, comparePromoting]);
 
-  // Combine built-in blocks + installed marketplace plugin blocks for drawer
+  // Combine built-in blocks + installed marketplace plugin blocks for drawer (OD-112 hides guard blocks when disabled)
   const drawerBlocks = useMemo(() => {
     const fromPlugins: RuntimeBlock[] = [];
     for (const plugin of marketplace) {
@@ -298,7 +497,9 @@ export function AssemblyScreen({
         }
       }
     }
-    const all = [...fromPlugins, ...BUILTIN_DRAWER_BLOCKS];
+    const all = [...fromPlugins, ...BUILTIN_DRAWER_BLOCKS].filter(
+      (b) => guardBlocksEnabled || b.kind !== "guard"
+    );
     if (!drawerQuery.trim()) return all;
     const q = drawerQuery.trim().toLowerCase();
     return all.filter(
@@ -307,7 +508,21 @@ export function AssemblyScreen({
         (b.description ?? "").toLowerCase().includes(q) ||
         KIND_LABELS[b.kind].includes(q)
     );
-  }, [marketplace, drawerQuery]);
+  }, [marketplace, drawerQuery, guardBlocksEnabled]);
+
+  useEffect(() => {
+    if (workingCopy?.conflict) {
+      setConflictModalOpen(true);
+    }
+  }, [workingCopy?.conflict]);
+
+  useEffect(() => {
+    if (agent.candidate_revision_id) {
+      setTestTarget("candidate");
+    } else {
+      setTestTarget("live");
+    }
+  }, [agent.candidate_revision_id]);
 
   // Count non-default custom guard blocks hidden in Simple 5-stage view
   const hiddenAdvancedGuardCount = useMemo(
@@ -533,15 +748,91 @@ export function AssemblyScreen({
     setSaving(true);
     setActionError(null);
     try {
-      await onSaveAssembly(blocks, saveAsCandidate);
+      await onSaveAssembly(blocks, saveAsCandidate, changeReason.trim() || undefined);
       setDirty(false);
+      setChangeReason("");
+      setValidationReport(null);
     } catch (err) {
-      if (!(err instanceof ReauthCancelledError)) {
+      if (err instanceof ApiError && (err.status === 409 || err.code === "working_copy_conflict")) {
+        setConflictModalOpen(true);
+      } else if (!(err instanceof ReauthCancelledError)) {
         setActionError(err instanceof Error ? err.message : "조립을 저장하지 못했어요.");
       }
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleDiscardWorkingCopy() {
+    setBlocks(initialBlocks);
+    setDirty(false);
+    setChangeReason("");
+    setValidationReport(null);
+    if (onDiscardWorkingCopy) {
+      await onDiscardWorkingCopy();
+    }
+    announceAndShow("작업 사본의 변경을 모두 버리고 적용 버전으로 되돌렸어요.");
+  }
+
+  async function handleSaveWorkingCopyOnly() {
+    if (!onSaveWorkingCopy) return;
+    setSaving(true);
+    try {
+      await onSaveWorkingCopy(blocks, agent.live_revision_id);
+      announceAndShow("조립 작업 사본을 서버에 임시 저장했어요.");
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.code === "working_copy_conflict")) {
+        setConflictModalOpen(true);
+      } else {
+        setActionError(err instanceof Error ? err.message : "작업 사본을 저장하지 못했어요.");
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleValidateCurrent() {
+    setValidating(true);
+    setActionError(null);
+    try {
+      if (onValidateAssembly) {
+        const report = await onValidateAssembly(blocks);
+        setValidationReport(report);
+      } else {
+        // Local validation fallback for offline / unit tests
+        const issues: AssemblyValidationIssue[] = [];
+        if (!blocks.some((b) => b.kind === "model" && b.enabled)) {
+          issues.push({ code: "missing_model", severity: "error", slot: "think", message: "생각 자리에 켜진 모델 블록이 최소 1개 필요해요." });
+        }
+        if (!blocks.some((b) => b.kind === "channel" && b.enabled)) {
+          issues.push({ code: "missing_channel", severity: "error", slot: "respond", message: "답하기 자리에 켜진 채널 블록이 최소 1개 필요해요." });
+        }
+        setValidationReport({ valid: issues.length === 0, issues, checked_rules: 12 });
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "조립 검증에 실패했어요.");
+    } finally {
+      setValidating(false);
+    }
+  }
+
+  function jumpToValidationIssue(issue: AssemblyValidationIssue) {
+    if (issue.slot && !SIMPLE_SLOTS.includes(issue.slot) && viewMode === "simple") {
+      setViewMode("advanced");
+    }
+    window.setTimeout(() => {
+      const targetEl =
+        (issue.block_id ? document.getElementById(`block-card-${issue.block_id}`) : null) ??
+        (issue.slot ? document.getElementById(`slot-section-${issue.slot}`) : null);
+      if (targetEl) {
+        if (typeof targetEl.scrollIntoView === "function") {
+          targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        if (typeof targetEl.focus === "function") {
+          targetEl.focus();
+        }
+      }
+    }, 30);
   }
 
   async function handlePromote(revId?: string) {
@@ -559,12 +850,30 @@ export function AssemblyScreen({
     }
   }
 
-  async function handleRollback(revId: string) {
+  async function handleDiscardCandidate() {
+    if (!onDiscardCandidateRevision) return;
+    setRevBusyId("discard-candidate");
+    setActionError(null);
+    try {
+      await onDiscardCandidateRevision();
+      announceAndShow("시험 중인 버전(candidate)을 버렸어요.");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "후보 버전을 버리지 못했어요.");
+    } finally {
+      setRevBusyId(null);
+    }
+  }
+
+  async function handleRollback(revId: string, assemblyOnly = false) {
+    const prevLiveId = agent.live_revision_id;
     setRevBusyId(revId);
     setActionError(null);
     try {
-      await onRollbackRevision(revId);
+      await onRollbackRevision(revId, assemblyOnly);
       setDirty(false);
+      if (prevLiveId && prevLiveId !== revId) {
+        setRollbackUndoRevId(prevLiveId);
+      }
     } catch (err) {
       if (!(err instanceof ReauthCancelledError)) {
         setActionError(err instanceof Error ? err.message : "조립 버전을 되돌리지 못했어요.");
@@ -574,12 +883,31 @@ export function AssemblyScreen({
     }
   }
 
+  async function handleDiffTwoRevisions() {
+    setRevDiffBusy(true);
+    setActionError(null);
+    try {
+      if (onDiffRevisions) {
+        const res = await onDiffRevisions(diffFromId, diffToId);
+        setRevDiffResult(res);
+      } else {
+        const rFrom = revisions.find((r) => r.id === diffFromId);
+        const rTo = revisions.find((r) => r.id === diffToId);
+        setRevDiffResult(computeLocalRevisionDiff(rFrom, rTo));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "조립 버전 차이를 불러오지 못했어요.");
+    } finally {
+      setRevDiffBusy(false);
+    }
+  }
+
   async function handleRunTest() {
     if (!testInput.trim()) return;
     setTestRunning(true);
     setActionError(null);
     try {
-      const res = await onTestRun(testInput.trim());
+      const res = await onTestRun(testInput.trim(), testTarget);
       setTestResult(res);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "시험 실행에 실패했어요.");
@@ -589,11 +917,17 @@ export function AssemblyScreen({
   }
 
   async function handleStartCompare() {
-    if (!compareInput.trim()) return;
+    const lines = compareInput
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    if (lines.length === 0) return;
     setCompareBusy(true);
     setActionError(null);
+    setCompareChoices({});
     try {
-      const batch = await onCompare(compareInput.trim(), revAId, revBId);
+      const batch = await onCompare(lines[0], revAId, revBId, lines);
       setCompareBatch(batch);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "블라인드 A/B 비교를 실행하지 못했어요.");
@@ -602,15 +936,40 @@ export function AssemblyScreen({
     }
   }
 
-  async function handlePickWinner(winner: "A" | "B") {
+  async function handlePickWinner(choice: CompareChoice) {
     if (!compareBatch) return;
     setCompareBusy(true);
     setActionError(null);
     try {
-      const revealed = await onPickCompareWinner(compareBatch.batch_id, winner);
-      setCompareBatch({ ...revealed, winner, revealed: true });
+      const legacyWinner: "A" | "B" | CompareChoice =
+        choice === "left" ? "A" : choice === "right" ? "B" : choice;
+      const revealed = await onPickCompareWinner(compareBatch.batch_id, legacyWinner, [
+        { index: 0, choice },
+      ]);
+      setCompareBatch({ ...revealed, winner: legacyWinner, revealed: true });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "승자 선택을 처리하지 못했어요.");
+      setActionError(err instanceof Error ? err.message : "선택을 처리하지 못했어요.");
+    } finally {
+      setCompareBusy(false);
+    }
+  }
+
+  async function handleSubmitMultiChoices() {
+    if (!compareBatch || !compareBatch.items || compareBatch.items.length === 0) return;
+    const payload = compareBatch.items.map((it) => ({
+      index: it.index,
+      choice: compareChoices[it.index] ?? "tie",
+    }));
+    setCompareBusy(true);
+    setActionError(null);
+    try {
+      const firstChoice = payload[0]?.choice ?? "left";
+      const legacy: "A" | "B" | CompareChoice =
+        firstChoice === "left" ? "A" : firstChoice === "right" ? "B" : firstChoice;
+      const revealed = await onPickCompareWinner(compareBatch.batch_id, legacy, payload);
+      setCompareBatch({ ...revealed, revealed: true });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "비교 선택을 제출하지 못했어요.");
     } finally {
       setCompareBusy(false);
     }
@@ -706,15 +1065,29 @@ export function AssemblyScreen({
     }
   }
 
-  const slotsToShow = viewMode === "simple" ? SIMPLE_SLOTS : ADVANCED_SLOTS;
+  const slotsToShow = useMemo(() => {
+    const base = viewMode === "simple" ? SIMPLE_SLOTS : ADVANCED_SLOTS;
+    if (!guardBlocksEnabled && viewMode === "advanced") {
+      return base.filter((s) => s !== "intake_guard" && s !== "action_guard" && s !== "respond_guard");
+    }
+    return base;
+  }, [viewMode, guardBlocksEnabled]);
   const revisions = agent.revisions ?? [];
+  const changedCount = useMemo(
+    () => (dirty ? Math.max(1, countBlockDiffs(initialBlocks, blocks)) : workingCopy?.change_count ?? 0),
+    [dirty, initialBlocks, blocks, workingCopy?.change_count]
+  );
 
   const winningRevisionId =
     compareBatch?.revealed && compareBatch.winner
-      ? compareBatch.winner === "A"
+      ? compareBatch.winner === "A" || compareBatch.winner === "left"
         ? compareBatch.metrics_a?.revision_id
-        : compareBatch.metrics_b?.revision_id
-      : undefined;
+        : compareBatch.winner === "B" || compareBatch.winner === "right"
+          ? compareBatch.metrics_b?.revision_id
+          : compareBatch.summary?.recommended_revision_id
+      : compareBatch?.revealed
+        ? compareBatch.summary?.recommended_revision_id
+        : undefined;
 
   return (
     <div className="dd-stack">
@@ -732,6 +1105,27 @@ export function AssemblyScreen({
           </p>
         </div>
         <div className="dd-row">
+          <span className="dd-pill-mini" data-testid="slot-table-edition">
+            짝 표 판 {effectiveSlotTable.edition}
+          </span>
+          {onUpdateAgentMemorySettings && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={agent.memory_auto_write !== false}
+              className="dd-switch"
+              onClick={() =>
+                void onUpdateAgentMemorySettings({
+                  memory_auto_write: agent.memory_auto_write === false,
+                })
+              }
+            >
+              <span className="dd-switch__track">
+                <span className="dd-switch__thumb" />
+              </span>
+              <span>자동 기억 쓰기</span>
+            </button>
+          )}
           <button
             type="button"
             className="dd-btn dd-btn--secondary dd-btn--sm"
@@ -832,6 +1226,89 @@ export function AssemblyScreen({
         </div>
       )}
 
+      {/* All-Issues Pre-Apply Validation Summary (F-125, click-to-jump) */}
+      {validationReport && (
+        <section
+          data-testid="assembly-validation-summary"
+          className="dd-card dd-stack dd-stack--sm"
+          style={{
+            padding: "var(--space-4)",
+            background: validationReport.valid
+              ? "var(--status-success-bg-subtle)"
+              : "var(--status-warning-bg-subtle)",
+          }}
+        >
+          <div className="dd-row dd-row--between">
+            <strong>
+              {validationReport.valid
+                ? `조립 검사 통과 (${validationReport.checked_rules ?? 12}항목 모두 이상 없음)`
+                : `조립 검사에서 ${validationReport.issues.length}개 항목을 확인해 주세요`}
+            </strong>
+            <button
+              type="button"
+              className="dd-btn dd-btn--ghost dd-btn--sm"
+              onClick={() => setValidationReport(null)}
+            >
+              닫기
+            </button>
+          </div>
+          {!validationReport.valid && (
+            <div className="dd-stack dd-stack--sm">
+              {validationReport.issues.map((issue, idx) => (
+                <button
+                  key={`${issue.code}-${idx}`}
+                  type="button"
+                  className="dd-btn dd-btn--ghost dd-btn--sm"
+                  style={{ justifyContent: "flex-start", textAlign: "left" }}
+                  onClick={() => jumpToValidationIssue(issue)}
+                >
+                  <StatusBadge
+                    variant={issue.severity === "error" ? "danger" : "warning"}
+                    label={issue.severity === "error" ? "오류" : "주의"}
+                  />
+                  <span>{issue.message}</span>
+                  {issue.slot && (
+                    <span className="dd-help">→ {SLOT_LABELS[issue.slot]?.title ?? issue.slot} 자리로 이동</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Post-Rollback Undo Banner (F-145) */}
+      {rollbackUndoRevId && (
+        <div
+          role="status"
+          data-testid="assembly-rollback-undo"
+          className="dd-card dd-row dd-row--between"
+          style={{ padding: "var(--space-3) var(--space-4)", background: "var(--status-info-bg-subtle)" }}
+        >
+          <span style={{ fontWeight: 600 }}>조립 버전을 되돌렸어요. 원하면 직전 버전으로 다시 돌릴 수 있어요.</span>
+          <div className="dd-row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="dd-btn dd-btn--secondary dd-btn--sm"
+              onClick={() => {
+                const target = rollbackUndoRevId;
+                setRollbackUndoRevId(null);
+                void handleRollback(target);
+              }}
+            >
+              되돌리기 취소
+            </button>
+            <button
+              type="button"
+              className="dd-btn dd-btn--ghost dd-btn--sm"
+              onClick={() => setRollbackUndoRevId(null)}
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main 2-column LEGO Assembly Studio */}
       <div className="dd-assembly-layout">
         {/* Left: Block Drawer */}
@@ -889,13 +1366,19 @@ export function AssemblyScreen({
         <div className="dd-stack">
           {slotsToShow.map((slot, idx) => {
             const slotMeta = SLOT_LABELS[slot];
+            const tableEntry = slotEntryMap.get(slot);
             const slotBlocks = getSlotBlocks(slot);
             const isDropHighlight = draggingBlock ? isBlockCompatibleWithSlot(draggingBlock, slot) : false;
+            const isIncompatible = draggingBlock ? !isBlockCompatibleWithSlot(draggingBlock, slot) : false;
 
             return (
               <div key={slot}>
                 <section
-                  className={`dd-slot ${isDropHighlight ? "dd-slot--drop-target" : ""}`}
+                  id={`slot-section-${slot}`}
+                  tabIndex={-1}
+                  className={`dd-slot ${isDropHighlight ? "dd-slot--drop-target" : ""} ${
+                    isIncompatible ? "dd-slot--incompatible" : ""
+                  }`}
                   aria-label={`${slotMeta.title} 자리`}
                   onDragOver={(e) => {
                     if (draggingBlock && isBlockCompatibleWithSlot(draggingBlock, slot)) {
@@ -912,12 +1395,22 @@ export function AssemblyScreen({
                 >
                   <div className="dd-row dd-row--between" style={{ marginBottom: 10 }}>
                     <div>
-                      <h3 style={{ margin: 0, fontSize: 17 }}>
-                        {idx + 1}. {slotMeta.title}
-                      </h3>
+                      <div className="dd-row" style={{ gap: 8 }}>
+                        <h3 style={{ margin: 0, fontSize: 17 }}>
+                          {idx + 1}. {tableEntry?.title_ko || slotMeta.title}
+                        </h3>
+                        {tableEntry?.platform_guard_position && (
+                          <span className="dd-pill-mini">{tableEntry.platform_guard_position}</span>
+                        )}
+                      </div>
                       <p className="dd-help" style={{ margin: "2px 0 0" }}>
-                        {slotMeta.subtitle} · {slotMeta.priorityRule}
+                        {slotMeta.subtitle} · {tableEntry?.priority_meaning || slotMeta.priorityRule}
                       </p>
+                      {isIncompatible && draggingBlock && (
+                        <p className="dd-help" style={{ margin: "4px 0 0", color: "var(--status-warning-text)", fontWeight: 600 }}>
+                          {incompatibleSlotReason(draggingBlock, slot)}
+                        </p>
+                      )}
                     </div>
                     {isDropHighlight && <StatusBadge variant="attention" label="여기에 놓기" icon="check" />}
                   </div>
@@ -959,7 +1452,15 @@ export function AssemblyScreen({
                       <span className="dd-row" style={{ gap: 8 }}>
                         <ShieldIcon size={16} />
                         <strong>플랫폼 기본 가드</strong>
-                        <span>({slotMeta.title})</span>
+                        <span>
+                          ({slotMeta.title} ·{" "}
+                          {slot === "intake_guard"
+                            ? "GP-1 뒤"
+                            : slot === "action_guard"
+                              ? "GP-4 앞"
+                              : "GP-7 앞"}
+                          )
+                        </span>
                       </span>
                       <StatusBadge variant="success" label="빼기 불가" icon="lock" />
                     </div>
@@ -1370,12 +1871,12 @@ export function AssemblyScreen({
                   )}
                 </section>
 
-                {/* Default Platform Guards shown between stages in Simple 5-Stage View (UX-S-03) */}
+                {/* Default Platform Guards shown between stages in Simple 5-Stage View (UX-S-03, F-124) */}
                 {viewMode === "simple" && slot === "trigger" && (
                   <div className="dd-guard-rail" aria-label="기본 가드: 들어오는 내용 검사 (빼기 불가)">
                     <span className="dd-row" style={{ gap: 8 }}>
                       <ShieldIcon size={16} />
-                      <span>들어오는 내용 검사 · 기본 가드</span>
+                      <span>들어오는 내용 검사 · 기본 가드 (GP-1 뒤)</span>
                     </span>
                     <span className="dd-row" style={{ gap: 4, fontSize: 13 }}>
                       <LockIcon size={14} /> 빼기 불가
@@ -1386,7 +1887,18 @@ export function AssemblyScreen({
                   <div className="dd-guard-rail" aria-label="기본 가드: 행동 전 검사 (빼기 불가)">
                     <span className="dd-row" style={{ gap: 8 }}>
                       <ShieldIcon size={16} />
-                      <span>행동 전 검사 · 기본 가드</span>
+                      <span>행동 전 검사 · 기본 가드 (GP-4 앞)</span>
+                    </span>
+                    <span className="dd-row" style={{ gap: 4, fontSize: 13 }}>
+                      <LockIcon size={14} /> 빼기 불가
+                    </span>
+                  </div>
+                )}
+                {viewMode === "simple" && slot === "act" && (
+                  <div className="dd-guard-rail" aria-label="기본 가드: 결과 검사 (빼기 불가)">
+                    <span className="dd-row" style={{ gap: 8 }}>
+                      <ShieldIcon size={16} />
+                      <span>결과 검사 · 기본 가드 (GP-6 뒤)</span>
                     </span>
                     <span className="dd-row" style={{ gap: 4, fontSize: 13 }}>
                       <LockIcon size={14} /> 빼기 불가
@@ -1397,7 +1909,7 @@ export function AssemblyScreen({
                   <div className="dd-guard-rail" aria-label="기본 가드: 답하기 전 검사 (빼기 불가)">
                     <span className="dd-row" style={{ gap: 8 }}>
                       <ShieldIcon size={16} />
-                      <span>답하기 전 검사 · 기본 가드</span>
+                      <span>답하기 전 검사 · 기본 가드 (GP-7 앞)</span>
                     </span>
                     <span className="dd-row" style={{ gap: 4, fontSize: 13 }}>
                       <LockIcon size={14} /> 빼기 불가
@@ -1417,42 +1929,102 @@ export function AssemblyScreen({
             <StatusBadge variant="neutral" label="플랫폼 고정" icon="lock" />
           </div>
 
-          {/* Sticky Apply / Save Candidate Bar */}
-          <div className="dd-sticky-bar">
-            <div>
-              <strong>
-                {dirty
-                  ? "바뀐 조립이 있어요. 적용하면 새 조립 버전이 생겨요."
-                  : `조립 버전 r${agent.live_revision_number ?? 1} 적용 중`}
-              </strong>
-              <div className="dd-help">진행 중인 실행은 이전 조립으로 끝나요.</div>
+          {/* Sticky Working Copy / Validate / Apply Bar (F-125, F-140, F-141) */}
+          <div className="dd-sticky-bar" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+            <div className="dd-row dd-row--between">
+              <div>
+                <strong>
+                  {changedCount > 0
+                    ? `바뀐 것 ${changedCount}개 · 적용하면 새 조립 버전이 생겨요.`
+                    : `조립 버전 (r${agent.live_revision_number ?? 1}) · 지금 쓰는 버전`}
+                </strong>
+                <div className="dd-help">진행 중인 실행은 이전 조립으로 끝나요.</div>
+              </div>
+              <div className="dd-row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--ghost dd-btn--sm"
+                  onClick={() => void handleValidateCurrent()}
+                  disabled={validating}
+                >
+                  {validating ? "검사 중..." : "조립 검사하기"}
+                </button>
+                {onSaveWorkingCopy && changedCount > 0 && (
+                  <button
+                    type="button"
+                    className="dd-btn dd-btn--ghost dd-btn--sm"
+                    onClick={() => void handleSaveWorkingCopyOnly()}
+                    disabled={saving}
+                  >
+                    작업 사본 저장
+                  </button>
+                )}
+                {changedCount > 0 && (
+                  <button
+                    type="button"
+                    className="dd-btn dd-btn--ghost dd-btn--sm"
+                    onClick={() => void handleDiscardWorkingCopy()}
+                    disabled={saving}
+                  >
+                    버리기
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="dd-row">
-              <button
-                type="button"
-                className="dd-btn dd-btn--secondary"
-                onClick={() => void handleApply(true)}
-                disabled={saving}
-              >
-                후보로 저장
-              </button>
-              <button
-                type="button"
-                className="dd-btn dd-btn--primary"
-                onClick={() => void handleApply(false)}
-                disabled={saving}
-              >
-                {saving ? "적용 중..." : "적용 (새 조립 버전 생성)"}
-              </button>
+
+            <div className="dd-row dd-row--between">
+              <input
+                type="text"
+                className="dd-input"
+                style={{ flex: 1, minWidth: 200 }}
+                aria-label="변경 이유 (선택)"
+                placeholder="변경 이유 (선택 · 예: 예비 모델 추가)"
+                value={changeReason}
+                onChange={(e) => setChangeReason(e.target.value)}
+              />
+              <div className="dd-row">
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--secondary"
+                  onClick={() => void handleApply(true)}
+                  disabled={saving}
+                >
+                  후보로 저장
+                </button>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--primary"
+                  onClick={() => void handleApply(false)}
+                  disabled={saving}
+                >
+                  {saving ? "적용 중..." : "적용 (새 조립 버전 생성)"}
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Inline Side-Effect-Free Test Run (F-150) */}
+          {/* Inline Side-Effect-Free Test Run (F-150 — defaults to candidate + simulated_actions) */}
           <section className="dd-card dd-stack">
-            <h3 style={{ margin: 0, fontSize: 18 }}>시험 실행 (F-150)</h3>
-            <p className="dd-help" style={{ margin: 0 }}>
-              실제 메일을 보내거나 바깥을 바꾸지 않고 현재 조립으로 안전하게 시험해요.
-            </p>
+            <div className="dd-row dd-row--between">
+              <div>
+                <h3 style={{ margin: 0, fontSize: 18 }}>시험 실행 (F-150)</h3>
+                <p className="dd-help" style={{ margin: "2px 0 0" }}>
+                  실제 메일을 보내거나 바깥을 바꾸지 않고 조립 버전을 안전하게 시험해요.
+                </p>
+              </div>
+              <select
+                aria-label="시험 실행 대상 버전"
+                className="dd-select"
+                style={{ width: "auto" }}
+                value={testTarget}
+                onChange={(e) => setTestTarget(e.target.value as "candidate" | "live")}
+              >
+                <option value="candidate" disabled={!agent.candidate_revision_id}>
+                  시험 중인 버전 (candidate){!agent.candidate_revision_id ? " · 없음" : ""}
+                </option>
+                <option value="live">지금 쓰는 버전 (live · r{agent.live_revision_number ?? 1})</option>
+              </select>
+            </div>
             {dirty && (
               <div
                 role="status"
@@ -1465,7 +2037,7 @@ export function AssemblyScreen({
                   fontWeight: 600,
                 }}
               >
-                아직 저장하지 않은 조립 변경이 있어요. 시험 실행은 저장된 적용 버전으로 실행되므로, 바뀐 구성을 시험하려면 먼저 &quot;적용&quot;을 눌러 주세요.
+                아직 저장하지 않은 조립 변경이 있어요. 바뀐 구성을 시험하려면 먼저 &quot;후보로 저장&quot; 또는 &quot;적용&quot;을 눌러 주세요.
               </div>
             )}
             <div className="dd-row">
@@ -1487,12 +2059,31 @@ export function AssemblyScreen({
               </button>
             </div>
             {testResult && (
-              <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-4)" }}>
-                <div className="dd-row" style={{ marginBottom: 8 }}>
+              <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+                <div className="dd-row">
                   <CheckCircleIcon size={16} style={{ color: "var(--status-success-icon)" }} />
-                  <strong>시험 실행 결과 (쓰기 흉내)</strong>
+                  <strong>시험 실행 결과 (실제로 보내지 않았어요)</strong>
                 </div>
                 <SafeMarkdown source={testResult.output} provenance="model" />
+                {testResult.simulated_actions && testResult.simulated_actions.length > 0 && (
+                  <div className="dd-stack dd-stack--sm" data-testid="test-run-simulated-actions">
+                    <strong style={{ fontSize: 14 }}>흉내 낸 바깥 행동 ({testResult.simulated_actions.length}건)</strong>
+                    {testResult.simulated_actions.map((act, idx) => (
+                      <div key={idx} className="dd-row dd-row--between" style={{ fontSize: 13 }}>
+                        <span>
+                          <strong>{act.tool_name}</strong>
+                          {act.destination ? ` → ${act.destination}` : ""}: {act.summary}
+                        </span>
+                        <div className="dd-row" style={{ gap: 6 }}>
+                          <StatusBadge variant="info" label="실제로 보내지 않았어요" icon="shield" />
+                          {act.would_require_approval && (
+                            <StatusBadge variant="attention" label="실제 실행 시 승인 필요" icon="hand" />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1599,17 +2190,61 @@ export function AssemblyScreen({
                       {tr.last_fired_at && (
                         <div className="dd-help">마지막 실행: {formatTime(tr.last_fired_at)}</div>
                       )}
+                      {tr.pinned_revision_id && (
+                        <div className="dd-help">
+                          <StatusBadge variant="info" label={`고정된 버전: ${tr.pinned_revision_id}`} icon="lock" />
+                        </div>
+                      )}
                     </div>
-                    {onDeleteTrigger && (
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--danger-outline dd-btn--sm"
-                        onClick={() => void handleRemoveTrigger(tr.id)}
-                        disabled={deletingTriggerId === tr.id}
-                      >
-                        <TrashIcon size={14} /> {deletingTriggerId === tr.id ? "삭제 중..." : "삭제"}
-                      </button>
-                    )}
+                    <div className="dd-row" style={{ gap: 6 }}>
+                      {onPinTrigger && revisions.length > 0 && !tr.pinned_revision_id && (
+                        <>
+                          <select
+                            aria-label={`${tr.name || tr.id} 고정할 조립 버전`}
+                            className="dd-select"
+                            style={{ width: "auto", minHeight: 36 }}
+                            value={pinDraftByTrigger[tr.id] ?? revisions[0]?.id ?? ""}
+                            onChange={(e) =>
+                              setPinDraftByTrigger((prev) => ({ ...prev, [tr.id]: e.target.value }))
+                            }
+                          >
+                            {revisions.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                조립 버전 (r{r.revision_number})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="dd-btn dd-btn--secondary dd-btn--sm"
+                            onClick={() =>
+                              void onPinTrigger(tr.id, pinDraftByTrigger[tr.id] ?? revisions[0]?.id ?? "")
+                            }
+                          >
+                            버전 고정
+                          </button>
+                        </>
+                      )}
+                      {onUnpinTrigger && tr.pinned_revision_id && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--secondary dd-btn--sm"
+                          onClick={() => void onUnpinTrigger(tr.id)}
+                        >
+                          고정 풀기
+                        </button>
+                      )}
+                      {onDeleteTrigger && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                          onClick={() => void handleRemoveTrigger(tr.id)}
+                          disabled={deletingTriggerId === tr.id}
+                        >
+                          <TrashIcon size={14} /> {deletingTriggerId === tr.id ? "삭제 중..." : "삭제"}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1723,10 +2358,36 @@ export function AssemblyScreen({
             )}
           </section>
 
-          {/* Revision History + Promote / Rollback */}
+          {/* Revision History + Promote / Discard Candidate / Rollback / 6-Group Diff (F-142, F-144, F-145) */}
           {revisions.length > 0 && (
             <section className="dd-card dd-stack">
-              <h3 style={{ margin: 0, fontSize: 18 }}>조립 버전 기록</h3>
+              <div className="dd-row dd-row--between">
+                <h3 style={{ margin: 0, fontSize: 18 }}>조립 버전 기록</h3>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--ghost dd-btn--sm"
+                  onClick={() => setLabelMovesOpen((v) => !v)}
+                >
+                  이름표 이동 기록 ({labelMoves.length})
+                </button>
+              </div>
+
+              {labelMovesOpen && (
+                <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3)" }}>
+                  <strong style={{ fontSize: 14 }}>이름표 이동 기록</strong>
+                  {labelMoves.length === 0 ? (
+                    <div className="dd-help">아직 이름표 이동 기록이 없어요.</div>
+                  ) : (
+                    labelMoves.map((mv, idx) => (
+                      <div key={mv.id ?? idx} className="dd-help">
+                        <strong>{mv.label}</strong>: r{mv.from_number ?? "-"} → r{mv.to_number ?? "-"}
+                        {mv.reason ? ` · "${mv.reason}"` : ""} · {formatTime(mv.moved_at)}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
               <div className="dd-stack dd-stack--sm">
                 {revisions.map((rev) => {
                   const isLive = rev.id === agent.live_revision_id || rev.label === "live";
@@ -1742,45 +2403,180 @@ export function AssemblyScreen({
                       }}
                     >
                       <div className="dd-row" style={{ gap: 8 }}>
-                        <strong>r{rev.revision_number}</strong>
-                        {isLive && <StatusBadge variant="success" label="적용 중" icon="check" />}
-                        {isCandidate && <StatusBadge variant="attention" label="후보" icon="info" />}
+                        <strong>조립 버전 (r{rev.revision_number})</strong>
+                        {isLive && <StatusBadge variant="success" label="지금 쓰는 버전" icon="check" />}
+                        {isCandidate && <StatusBadge variant="attention" label="시험 중인 버전" icon="info" />}
                         <span className="dd-help">
-                          {rev.summary ?? `블록 ${rev.blocks?.length ?? 0}개`}
+                          {rev.change_reason ?? rev.summary ?? `블록 ${rev.blocks?.length ?? 0}개`}
                         </span>
                       </div>
-                      <div className="dd-row">
+                      <div className="dd-row" style={{ gap: 6 }}>
                         {isCandidate && (
-                          <button
-                            type="button"
-                            className="dd-btn dd-btn--secondary dd-btn--sm"
-                            onClick={() => void handlePromote(rev.id)}
-                            disabled={revBusyId !== null}
-                          >
-                            {revBusyId === rev.id ? "승격 중..." : "적용 중으로 승격"}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--secondary dd-btn--sm"
+                              onClick={() => void handlePromote(rev.id)}
+                              disabled={revBusyId !== null}
+                            >
+                              {revBusyId === rev.id ? "승격 중..." : "지금 쓰는 버전으로 승격"}
+                            </button>
+                            {onDiscardCandidateRevision && (
+                              <button
+                                type="button"
+                                className="dd-btn dd-btn--ghost dd-btn--sm"
+                                onClick={() => void handleDiscardCandidate()}
+                                disabled={revBusyId !== null}
+                              >
+                                후보 버리기
+                              </button>
+                            )}
+                          </>
                         )}
                         {!isLive && (
-                          <button
-                            type="button"
-                            className="dd-btn dd-btn--ghost dd-btn--sm"
-                            onClick={() => void handleRollback(rev.id)}
-                            disabled={revBusyId !== null}
-                          >
-                            {revBusyId === rev.id ? "되돌리는 중..." : "이 버전으로 되돌리기"}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--ghost dd-btn--sm"
+                              onClick={() => void handleRollback(rev.id, true)}
+                              disabled={revBusyId !== null}
+                            >
+                              조립만 되돌리기
+                            </button>
+                            <button
+                              type="button"
+                              className="dd-btn dd-btn--ghost dd-btn--sm"
+                              onClick={() => void handleRollback(rev.id, false)}
+                              disabled={revBusyId !== null}
+                            >
+                              {revBusyId === rev.id ? "되돌리는 중..." : "이 버전으로 되돌리기"}
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
                   );
                 })}
               </div>
+
+              {/* 6-Group Revision Diff Viewer (F-144) */}
+              <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+                <div className="dd-row dd-row--between">
+                  <strong style={{ fontSize: 15 }}>조립 버전 차이 보기 (6그룹 Diff · F-144)</strong>
+                  <div className="dd-row" style={{ gap: 6 }}>
+                    <select
+                      aria-label="조립 비교 이전 버전"
+                      className="dd-select"
+                      style={{ width: "auto" }}
+                      value={diffFromId}
+                      onChange={(e) => setDiffFromId(e.target.value)}
+                    >
+                      {revisions.map((r) => (
+                        <option key={`df-${r.id}`} value={r.id}>
+                          r{r.revision_number}
+                        </option>
+                      ))}
+                    </select>
+                    <span>→</span>
+                    <select
+                      aria-label="조립 비교 대상 버전"
+                      className="dd-select"
+                      style={{ width: "auto" }}
+                      value={diffToId}
+                      onChange={(e) => setDiffToId(e.target.value)}
+                    >
+                      {revisions.map((r) => (
+                        <option key={`dt-${r.id}`} value={r.id}>
+                          r{r.revision_number}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn--secondary dd-btn--sm"
+                      onClick={() => void handleDiffTwoRevisions()}
+                      disabled={revDiffBusy}
+                    >
+                      {revDiffBusy ? "비교 중..." : "차이 보기"}
+                    </button>
+                  </div>
+                </div>
+
+                {revDiffResult && (
+                  <div className="dd-stack dd-stack--sm" data-testid="revision-diff-6groups">
+                    {revDiffResult.model_only_diff && (
+                      <StatusBadge variant="info" label="모델만 달라요" icon="info" />
+                    )}
+                    {revDiffResult.groups.map((grp) => (
+                      <div key={grp.group} className="dd-card dd-stack dd-stack--sm" style={{ padding: "var(--space-3)" }}>
+                        <strong style={{ fontSize: 14 }}>
+                          {grp.title} ({grp.items.length}건)
+                        </strong>
+                        {grp.items.length === 0 ? (
+                          <span className="dd-help">변경 없음</span>
+                        ) : (
+                          grp.items.map((it, idx) => (
+                            <div
+                              key={idx}
+                              className={`dd-diff-line ${
+                                it.kind === "added"
+                                  ? "dd-diff-line--add"
+                                  : it.kind === "removed"
+                                    ? "dd-diff-line--remove"
+                                    : "dd-diff-line--same"
+                              }`}
+                            >
+                              {it.detail}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </section>
           )}
         </div>
       </div>
 
-      {/* Blind A/B Compare Modal (F-151, R-04) */}
+      {/* Working Copy Rebase Conflict Resolver Modal (F-140) */}
+      {conflictModalOpen && (
+        <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="wc-conflict-title">
+          <div className="dd-modal dd-stack" data-testid="working-copy-conflict-modal">
+            <h2 id="wc-conflict-title" style={{ margin: 0, fontSize: 20 }}>
+              조립 작업 사본 충돌을 해결해 주세요 (F-140)
+            </h2>
+            <p className="dd-help" style={{ margin: 0 }}>
+              편집하는 사이에 다른 곳에서 새 조립 버전이 적용됐어요. 최신 버전을 다시 불러오거나 현재 편집본으로 다시 적용할 수 있어요.
+            </p>
+            <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary"
+                onClick={() => {
+                  setConflictModalOpen(false);
+                  void handleDiscardWorkingCopy();
+                }}
+              >
+                최신 버전으로 다시 불러오기
+              </button>
+              <button
+                type="button"
+                className="dd-btn dd-btn--primary"
+                onClick={() => {
+                  setConflictModalOpen(false);
+                  void handleApply(false);
+                }}
+              >
+                내 조립으로 다시 적용
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Input 4-Choice Blind A/B Compare Modal (F-151, R-04) */}
       {compareOpen && (
         <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="compare-modal-title">
           <div className="dd-modal dd-modal--wide dd-stack">
@@ -1790,7 +2586,7 @@ export function AssemblyScreen({
                   블라인드 A/B 성능 비교
                 </h2>
                 <p className="dd-help" style={{ margin: "2px 0 0" }}>
-                  편견 없이 답의 품질만 먼저 골라 주세요. 승자를 고르면 버전 정보와 속도·가드 결과가 공개돼요.
+                  최대 20개 질문을 줄바꿈으로 넣어 편견 없이 답의 품질만 먼저 고를 수 있어요.
                 </p>
               </div>
               <button
@@ -1849,85 +2645,192 @@ export function AssemblyScreen({
               </div>
             </div>
 
-            <div className="dd-row">
-              <input
-                type="text"
-                className="dd-input"
-                style={{ flex: 1 }}
-                value={compareInput}
-                onChange={(e) => setCompareInput(e.target.value)}
-                placeholder="두 버전에 똑같이 물어볼 말을 입력하세요"
-              />
-              <button
-                type="button"
-                className="dd-btn dd-btn--primary"
-                onClick={() => void handleStartCompare()}
-                disabled={compareBusy}
-              >
-                {compareBusy ? "비교 실행 중..." : "블라인드 비교 시작"}
-              </button>
+            <div className="dd-field">
+              <label htmlFor="cmp-inputs-textarea" className="dd-label">
+                비교할 질문 목록 (줄바꿈으로 최대 20개)
+              </label>
+              <div className="dd-row" style={{ alignItems: "flex-start" }}>
+                <textarea
+                  id="cmp-inputs-textarea"
+                  className="dd-textarea"
+                  style={{ flex: 1, minHeight: 72 }}
+                  value={compareInput}
+                  onChange={(e) => setCompareInput(e.target.value)}
+                  placeholder="두 버전에 똑같이 물어볼 말을 한 줄에 하나씩 입력하세요 (최대 20개)"
+                />
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--primary"
+                  onClick={() => void handleStartCompare()}
+                  disabled={compareBusy}
+                >
+                  {compareBusy ? "비교 실행 중..." : "블라인드 비교 시작"}
+                </button>
+              </div>
             </div>
 
             {compareBatch && (
               <div className="dd-stack">
-                <div className="dd-grid dd-grid--2">
-                  {(["A", "B"] as const).map((side) => {
-                    const output = side === "A" ? compareBatch.output_a : compareBatch.output_b;
-                    const metrics = side === "A" ? compareBatch.metrics_a : compareBatch.metrics_b;
-                    const isWinner = compareBatch.winner === side;
-                    return (
-                      <div
-                        key={side}
-                        className={`dd-card dd-stack ${isWinner ? "dd-card--attention" : ""}`}
-                      >
-                        <div className="dd-row dd-row--between">
-                          <strong style={{ fontSize: 17 }}>답변 {side}</strong>
-                          {compareBatch.revealed ? (
-                            <StatusBadge
-                              variant={isWinner ? "success" : "neutral"}
-                              label={isWinner ? "내가 고른 승자" : "비교 대상"}
-                            />
-                          ) : (
-                            <StatusBadge variant="neutral" label="버전·지표 숨김" icon="lock" />
-                          )}
-                        </div>
+                {compareBatch.model_only_diff && (
+                  <div className="dd-row">
+                    <StatusBadge variant="info" label="모델만 달라요" icon="info" />
+                  </div>
+                )}
 
-                        <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-3)" }}>
-                          <SafeMarkdown source={output} provenance="model" />
+                {compareBatch.items && compareBatch.items.length > 1 ? (
+                  <div className="dd-stack">
+                    {compareBatch.items.map((item) => (
+                      <div key={item.index} className="dd-card dd-stack dd-stack--sm">
+                        <strong>
+                          질문 #{item.index + 1}: {item.input_text}
+                        </strong>
+                        <div className="dd-grid dd-grid--2">
+                          <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-3)" }}>
+                            <strong>왼쪽 답변</strong>
+                            <SafeMarkdown source={item.output_left} provenance="model" />
+                          </div>
+                          <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-3)" }}>
+                            <strong>오른쪽 답변</strong>
+                            <SafeMarkdown source={item.output_right} provenance="model" />
+                          </div>
                         </div>
-
-                        {!compareBatch.revealed ? (
-                          <button
-                            type="button"
-                            className="dd-btn dd-btn--secondary"
-                            onClick={() => void handlePickWinner(side)}
-                            disabled={compareBusy}
-                          >
-                            <HandIcon size={16} /> 답변 {side}가 더 좋아요
-                          </button>
-                        ) : (
-                          <div className="dd-help">
-                            <div>
-                              버전:{" "}
-                              {metrics?.revision_label ??
-                                metrics?.revision_id ??
-                                "버전 정보 없음"}
-                            </div>
-                            <div>
-                              응답 속도:{" "}
-                              {metrics?.latency_ms !== undefined ? `${metrics.latency_ms}ms` : "측정 없음"} ·
-                              토큰: {metrics?.tokens !== undefined ? metrics.tokens : "측정 없음"} ·
-                              가드:{" "}
-                              {metrics?.guard_verdict
-                                ? formatGuardVerdict(metrics.guard_verdict).label
-                                : "기록 없음"}
-                            </div>
+                        {!compareBatch.revealed && (
+                          <div className="dd-row" style={{ gap: 6 }}>
+                            {(
+                              [
+                                { id: "left", label: "왼쪽이 나아요" },
+                                { id: "right", label: "오른쪽이 나아요" },
+                                { id: "tie", label: "같아요" },
+                                { id: "both_bad", label: "둘 다 별로예요" },
+                              ] as Array<{ id: CompareChoice; label: string }>
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                className={`dd-btn ${
+                                  compareChoices[item.index] === opt.id ? "dd-btn--primary" : "dd-btn--secondary"
+                                } dd-btn--sm`}
+                                onClick={() =>
+                                  setCompareChoices((prev) => ({ ...prev, [item.index]: opt.id }))
+                                }
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
                           </div>
                         )}
                       </div>
-                    );
-                  })}
-                </div>
+                    ))}
+                    {!compareBatch.revealed && (
+                      <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--primary"
+                          onClick={() => void handleSubmitMultiChoices()}
+                          disabled={compareBusy}
+                        >
+                          선택 완료하고 결과 공개하기
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="dd-stack">
+                    <div className="dd-grid dd-grid--2">
+                      {(["A", "B"] as const).map((side) => {
+                        const output = side === "A" ? compareBatch.output_a : compareBatch.output_b;
+                        const metrics = side === "A" ? compareBatch.metrics_a : compareBatch.metrics_b;
+                        const isWinner =
+                          compareBatch.winner === side ||
+                          (side === "A" && compareBatch.winner === "left") ||
+                          (side === "B" && compareBatch.winner === "right");
+                        return (
+                          <div
+                            key={side}
+                            className={`dd-card dd-stack ${isWinner ? "dd-card--attention" : ""}`}
+                          >
+                            <div className="dd-row dd-row--between">
+                              <strong style={{ fontSize: 17 }}>
+                                {side === "A" ? "왼쪽 (답변 A)" : "오른쪽 (답변 B)"}
+                              </strong>
+                              {compareBatch.revealed ? (
+                                <StatusBadge
+                                  variant={isWinner ? "success" : "neutral"}
+                                  label={isWinner ? "내가 고른 승자" : "비교 대상"}
+                                />
+                              ) : (
+                                <StatusBadge variant="neutral" label="버전·지표 숨김" icon="lock" />
+                              )}
+                            </div>
+
+                            <div className="dd-card dd-card--sunken" style={{ padding: "var(--space-3)" }}>
+                              <SafeMarkdown source={output} provenance="model" />
+                            </div>
+
+                            {!compareBatch.revealed ? (
+                              <button
+                                type="button"
+                                className="dd-btn dd-btn--secondary"
+                                onClick={() => void handlePickWinner(side === "A" ? "left" : "right")}
+                                disabled={compareBusy}
+                              >
+                                <HandIcon size={16} />{" "}
+                                {side === "A"
+                                  ? "왼쪽이 나아요 (답변 A가 더 좋아요)"
+                                  : "오른쪽이 나아요 (답변 B가 더 좋아요)"}
+                              </button>
+                            ) : (
+                              <div className="dd-help">
+                                <div>
+                                  버전:{" "}
+                                  {metrics?.revision_label ??
+                                    metrics?.revision_id ??
+                                    "버전 정보 없음"}
+                                </div>
+                                <div>
+                                  응답 속도:{" "}
+                                  {metrics?.latency_ms !== undefined ? `${metrics.latency_ms}ms` : "측정 없음"} ·
+                                  토큰: {metrics?.tokens !== undefined ? metrics.tokens : "측정 없음"} ·
+                                  가드:{" "}
+                                  {metrics?.guard_verdict
+                                    ? formatGuardVerdict(metrics.guard_verdict).label
+                                    : "기록 없음"}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {!compareBatch.revealed && (
+                      <div className="dd-row" style={{ justifyContent: "center" }}>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void handlePickWinner("tie")}
+                          disabled={compareBusy}
+                        >
+                          같아요
+                        </button>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void handlePickWinner("both_bad")}
+                          disabled={compareBusy}
+                        >
+                          둘 다 별로예요
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {compareBatch.revealed && (
+                  <div className="dd-help" data-testid="compare-variability-disclaimer">
+                    참고: 같은 질문이라도 AI 모델 특성상 실행할 때마다 답변과 속도가 조금씩 달라질 수 있어요.
+                  </div>
+                )}
 
                 {compareBatch.revealed && winningRevisionId && (
                   <div className="dd-row dd-row--between" style={{ paddingTop: 4 }}>

@@ -452,6 +452,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			SanitizedText: "",
 			DataClass:     manifest.DataClassC4,
 			Provenance:    manifest.ProvenanceExternal,
+			ExecutedChain: []string{"platform"},
 			Findings: []rpc.GuardFinding{{
 				RuleID:    "guard.invalid_gp",
 				Category:  "policy",
@@ -471,6 +472,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			SanitizedText: "",
 			DataClass:     manifest.DataClassC4,
 			Provenance:    resolveProvenance(req.GP, req.Provenance),
+			ExecutedChain: []string{"platform"},
 			Findings: []rpc.GuardFinding{{
 				RuleID:    "guard.run_already_ended",
 				Category:  "policy",
@@ -503,6 +505,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			DataClass:     manifest.DataClassC4,
 			Provenance:    effectiveProv,
 			Unoverridable: true,
+			ExecutedChain: []string{"platform"},
 			Findings: []rpc.GuardFinding{{
 				RuleID:        "guard.f404.decode_bomb",
 				Category:      "policy",
@@ -525,6 +528,59 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 	approvalWarning := ""
 	requireOnceOnly := false
 	findings := make([]rpc.GuardFinding, 0, 4)
+
+	// F-124 Guard Ordering:
+	//   - Entry stages (GP-1, GP-6) & non-exit GPs: platform FIRST, then ExtraRules (Priority asc, BlockID tie-break).
+	//   - Exit stages (GP-4, GP-7): ExtraRules (Priority asc, BlockID tie-break) FIRST, then platform.
+	// Tighten-only lattice (OD-03/04) holds regardless of order: user rules can NEVER downgrade a platform verdict.
+	sortedExtraRules := sortExtraRules(req.ExtraRules)
+	executedChain := make([]string, 0, 1+len(sortedExtraRules))
+	originalNormView := normView
+	originalNormalized := normView.Normalized
+	sanitized := normView.Normalized
+
+	runExtraRules := func(rules []rpc.ExtraGuardRule) {
+		for _, rule := range rules {
+			executedChain = append(executedChain, extraRuleChainLabel(rule))
+			var ruleFindings []rpc.GuardFinding
+			verdict, sanitized, maxDataClass, ruleFindings = s.applyCustomRule(rule, verdict, sanitized, originalNormalized, maxDataClass)
+			findings = append(findings, ruleFindings...)
+		}
+	}
+
+	prePlatformMutated := false
+	if isExitGuardStage(req.GP) && len(sortedExtraRules) > 0 {
+		runExtraRules(sortedExtraRules)
+		if sanitized != originalNormalized {
+			prePlatformMutated = true
+			normView, err = detectors.Normalize(sanitized)
+			if err != nil {
+				executedChain = append(executedChain, "platform")
+				resp := &rpc.GuardCheckResp{
+					Verdict:       rpc.VerdictBlock,
+					SanitizedText: "",
+					DataClass:     manifest.DataClassC4,
+					Provenance:    effectiveProv,
+					Unoverridable: true,
+					ExecutedChain: executedChain,
+					Findings: append(findings, rpc.GuardFinding{
+						RuleID:        "guard.f404.decode_bomb",
+						Category:      "policy",
+						DataClass:     manifest.DataClassC4,
+						Action:        rpc.VerdictBlock,
+						Summary:       "post-custom-guard normalization limit exceeded",
+						Unoverridable: true,
+					}),
+				}
+				s.recordEvent(req, resp)
+				return finish(resp, nil)
+			}
+			sanitized = normView.Normalized
+		}
+	}
+
+	// Platform default guard execution step (F-124).
+	executedChain = append(executedChain, "platform")
 
 	if truncated {
 		findings = append(findings, rpc.GuardFinding{
@@ -577,6 +633,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 					SanitizedText: "",
 					DataClass:     manifest.DataClassC4,
 					Provenance:    effectiveProv,
+					ExecutedChain: executedChain,
 					Findings: []rpc.GuardFinding{{
 						RuleID:    "guard.f404.decode_bomb",
 						Category:  "policy",
@@ -588,6 +645,9 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 				s.recordEvent(req, resp)
 				return finish(resp, nil)
 			}
+			originalNormView = normView
+			originalNormalized = normView.Normalized
+			sanitized = normView.Normalized
 		}
 	}
 
@@ -598,15 +658,26 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		GP:                   req.GP,
 	}
 	scanRes := detectors.Scan(normView, scanOpts)
+	var origScanRes *detectors.ScanResult
+	if prePlatformMutated {
+		// OD-03 / OD-04 defense against pre-platform user mask evasion on exit stages:
+		// always scan the pre-user-rule normalized payload so a user mask rule can NEVER
+		// hide a secret/PII/injection and downgrade a platform block/require_approval verdict.
+		origScanRes = detectors.Scan(originalNormView, scanOpts)
+	}
+
+	origBulkExceeded := origScanRes != nil && len(origScanRes.Matches) > detectors.BulkDetectionLimit
+	origInjectionTaint := origScanRes != nil && origScanRes.InjectionTaint
 
 	// F-410 bulk detection exception: > 1,000 matches on outbound triggers immediate block.
-	if isOutboundGP(req.GP) && len(scanRes.Matches) > detectors.BulkDetectionLimit {
+	if isOutboundGP(req.GP) && (len(scanRes.Matches) > detectors.BulkDetectionLimit || origBulkExceeded) {
 		resp := &rpc.GuardCheckResp{
 			Verdict:        rpc.VerdictBlock,
 			SanitizedText:  "",
 			DataClass:      manifest.DataClassC4,
 			Provenance:     effectiveProv,
-			InjectionTaint: scanRes.InjectionTaint,
+			InjectionTaint: scanRes.InjectionTaint || origInjectionTaint,
+			ExecutedChain:  executedChain,
 			Findings: []rpc.GuardFinding{{
 				RuleID:    "guard.f410.bulk_detection_limit",
 				Category:  "exfil_accum",
@@ -619,16 +690,63 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		return finish(resp, nil)
 	}
 
-	injectionTaint := scanRes.InjectionTaint
+	injectionTaint := scanRes.InjectionTaint || origInjectionTaint
 	if injectionTaint && req.RunID != "" {
 		if err := s.store.MarkTainted(ctx, req.WorkspaceID, req.RunID); err != nil && errors.Is(err, ErrRunEnded) {
-			return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv}, ErrRunEnded)
+			return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv, ExecutedChain: executedChain}, ErrRunEnded)
 		}
 	}
 
 	// Step 4: Platform GP-1..GP-9 verdict & sanitization (pseudonymization / redaction).
-	sanitized := normView.Normalized
+	sanitized = normView.Normalized
 	spanMatches := detectors.SelectNonOverlappingSpans(scanRes.Matches)
+
+	// Record any platform matches from the original payload that a pre-platform user mask rule
+	// obscured on an exit stage, enforcing tighten-only lattice (OD-03/04).
+	var obscuredOrigMatches []detectors.Match
+	if prePlatformMutated && origScanRes != nil && len(origScanRes.Matches) > 0 {
+		seenCur := make(map[string]struct{}, len(scanRes.Matches))
+		for _, m := range scanRes.Matches {
+			seenCur[matchFingerprint(m)] = struct{}{}
+		}
+		for _, m := range origScanRes.Matches {
+			if _, ok := seenCur[matchFingerprint(m)]; ok {
+				continue
+			}
+			obscuredOrigMatches = append(obscuredOrigMatches, m)
+			maxDataClass = maxClass(maxDataClass, m.DataClass)
+			if m.Start >= 0 && m.End > m.Start {
+				action, unover, conf := evaluateMatrixAction(req, m)
+				verdict = TightenVerdict(verdict, action)
+				if unover || m.Unoverridable {
+					unoverridable = true
+				}
+				findings = append(findings, rpc.GuardFinding{
+					RuleID:        m.RuleID,
+					Category:      m.Category,
+					DataClass:     m.DataClass,
+					Action:        action,
+					Summary:       m.Summary,
+					MaskedSpan:    "[CUSTOM_MASKED]",
+					Unoverridable: unover || m.Unoverridable,
+					Confidence:    conf,
+				})
+			} else {
+				act := rpc.VerdictAllow
+				if req.GP == rpc.GP7 && m.BlockOnGP7 {
+					act = rpc.VerdictBlock
+					verdict = TightenVerdict(verdict, rpc.VerdictBlock)
+				}
+				findings = append(findings, rpc.GuardFinding{
+					RuleID:    m.RuleID,
+					Category:  m.Category,
+					DataClass: m.DataClass,
+					Action:    act,
+					Summary:   m.Summary,
+				})
+			}
+		}
+	}
 
 	// First record non-span findings (e.g. prompt injection, markdown exfil).
 	for _, m := range scanRes.Matches {
@@ -678,6 +796,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 					Provenance:     effectiveProv,
 					InjectionTaint: injectionTaint,
 					Unoverridable:  true,
+					ExecutedChain:  executedChain,
 					Findings: append(findings, rpc.GuardFinding{
 						RuleID:        "guard.d53.pseudonym_failed",
 						Category:      m.Category,
@@ -744,7 +863,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 	}
 
 	// Step 4b: Pre-existing D-53 placeholders on GP-4/GP-5 and GP-7 external channels (F-420/F-434/F-437).
-	if preTokens := pseudonym.FindPlaceholders(normView.Normalized); len(preTokens) > 0 {
+	if preTokens := pseudonym.FindPlaceholders(originalNormalized); len(preTokens) > 0 {
 		hasDC3Placeholder := false
 		for _, tok := range preTokens {
 			cls := placeholderDataClass(tok)
@@ -801,6 +920,24 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			unoverridable = true
 		}
 		findings = append(findings, gp7Res.Findings...)
+		if prePlatformMutated {
+			origGP7 := sanitizeGP7Response(req, originalNormalized)
+			if verdictRank(origGP7.Verdict) > verdictRank(gp7Res.Verdict) || (origGP7.Unoverridable && !gp7Res.Unoverridable) {
+				verdict = TightenVerdict(verdict, origGP7.Verdict)
+				if origGP7.Unoverridable {
+					unoverridable = true
+				}
+				seenRule := make(map[string]struct{}, len(gp7Res.Findings))
+				for _, f := range gp7Res.Findings {
+					seenRule[f.RuleID] = struct{}{}
+				}
+				for _, f := range origGP7.Findings {
+					if _, exists := seenRule[f.RuleID]; !exists {
+						findings = append(findings, f)
+					}
+				}
+			}
+		}
 	}
 
 	// Step 4e: GP-8 Record & Memory guard invariants (F-438):
@@ -903,7 +1040,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		prevTail, tailErr := s.store.GetOutboundTail(ctx, req.WorkspaceID, req.RunID)
 		if tailErr != nil {
 			if errors.Is(tailErr, ErrRunEnded) {
-				return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv}, ErrRunEnded)
+				return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv, ExecutedChain: executedChain}, ErrRunEnded)
 			}
 			verdict = TightenVerdict(verdict, rpc.VerdictBlock)
 			maxDataClass = maxClass(maxDataClass, manifest.DataClassC4)
@@ -915,7 +1052,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 				Summary:   "cumulative exfiltration state unavailable (fail-closed)",
 			})
 		} else if prevTail != "" {
-			head := normView.Normalized
+			head := originalNormalized
 			if len(head) > 256 {
 				head = head[:256]
 			}
@@ -947,9 +1084,18 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 				Value:    m.RawValue,
 			})
 		}
+		for _, m := range obscuredOrigMatches {
+			if m.Category == "prompt_injection" || m.RawValue == "" {
+				continue
+			}
+			sensitiveItems = append(sensitiveItems, pseudonym.SensitiveItem{
+				Category: m.Category,
+				Value:    m.RawValue,
+			})
+		}
 		// Count pre-existing D-53 placeholders in the input payload without double-counting
 		// freshly generated placeholders from scanRes.Matches above.
-		for _, tok := range pseudonym.FindPlaceholders(normView.Normalized) {
+		for _, tok := range pseudonym.FindPlaceholders(originalNormalized) {
 			maxDataClass = maxClass(maxDataClass, placeholderDataClass(tok))
 			sensitiveItems = append(sensitiveItems, pseudonym.SensitiveItem{
 				Category: "pseudonym",
@@ -961,10 +1107,10 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 			sensitiveBytes = max(len(req.Content), len(sanitized))
 		}
 
-		exfilRes, exfilErr := s.store.RecordOutbound(ctx, req.WorkspaceID, req.RunID, sensitiveBytes, sensitiveItems, normView.Normalized)
+		exfilRes, exfilErr := s.store.RecordOutbound(ctx, req.WorkspaceID, req.RunID, sensitiveBytes, sensitiveItems, originalNormalized)
 		if exfilErr != nil {
 			if errors.Is(exfilErr, ErrRunEnded) {
-				return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv}, ErrRunEnded)
+				return finish(&rpc.GuardCheckResp{Verdict: rpc.VerdictBlock, Provenance: effectiveProv, ExecutedChain: executedChain}, ErrRunEnded)
 			}
 			verdict = TightenVerdict(verdict, rpc.VerdictBlock)
 			maxDataClass = maxClass(maxDataClass, manifest.DataClassC4)
@@ -1001,20 +1147,10 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		}
 	}
 
-	// Step 6: Tighten-only custom ExtraRules lattice (OD-03 / OD-04).
-	// Custom rules can ONLY escalate allow -> mask -> require_approval -> block;
-	// they can NEVER loosen a platform verdict.
-	if len(req.ExtraRules) > 0 {
-		rules := make([]rpc.ExtraGuardRule, len(req.ExtraRules))
-		copy(rules, req.ExtraRules)
-		sort.SliceStable(rules, func(i, j int) bool {
-			return rules[i].Priority < rules[j].Priority
-		})
-		for _, rule := range rules {
-			var ruleFindings []rpc.GuardFinding
-			verdict, sanitized, maxDataClass, ruleFindings = s.applyCustomRule(rule, verdict, sanitized, normView.Normalized, maxDataClass)
-			findings = append(findings, ruleFindings...)
-		}
+	// Step 6: Tighten-only custom ExtraRules lattice for Entry stages (GP-1, GP-6) and non-exit GPs (F-124, OD-03/04).
+	// On Exit stages (GP-4, GP-7), sorted ExtraRules already executed BEFORE platform guard rules above.
+	if !isExitGuardStage(req.GP) && len(sortedExtraRules) > 0 {
+		runExtraRules(sortedExtraRules)
 	}
 
 	// Step 7: Ed25519 VerdictProof issuance for passing GP-3 and GP-4 verdicts (ADR-015, QA-02, QA-20).
@@ -1079,6 +1215,7 @@ func (s *Server) Check(ctx context.Context, req rpc.GuardCheckReq) (*rpc.GuardCh
 		RequireOnceOnly:       requireOnceOnly,
 		MaskedPreview:         maskedPreview,
 		Findings:              findings,
+		ExecutedChain:         executedChain,
 		Proof:                 verdictProof,
 	}
 
@@ -1187,21 +1324,10 @@ func (s *Server) applyCustomRule(
 		ruleID = "custom.rule"
 	}
 
-	// OD-03 / OD-04: custom rules attempting to set "allow" are strictly no-op
-	// and can NEVER weaken a platform mask/require_approval/block verdict.
-	if rule.Action == rpc.VerdictAllow {
+	// OD-03 / OD-04: custom rules can only tighten via mask, require_approval, or block.
+	// Any allow or invalid user action is strictly ignored (no-op) and can NEVER weaken a platform verdict.
+	if rule.Action != rpc.VerdictMask && rule.Action != rpc.VerdictRequireApproval && rule.Action != rpc.VerdictBlock {
 		return curVerdict, sanitized, curClass, nil
-	}
-
-	// Only mask, require_approval, or block are permitted tightening actions.
-	if rule.Action != rpc.VerdictMask && rule.Action != rpc.VerdictBlock && rule.Action != rpc.VerdictRequireApproval {
-		return TightenVerdict(curVerdict, rpc.VerdictBlock), sanitized, maxClass(curClass, manifest.DataClassC2), []rpc.GuardFinding{{
-			RuleID:    ruleID,
-			Category:  "custom_guard",
-			DataClass: manifest.DataClassC2,
-			Action:    rpc.VerdictBlock,
-			Summary:   "invalid custom guard action rejected (fail-closed)",
-		}}
 	}
 
 	re, err := s.compileCustomPattern(rule.Pattern)
@@ -1499,6 +1625,37 @@ func isValidGP(gp rpc.GuardPoint) bool {
 	default:
 		return false
 	}
+}
+
+func isExitGuardStage(gp rpc.GuardPoint) bool {
+	return gp == rpc.GP4 || gp == rpc.GP7
+}
+
+func sortExtraRules(in []rpc.ExtraGuardRule) []rpc.ExtraGuardRule {
+	if len(in) == 0 {
+		return nil
+	}
+	rules := make([]rpc.ExtraGuardRule, len(in))
+	copy(rules, in)
+	sort.SliceStable(rules, func(i, j int) bool {
+		if rules[i].Priority != rules[j].Priority {
+			return rules[i].Priority < rules[j].Priority
+		}
+		return rules[i].BlockID < rules[j].BlockID
+	})
+	return rules
+}
+
+func extraRuleChainLabel(rule rpc.ExtraGuardRule) string {
+	blockID := strings.TrimSpace(rule.BlockID)
+	if blockID == "" {
+		blockID = "rule"
+	}
+	return "user:" + blockID
+}
+
+func matchFingerprint(m detectors.Match) string {
+	return m.RuleID + "\x00" + m.Category + "\x00" + m.RawValue
 }
 
 func isOutboundGP(gp rpc.GuardPoint) bool {

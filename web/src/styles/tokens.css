@@ -310,3 +310,21 @@
   --motion-duration-slow: 0ms;
   --motion-duration-slower: 0ms;
 }
+
+/* Font Size Scaling (F-731 / WCAG 2.2 1.4.4 — 100% / 125% / 150% / 200%) */
+:root,
+[data-font-scale="normal"] {
+  font-size: 100%;
+}
+
+[data-font-scale="large"] {
+  font-size: 125%;
+}
+
+[data-font-scale="xlarge"] {
+  font-size: 150%;
+}
+
+[data-font-scale="xxlarge"] {
+  font-size: 200%;
+}

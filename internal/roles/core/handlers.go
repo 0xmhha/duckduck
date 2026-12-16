@@ -296,6 +296,17 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteWorkspace(w, r, ra, wsID)
 		return
 
+	// Templates, Slot Table & Workspace Triggers (F-110, F-120, F-727)
+	case path == "/templates" && r.Method == http.MethodGet:
+		s.handleListTemplates(w, r, ra)
+		return
+	case path == "/slot-table" && r.Method == http.MethodGet:
+		s.handleGetSlotTable(w, r, ra)
+		return
+	case path == "/triggers" && r.Method == http.MethodGet:
+		s.handleListWorkspaceTriggers(w, r, ra)
+		return
+
 	// Trigger Intake Logs (F-305, D-44)
 	case path == "/intake-logs" && r.Method == http.MethodGet:
 		s.handleListIntakeLogs(w, r, ra, "")
@@ -452,6 +463,10 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case path == "/connections/oauth/callback" && r.Method == http.MethodPost:
 		s.handleOAuthCallback(w, r, ra)
 		return
+	case strings.HasPrefix(path, "/connections/") && strings.HasSuffix(path, "/disconnect-preview") && r.Method == http.MethodGet:
+		connID := strings.TrimSuffix(strings.TrimPrefix(path, "/connections/"), "/disconnect-preview")
+		s.handleConnectionDisconnectPreview(w, r, ra, connID)
+		return
 	case strings.HasPrefix(path, "/connections/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost:
 		connID := strings.TrimSuffix(strings.TrimPrefix(path, "/connections/"), "/test")
 		s.handleTestConnection(w, r, ra, connID)
@@ -467,32 +482,76 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleDeleteConnectionV2(w, r, ra, strings.TrimPrefix(path, "/connections/"))
 		return
 
-	// Knowledge & Memory (CP-34, CP-35)
+	// Knowledge & Memory (CP-34, CP-35, F-901..F-914)
 	case path == "/knowledge" && r.Method == http.MethodGet:
 		s.handleListKnowledge(w, r, ra)
 		return
 	case path == "/knowledge" && r.Method == http.MethodPost:
-		s.handleUploadKnowledge(w, r, ra)
+		s.handleUploadKnowledgeV2(w, r, ra)
 		return
-	case strings.HasPrefix(path, "/knowledge/") && r.Method == http.MethodDelete:
-		s.handleDeleteKnowledge(w, r, ra, strings.TrimPrefix(path, "/knowledge/"))
+	case path == "/knowledge/reindex" && r.Method == http.MethodPost:
+		s.handleReindexKnowledge(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/knowledge/") && strings.HasSuffix(path, "/promote") && r.Method == http.MethodPost:
+		docID := strings.TrimSuffix(strings.TrimPrefix(path, "/knowledge/"), "/promote")
+		s.handlePromoteTempDoc(w, r, ra, docID)
+		return
+	case strings.HasPrefix(path, "/knowledge/") && !strings.Contains(strings.TrimPrefix(path, "/knowledge/"), "/") && r.Method == http.MethodGet:
+		s.handleGetKnowledgeDoc(w, r, ra, strings.TrimPrefix(path, "/knowledge/"))
+		return
+	case strings.HasPrefix(path, "/knowledge/") && !strings.Contains(strings.TrimPrefix(path, "/knowledge/"), "/") && r.Method == http.MethodPut:
+		s.handleReplaceKnowledgeDoc(w, r, ra, strings.TrimPrefix(path, "/knowledge/"))
+		return
+	case strings.HasPrefix(path, "/knowledge/") && !strings.Contains(strings.TrimPrefix(path, "/knowledge/"), "/") && r.Method == http.MethodPatch:
+		s.handleUpdateKnowledgeDoc(w, r, ra, strings.TrimPrefix(path, "/knowledge/"))
+		return
+	case strings.HasPrefix(path, "/knowledge/") && !strings.Contains(strings.TrimPrefix(path, "/knowledge/"), "/") && r.Method == http.MethodDelete:
+		s.handleDeleteKnowledgeDocV2(w, r, ra, strings.TrimPrefix(path, "/knowledge/"))
 		return
 	case path == "/memories" && r.Method == http.MethodGet:
-		s.handleListMemories(w, r, ra)
+		s.handleListMemoriesV2(w, r, ra)
 		return
-	case strings.HasPrefix(path, "/memories/") && r.Method == http.MethodPatch:
-		s.handleUpdateMemory(w, r, ra, strings.TrimPrefix(path, "/memories/"))
+	case path == "/memories" && r.Method == http.MethodPost:
+		s.handleAddMemory(w, r, ra)
 		return
-	case strings.HasPrefix(path, "/memories/") && r.Method == http.MethodDelete:
+	case path == "/memories/by-subject" && r.Method == http.MethodDelete:
+		s.handleDeleteMemoriesBySubject(w, r, ra)
+		return
+	case path == "/memories/bulk-delete" && r.Method == http.MethodPost:
+		s.handleBulkDeleteMemories(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/memories/") && strings.HasSuffix(path, "/confirm") && r.Method == http.MethodPost:
+		memID := strings.TrimSuffix(strings.TrimPrefix(path, "/memories/"), "/confirm")
+		s.handleConfirmMemory(w, r, ra, memID)
+		return
+	case strings.HasPrefix(path, "/memories/") && strings.HasSuffix(path, "/extend") && r.Method == http.MethodPost:
+		memID := strings.TrimSuffix(strings.TrimPrefix(path, "/memories/"), "/extend")
+		s.handleExtendMemory(w, r, ra, memID)
+		return
+	case strings.HasPrefix(path, "/memories/") && strings.HasSuffix(path, "/hold") && r.Method == http.MethodPost:
+		memID := strings.TrimSuffix(strings.TrimPrefix(path, "/memories/"), "/hold")
+		s.handleHoldMemory(w, r, ra, memID)
+		return
+	case strings.HasPrefix(path, "/memories/") && strings.HasSuffix(path, "/promote-to-brain") && r.Method == http.MethodPost:
+		memID := strings.TrimSuffix(strings.TrimPrefix(path, "/memories/"), "/promote-to-brain")
+		s.handlePromoteMemoryToBrain(w, r, ra, memID)
+		return
+	case strings.HasPrefix(path, "/memories/") && !strings.Contains(strings.TrimPrefix(path, "/memories/"), "/") && r.Method == http.MethodPatch:
+		s.handlePatchMemoryV2(w, r, ra, strings.TrimPrefix(path, "/memories/"))
+		return
+	case strings.HasPrefix(path, "/memories/") && !strings.Contains(strings.TrimPrefix(path, "/memories/"), "/") && r.Method == http.MethodDelete:
 		s.handleDeleteMemory(w, r, ra, strings.TrimPrefix(path, "/memories/"))
 		return
 
-	// Notifications & Settings & SSE Stream (CP-02, CP-32)
+	// Notifications & Settings & SSE Stream (CP-02, CP-32, F-702, F-723)
 	case path == "/notifications" && r.Method == http.MethodGet:
 		s.handleListNotifications(w, r, ra)
 		return
 	case path == "/notifications/read-all" && r.Method == http.MethodPost:
 		s.handleMarkNotificationsRead(w, r, ra)
+		return
+	case strings.HasPrefix(path, "/notifications/") && !strings.Contains(strings.TrimPrefix(path, "/notifications/"), "/") && r.Method == http.MethodDelete:
+		s.handleDeleteNotification(w, r, ra, strings.TrimPrefix(path, "/notifications/"))
 		return
 	case path == "/settings" && r.Method == http.MethodGet:
 		s.handleGetSettings(w, r, ra)
@@ -501,7 +560,7 @@ func (s *Server) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		s.handleUpdateSettings(w, r, ra)
 		return
 	case path == "/events/stream" && r.Method == http.MethodGet:
-		s.notifyRouter.ServeStream(w, r, ra.principal.AccountID, ra.wsID)
+		s.handleEventsStream(w, r, ra)
 		return
 	}
 
@@ -523,7 +582,7 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		case http.MethodPatch:
 			s.handleUpdateAgent(w, r, ra, agentID)
 		case http.MethodDelete:
-			s.handleDeleteAgent(w, r, ra, agentID)
+			s.handleDeleteAgentV2(w, r, ra, agentID)
 		default:
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "허용되지 않은 메서드예요.")
 		}
@@ -531,30 +590,93 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 	}
 
 	switch {
+	case len(parts) == 2 && parts[1] == "delete-impact" && r.Method == http.MethodGet:
+		s.handleGetAgentDeleteImpact(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "restore" && r.Method == http.MethodPost:
+		s.handleRestoreAgent(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "draft" && r.Method == http.MethodPatch:
+		s.handleUpdateAgentDraft(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "finalize" && r.Method == http.MethodPost:
+		s.handleFinalizeAgentDraft(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "memories" && r.Method == http.MethodDelete:
+		s.handleDeleteAgentMemories(w, r, ra, agentID)
+	case len(parts) == 4 && parts[1] == "forget" && parts[3] == "confirm" && r.Method == http.MethodPost:
+		s.handleConfirmForgetCard(w, r, ra, agentID, parts[2])
+	case len(parts) == 2 && parts[1] == "working-copy" && r.Method == http.MethodGet:
+		s.handleGetWorkingCopy(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "working-copy" && r.Method == http.MethodPut:
+		s.handleSaveWorkingCopy(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "working-copy" && r.Method == http.MethodDelete:
+		s.handleDiscardWorkingCopy(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "working-copy" && parts[2] == "blocks" && r.Method == http.MethodPost:
+		s.handleAddWorkingCopyBlock(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "working-copy" && parts[2] == "apply" && r.Method == http.MethodPost:
+		s.handleApplyWorkingCopy(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "assembly" && r.Method == http.MethodPut:
 		s.handleUpdateAssembly(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "assembly" && parts[2] == "validate" && r.Method == http.MethodPost:
+		s.handleValidateAssembly(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "revisions" && r.Method == http.MethodGet:
+		s.handleListRevisions(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "revisions" && parts[2] == "diff" && r.Method == http.MethodGet:
+		s.handleDiffRevisions(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "revisions" && parts[2] == "candidate" && r.Method == http.MethodDelete:
+		s.handleDiscardCandidateRevision(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "revisions" && parts[2] == "promote" && r.Method == http.MethodPost:
 		s.handlePromoteRevision(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "revisions" && parts[2] == "rollback" && r.Method == http.MethodPost:
-		s.handleRollbackRevision(w, r, ra, agentID)
+		s.handleRollbackRevisionV2(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "label-moves":
+		if r.Method == http.MethodGet {
+			s.handleListLabelMoves(w, r, ra, agentID)
+		} else {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "이름표 이동 이력은 수정하거나 지울 수 없어요 (F-142).")
+		}
+	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "draft" && r.Method == http.MethodGet:
+		s.handleGetBrainDraft(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "draft" && r.Method == http.MethodPut:
+		s.handleSaveBrainDraft(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "draft" && r.Method == http.MethodDelete:
+		s.handleDiscardBrainDraft(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "test-run" && r.Method == http.MethodPost:
+		s.handleBrainTestRun(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "brain" && r.Method == http.MethodGet:
-		s.handleGetBrain(w, r, ra, agentID)
+		s.handleGetBrainV2(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "brain" && r.Method == http.MethodPost:
-		s.handleSaveBrain(w, r, ra, agentID)
+		s.handleSaveBrainV2(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "diff" && r.Method == http.MethodGet:
-		s.handleDiffBrain(w, r, ra, agentID)
+		s.handleDiffBrainV2(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "brain" && parts[2] == "rollback" && r.Method == http.MethodPost:
 		s.handleRollbackBrain(w, r, ra, agentID)
+	case len(parts) == 4 && parts[1] == "brain" && parts[3] == "visibility" && r.Method == http.MethodPatch:
+		verNum, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(parts[2]), "v"))
+		if err != nil || verNum <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_version", "올바른 브레인 버전 번호가 필요해요.")
+			return
+		}
+		s.handleSetBrainVersionVisibility(w, r, ra, agentID, verNum)
 	case len(parts) == 3 && parts[1] == "brain" && r.Method == http.MethodDelete:
 		s.handleEraseBrainVersion(w, r, ra, agentID, parts[2])
+	case len(parts) == 3 && parts[1] == "brain" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "저장된 뇌 버전은 직접 고칠 수 없어요 (F-211).")
 	case len(parts) == 2 && parts[1] == "chat" && r.Method == http.MethodPost:
 		s.handleChat(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "chat" && r.Method == http.MethodGet:
 		s.handleGetChatHistory(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "chat" && r.Method == http.MethodDelete:
 		s.handleDeleteChatMessage(w, r, ra, agentID, parts[2])
+	case len(parts) == 3 && parts[1] == "test-run" && parts[2] == "estimate" && r.Method == http.MethodPost:
+		s.handleEstimateTestRun(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "test-run" && r.Method == http.MethodPost:
+		s.handleStartTestRun(w, r, ra, agentID)
+	case len(parts) == 2 && parts[1] == "compare" && r.Method == http.MethodGet:
+		s.handleListCompareBatches(w, r, ra, agentID)
 	case len(parts) == 2 && parts[1] == "compare" && r.Method == http.MethodPost:
-		s.handleCompare(w, r, ra, agentID)
+		s.handleCompareV2(w, r, ra, agentID)
+	case len(parts) == 3 && parts[1] == "compare" && r.Method == http.MethodGet:
+		s.handleGetCompareBatch(w, r, ra, agentID, parts[2])
+	case len(parts) == 4 && parts[1] == "compare" && parts[3] == "choices" && r.Method == http.MethodPost:
+		s.handleSubmitCompareChoices(w, r, ra, agentID, parts[2])
 	case len(parts) == 4 && parts[1] == "compare" && parts[3] == "pick" && r.Method == http.MethodPost:
 		s.handlePickCompareWinner(w, r, ra, agentID, parts[2])
 	case len(parts) == 2 && parts[1] == "emergency-stop" && r.Method == http.MethodPost:
@@ -567,6 +689,10 @@ func (s *Server) routeAgentSubpath(w http.ResponseWriter, r *http.Request, ra re
 		s.handleCreateTrigger(w, r, ra, agentID)
 	case len(parts) == 3 && parts[1] == "triggers" && r.Method == http.MethodDelete:
 		s.handleDeleteTrigger(w, r, ra, agentID, parts[2])
+	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "pin" && r.Method == http.MethodPut:
+		s.handlePinTrigger(w, r, ra, agentID, parts[2])
+	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "pin" && r.Method == http.MethodDelete:
+		s.handleUnpinTrigger(w, r, ra, agentID, parts[2])
 	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "pause" && r.Method == http.MethodPost:
 		s.handlePauseTrigger(w, r, ra, agentID, parts[2])
 	case len(parts) == 4 && parts[1] == "triggers" && parts[3] == "resume" && r.Method == http.MethodPost:
@@ -1001,6 +1127,13 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 	sort.Slice(conns, func(i, j int) bool { return conns[i].CreatedAt > conns[j].CreatedAt })
 
 	workspacesList := s.listSortedUserWorkspacesLocked(ra.principal.AccountID)
+	triggersList := make([]*AgentTrigger, 0)
+	for _, tr := range s.triggers {
+		if tr != nil && tr.WorkspaceID == ra.wsID {
+			triggersList = append(triggersList, cloneTrigger(tr))
+		}
+	}
+	sort.Slice(triggersList, func(i, j int) bool { return triggersList[i].CreatedAt > triggersList[j].CreatedAt })
 	s.mu.RUnlock()
 
 	marketPlugins := s.listMarketplaceDTOs(ra.wsID)
@@ -1036,6 +1169,7 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 		Initialized:          true,
 		Authenticated:        true,
 		PreviewMode:          s.previewMode,
+		GuardBlocksEnabled:   !s.disableUserGuardBlocks,
 		User:                 &userDTO,
 		Workspace:            wsCopy,
 		Workspaces:           workspacesList,
@@ -1043,6 +1177,7 @@ func (s *Server) buildBootstrapFor(ctx context.Context, ra reqAuth, sandboxStatu
 		MarketSettings:       &mktSettings,
 		SandboxStatus:        sandboxStatus,
 		Agents:               agents,
+		Triggers:             triggersList,
 		Notifications:        s.notifyRouter.List(ra.wsID),
 		PendingApprovals:     approvals,
 		Marketplace:          marketPlugins,
@@ -1073,7 +1208,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	acct, tokens, meta, err := s.authSvc.SignInWithMFA(req.Email, req.Password, req.TOTPCode, req.RecoveryCode, req.DeviceLabel)
+	deviceLabel := strings.TrimSpace(req.DeviceLabel)
+	if deviceLabel == "" {
+		deviceLabel = sanitizeDeviceLabel(r.UserAgent())
+	}
+	acct, tokens, meta, err := s.authSvc.SignInWithMFA(req.Email, req.Password, req.TOTPCode, req.RecoveryCode, deviceLabel)
 	if err != nil {
 		if errors.Is(err, auth.ErrMFARequired) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -1184,6 +1323,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	rawTok := auth.ExtractAccessToken(r)
 	if p, err := s.authSvc.AuthenticateToken(rawTok); err == nil {
 		s.authSvc.RevokeSession(p.SessionID)
+		s.notifyRouter.DisconnectSession(p.SessionID)
 		revoked = true
 		revokedAccountID = p.AccountID
 	}
@@ -1591,11 +1731,12 @@ func (s *Server) handleAddWorkspaceMember(w http.ResponseWriter, r *http.Request
 
 // --- Agents, LEGO Assembly, Revisions (CP-15, CP-16) ---
 
-func (s *Server) handleListAgents(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
+func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	includeDeleting := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleting")), "true")
 	s.mu.RLock()
 	out := make([]*Agent, 0)
 	for _, ag := range s.agents {
-		if ag.WorkspaceID == ra.wsID && ag.State != "deleting" {
+		if ag.WorkspaceID == ra.wsID && (includeDeleting || ag.State != "deleting") {
 			cp := cloneAgent(ag)
 			if liveB, ok := s.brainStore.GetLive(ag.ID); ok {
 				cp.Brain = liveB
@@ -1619,15 +1760,74 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, _ *http.Request, ra reqAu
 	writeJSON(w, http.StatusOK, ag)
 }
 
+func (s *Server) resolveTemplateForCreate(ctx context.Context, wsID, templateID, name string, autonomy manifest.AutonomyLevel) (blocks []RuntimeBlock, bContent brain.Content, tplEdition int, errStatus int, errCode, errMsg string) {
+	tid := strings.TrimSpace(templateID)
+	if tid == "" {
+		tid = "blank"
+	}
+	// 1. Check workspace-scoped custom template first (F-110 TC-110-3).
+	s.mu.RLock()
+	wsTpl := s.workspaceTemplates[tid]
+	var wsTplCopy *WorkspaceTemplate
+	if wsTpl != nil && wsTpl.WorkspaceID == wsID {
+		cp := *wsTpl
+		cp.Blocks = cloneBlocks(wsTpl.Blocks)
+		wsTplCopy = &cp
+	}
+	s.mu.RUnlock()
+	if wsTplCopy != nil {
+		if s.isWorkspaceTemplateTainted(ctx, wsID, wsTplCopy) {
+			s.alertInstAdminTaintedTemplate(ctx, wsID, wsTplCopy)
+			return nil, brain.Content{}, 0, http.StatusForbidden, "template_tainted", "민감정보가 포함된 작업 공간 템플릿은 사용할 수 없어요."
+		}
+		bc := wsTplCopy.BrainContent
+		bc.AutonomyLevel = autonomy
+		return wsTplCopy.Blocks, bc, wsTplCopy.Edition, 0, "", ""
+	}
+	// 2. Check canonical M0 platform templates (F-110).
+	mktSettings := s.marketSvc.GetMarketSettings()
+	for _, tpl := range buildCanonicalM0PlatformTemplates() {
+		if tpl.ID == tid {
+			s.evaluateTemplateAvailability(&tpl, mktSettings.OfficialMarketEnabled)
+			if !tpl.Selectable {
+				reason := tpl.UnavailableReason
+				if reason == "" {
+					reason = "이 템플릿에 필요한 플러그인이 회수되었거나 사용할 수 없어요."
+				}
+				return nil, brain.Content{}, 0, http.StatusConflict, "template_unavailable", reason
+			}
+			bc := tpl.BrainContent
+			bc.AutonomyLevel = autonomy
+			return cloneBlocks(tpl.Blocks), bc, tpl.Edition, 0, "", ""
+		}
+	}
+	// 3. Fallback to legacy starter templates (e.g. web-research / blank).
+	rawBlocks, initBrain := templateBlocksAndBrain(tid, name, autonomy)
+	return rawBlocks, initBrain, 1, 0, "", ""
+}
+
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra reqAuth) {
 	if !s.checkPermission(w, r, ra, PermAgentEdit) {
 		return
 	}
 	var req struct {
-		Name          string                 `json:"name"`
-		Description   string                 `json:"description"`
-		TemplateID    string                 `json:"template_id"`
-		AutonomyLevel manifest.AutonomyLevel `json:"autonomy_level"`
+		Name             string                 `json:"name"`
+		Description      string                 `json:"description"`
+		TemplateID       string                 `json:"template_id"`
+		AvatarID         string                 `json:"avatar_id,omitempty"`
+		ApprovalWaitSecs int                    `json:"approval_wait_secs,omitempty"`
+		AutonomyLevel    manifest.AutonomyLevel `json:"autonomy_level"`
+		SaveAsDraft      bool                   `json:"save_as_draft"`
+		NeedsConnection  bool                   `json:"needs_connection"`
+		ConnectLater     bool                   `json:"connect_later"`
+		Blocks           []RuntimeBlock         `json:"blocks,omitempty"`
+		Persona          string                 `json:"persona,omitempty"`
+		Skills           []string               `json:"skills,omitempty"`
+		PolicyDo         []string               `json:"policy_do,omitempty"`
+		PolicyDont       []string               `json:"policy_dont,omitempty"`
+		PolicyAskFirst   []string               `json:"policy_ask_first,omitempty"`
+		AllowedDomains   []string               `json:"allowed_domains,omitempty"`
+		ReauthToken      string                 `json:"reauth_token,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -1637,7 +1837,7 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 		writeError(w, http.StatusBadRequest, "invalid_name", "에이전트 이름을 입력해 주세요.")
 		return
 	}
-	// F-822 AC-822-7: Enforce workspace effective MaxAgents cap (fail-closed if usage unavailable).
+	// F-822 AC-822-7 / F-101 AC-101-5: Enforce workspace effective MaxAgents cap BEFORE creating draft or agent (fail-closed!).
 	if capErr := s.usageMeter.CheckAgentCap(ra.wsID, s.countWorkspaceAgents(ra.wsID)); capErr != nil {
 		if errors.Is(capErr, ErrQuotaCheckUnavailable) {
 			writeError(w, http.StatusServiceUnavailable, "quota_unavailable", "사용량 한도를 확인할 수 없어 새 에이전트를 만들 수 없어요.")
@@ -1646,61 +1846,210 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 		writeError(w, http.StatusTooManyRequests, "agent_cap_reached", "이 작업 공간에서 만들 수 있는 에이전트 수 한도에 도달했어요.")
 		return
 	}
-	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, strings.TrimSpace(req.Name)+"\n"+strings.TrimSpace(req.Description)); gpStatus != 0 {
-		writeError(w, gpStatus, gpCode, gpMsg)
-		return
-	}
+
 	autonomy := req.AutonomyLevel
 	if autonomy == "" {
-		autonomy = manifest.AutonomyL1
+		autonomy = manifest.AutonomyL1 // F-101 AC-101-4 default L1
 	}
 	if !autonomy.Valid() {
 		writeError(w, http.StatusBadRequest, "invalid_autonomy", "유효하지 않은 자율 수준이에요.")
 		return
 	}
+	if req.ApprovalWaitSecs < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_approval_wait", "승인 대기 시간은 0 이상이어야 해요.")
+		return
+	}
 
-	agentID := newCoreID("agent")
-	rawBlocks, initBrain := templateBlocksAndBrain(req.TemplateID, strings.TrimSpace(req.Name), autonomy)
+	// Scan free-text inputs and custom block configs for embedded secrets / PII via GP-9 (TC-101-4).
+	var gp9Buf strings.Builder
+	gp9Buf.WriteString(strings.TrimSpace(req.Name))
+	gp9Buf.WriteByte('\n')
+	gp9Buf.WriteString(strings.TrimSpace(req.Description))
+	if req.Persona != "" {
+		gp9Buf.WriteByte('\n')
+		gp9Buf.WriteString(req.Persona)
+	}
+	for _, b := range req.Blocks {
+		for _, v := range flattenConfigStrings(b.Config) {
+			if detectConfigSecretLiteral(v) {
+				writeError(w, http.StatusBadRequest, "secret_in_config", "설정 칸에는 시크릿이나 토큰을 직접 넣을 수 없어요. 외부 연결 화면을 사용해 주세요.")
+				return
+			}
+			gp9Buf.WriteByte('\n')
+			gp9Buf.WriteString(v)
+		}
+	}
+	if detectConfigSecretLiteral(gp9Buf.String()) {
+		writeError(w, http.StatusBadRequest, "guard_blocked", "시크릿이나 토큰 형식 값이 포함되어 저장을 막았어요. 외부 연결 화면을 사용해 주세요.")
+		return
+	}
+	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, gp9Buf.String()); gpStatus != 0 {
+		writeError(w, gpStatus, gpCode, gpMsg)
+		return
+	}
+
+	rawBlocks, initBrain, tplEdition, tStatus, tCode, tMsg := s.resolveTemplateForCreate(r.Context(), ra.wsID, req.TemplateID, strings.TrimSpace(req.Name), autonomy)
+	if tStatus != 0 {
+		writeError(w, tStatus, tCode, tMsg)
+		return
+	}
+	if len(req.Blocks) > 0 {
+		rawBlocks = req.Blocks
+	}
+	if strings.TrimSpace(req.Persona) != "" {
+		initBrain.Persona = strings.TrimSpace(req.Persona)
+	}
+	if len(req.Skills) > 0 {
+		initBrain.Skills = append([]string(nil), req.Skills...)
+	}
+	if len(req.PolicyDo) > 0 {
+		initBrain.PolicyDo = append([]string(nil), req.PolicyDo...)
+	}
+	if len(req.PolicyDont) > 0 {
+		initBrain.PolicyDont = append([]string(nil), req.PolicyDont...)
+	}
+	if len(req.PolicyAskFirst) > 0 {
+		initBrain.PolicyAskFirst = append([]string(nil), req.PolicyAskFirst...)
+	}
+	if len(req.AllowedDomains) > 0 {
+		if err := validateAllowedDomainsF440(req.AllowedDomains); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_domain", err.Error())
+			return
+		}
+		initBrain.AllowedDomains = append([]string(nil), req.AllowedDomains...)
+	}
+
 	normBlocks, err := NormalizeAndValidateBlocks(rawBlocks)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_assembly", err.Error())
 		return
 	}
 
+	now := s.clock().UTC()
+	nowStr := now.Format(time.RFC3339)
+	agentID := newCoreID("agent")
+
+	// F-101 MUST 5: SaveAsDraft creates a "draft" agent with ZERO revisions/Brain versions and
+	// server-side D-28 assembly + D-34 brain working copies so the user can resume anytime!
+	if req.SaveAsDraft {
+		ag := &Agent{
+			ID:               agentID,
+			WorkspaceID:      ra.wsID,
+			OwnerID:          ra.principal.AccountID,
+			AvatarID:         strings.TrimSpace(req.AvatarID),
+			Name:             strings.TrimSpace(req.Name),
+			Description:      strings.TrimSpace(req.Description),
+			State:            "draft",
+			AutonomyLevel:    autonomy,
+			ApprovalWaitSecs: req.ApprovalWaitSecs,
+			NeedsConnection:  req.NeedsConnection || req.ConnectLater,
+			TemplateID:       req.TemplateID,
+			TemplateEdition:  tplEdition,
+			GuardActive:      true,
+			Blocks:           normBlocks,
+			Revisions:        []AgentRevision{},
+			CreatedAt:        nowStr,
+			UpdatedAt:        nowStr,
+		}
+		wc := &AssemblyWorkingCopy{
+			ID:              newCoreID("awc"),
+			WorkspaceID:     ra.wsID,
+			AgentID:         agentID,
+			EditorAccountID: ra.principal.AccountID,
+			Blocks:          cloneBlocks(normBlocks),
+			ChangeCount:     1,
+			LastTouchedAt:   now,
+			DeleteAfter:     now.Add(30 * 24 * time.Hour),
+		}
+		s.brainStore.UpsertWorkingCopy(brain.WorkingCopy{
+			ID:              newCoreID("bwc"),
+			WorkspaceID:     ra.wsID,
+			AgentID:         agentID,
+			EditorAccountID: ra.principal.AccountID,
+			Content:         initBrain,
+			LastTouchedAt:   now,
+			DeleteAfter:     now.Add(brain.WorkingCopyTTL),
+		})
+		s.mu.Lock()
+		if s.workingCopies == nil {
+			s.workingCopies = make(map[string]*AssemblyWorkingCopy)
+		}
+		s.agents[agentID] = ag
+		s.workingCopies[workingCopyKey(ra.wsID, agentID, ra.principal.AccountID)] = wc
+		_ = s.saveSnapshotLocked()
+		s.mu.Unlock()
+
+		writeJSON(w, http.StatusCreated, cloneAgent(ag))
+		return
+	}
+
+	// F-101 MUST 1: Raising autonomy above default L1 during creation requires F-215 re-auth if > L2 or explicit relaxation.
+	if autonomyRankCore(autonomy) > autonomyRankCore(manifest.AutonomyL1) && autonomyRankCore(autonomy) > autonomyRankCore(s.resolveWorkspaceAutonomyCap(ra.wsID)) {
+		writeError(w, http.StatusBadRequest, "autonomy_exceeds_workspace_cap", "작업 공간 자율 수준 상한을 넘길 수 없어요.")
+		return
+	}
+
+	// Validate Brain content before committing anything (F-101 AC-101-3 atomicity).
+	if _, valErr := brain.ValidateContent(initBrain, extractAssemblyToolBlockIDs(normBlocks)); valErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_brain", valErr.Error())
+		return
+	}
+
+	actorDisp := s.resolveAccountDisplayName(ra.principal.AccountID, ra.principal.DisplayName)
 	bVer, _, err := s.brainStore.Save(brain.SaveInput{
-		AgentID: agentID,
-		Content: initBrain,
-		Note:    "최초 생성",
+		AgentID:           agentID,
+		Content:           initBrain,
+		Note:              "최초 생성",
+		HasReauth:         true,
+		AuthorAccountID:   ra.principal.AccountID,
+		AuthorDisplayName: actorDisp,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "brain_init_failed", err.Error())
 		return
 	}
 
-	nowStr := s.clock().UTC().Format(time.RFC3339)
+	s.mu.RLock()
+	slotEd := s.slotTableEdition.Edition
+	if slotEd == 0 {
+		slotEd = manifest.DefaultSlotTableEdition().Edition
+	}
+	s.mu.RUnlock()
+
 	revID := newCoreID("rev")
 	rev := AgentRevision{
-		ID:             revID,
-		RevisionNumber: 1,
-		Label:          "live",
-		Labels:         []string{"live", "latest"},
-		BrainVersion:   bVer.VersionNumber,
-		BrainVersionID: bVer.ID,
-		BrainHash:      bVer.SHA256,
-		ContentHash:    ComputeRevisionHash(1, bVer.SHA256, normBlocks),
-		Blocks:         normBlocks,
-		CreatedAt:      nowStr,
-		Summary:        "초기 생성",
+		ID:                   revID,
+		WorkspaceID:          ra.wsID,
+		RevisionNumber:       1,
+		Label:                "live",
+		Labels:               []string{"live", "latest"},
+		BrainVersion:         bVer.VersionNumber,
+		BrainVersionID:       bVer.ID,
+		BrainHash:            bVer.SHA256,
+		SlotTableEdition:     slotEd,
+		Source:               "initial",
+		CreatedBy:            ra.principal.AccountID,
+		CreatedByDisplayName: actorDisp,
+		Blocks:               normBlocks,
+		CreatedAt:            nowStr,
+		Summary:              "초기 생성",
 	}
+	rev.ContentHash = ComputeFullRevisionHash(rev)
 
+	// F-101 AC-101-1 / AC-101-2: Finalized new agent ALWAYS starts in "paused" ("꺼짐") state!
 	ag := &Agent{
 		ID:                 agentID,
 		WorkspaceID:        ra.wsID,
+		OwnerID:            ra.principal.AccountID,
+		AvatarID:           strings.TrimSpace(req.AvatarID),
 		Name:               strings.TrimSpace(req.Name),
 		Description:        strings.TrimSpace(req.Description),
-		State:              "active",
+		State:              "paused",
 		AutonomyLevel:      autonomy,
+		ApprovalWaitSecs:   req.ApprovalWaitSecs,
+		NeedsConnection:    req.NeedsConnection || req.ConnectLater,
 		TemplateID:         req.TemplateID,
+		TemplateEdition:    tplEdition,
 		LiveRevisionID:     revID,
 		LiveRevisionNumber: 1,
 		LatestRevisionID:   revID,
@@ -1708,12 +2057,26 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 		GuardActive:        true,
 		Blocks:             normBlocks,
 		Revisions:          []AgentRevision{rev},
-		CreatedAt:          nowStr,
-		UpdatedAt:          nowStr,
+		LabelMoves: []RevisionLabelMove{
+			{
+				ID:               newCoreID("lmv"),
+				AgentID:          agentID,
+				Label:            "live",
+				ToRevisionID:     revID,
+				ToRevisionNum:    1,
+				ActorAccountID:   ra.principal.AccountID,
+				ActorDisplayName: actorDisp,
+				Reason:           "초기 생성",
+				MovedAt:          now,
+			},
+		},
+		CreatedAt: nowStr,
+		UpdatedAt: nowStr,
 	}
 
 	s.mu.Lock()
 	s.agents[agentID] = ag
+	s.syncAssemblyTriggerBlocksLocked(ra.wsID, agentID, normBlocks, now)
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
 
@@ -1740,13 +2103,276 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request, ra re
 	writeJSON(w, http.StatusCreated, resp)
 }
 
+func (s *Server) handleUpdateAgentDraft(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	var req struct {
+		Name             *string                 `json:"name"`
+		Description      *string                 `json:"description"`
+		AvatarID         *string                 `json:"avatar_id"`
+		ApprovalWaitSecs *int                    `json:"approval_wait_secs"`
+		NeedsConnection  *bool                   `json:"needs_connection"`
+		AutonomyLevel    *manifest.AutonomyLevel `json:"autonomy_level"`
+		Blocks           []RuntimeBlock          `json:"blocks,omitempty"`
+		BrainContent     *brain.Content          `json:"brain_content,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	now := s.clock().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	s.mu.Lock()
+	ag := s.agents[agentID]
+	if ag == nil || ag.WorkspaceID != ra.wsID || ag.State == "deleting" {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	if ag.State != "draft" {
+		s.mu.Unlock()
+		writeError(w, http.StatusConflict, "not_draft", "초안 상태의 에이전트만 이 경로로 수정할 수 있어요.")
+		return
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		ag.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Description != nil {
+		ag.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.AvatarID != nil {
+		ag.AvatarID = strings.TrimSpace(*req.AvatarID)
+	}
+	if req.ApprovalWaitSecs != nil && *req.ApprovalWaitSecs >= 0 {
+		ag.ApprovalWaitSecs = *req.ApprovalWaitSecs
+	}
+	if req.NeedsConnection != nil {
+		ag.NeedsConnection = *req.NeedsConnection
+	}
+	if req.AutonomyLevel != nil && req.AutonomyLevel.Valid() {
+		ag.AutonomyLevel = *req.AutonomyLevel
+	}
+	if len(req.Blocks) > 0 {
+		norm, err := NormalizeAndValidateBlocks(req.Blocks)
+		if err != nil {
+			s.mu.Unlock()
+			writeError(w, http.StatusBadRequest, "invalid_assembly", err.Error())
+			return
+		}
+		ag.Blocks = norm
+		if s.workingCopies == nil {
+			s.workingCopies = make(map[string]*AssemblyWorkingCopy)
+		}
+		key := workingCopyKey(ra.wsID, agentID, ra.principal.AccountID)
+		wc := s.workingCopies[key]
+		if wc == nil {
+			wc = &AssemblyWorkingCopy{
+				ID:              newCoreID("awc"),
+				WorkspaceID:     ra.wsID,
+				AgentID:         agentID,
+				EditorAccountID: ra.principal.AccountID,
+			}
+			s.workingCopies[key] = wc
+		}
+		wc.Blocks = cloneBlocks(norm)
+		wc.ChangeCount++
+		wc.LastTouchedAt = now
+		wc.DeleteAfter = now.Add(30 * 24 * time.Hour)
+	}
+	ag.UpdatedAt = nowStr
+	cp := cloneAgent(ag)
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+
+	if req.BrainContent != nil {
+		bc := *req.BrainContent
+		if !bc.AutonomyLevel.Valid() {
+			bc.AutonomyLevel = cp.AutonomyLevel
+		}
+		s.brainStore.UpsertWorkingCopy(brain.WorkingCopy{
+			ID:              newCoreID("bwc"),
+			WorkspaceID:     ra.wsID,
+			AgentID:         agentID,
+			EditorAccountID: ra.principal.AccountID,
+			Content:         bc,
+			LastTouchedAt:   now,
+			DeleteAfter:     now.Add(brain.WorkingCopyTTL),
+		})
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleFinalizeAgentDraft(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	var req struct {
+		NeedsConnection *bool          `json:"needs_connection,omitempty"`
+		BrainContent    *brain.Content `json:"brain_content,omitempty"`
+		Blocks          []RuntimeBlock `json:"blocks,omitempty"`
+	}
+	_ = decodeJSON(r, &req)
+
+	s.mu.RLock()
+	ag := s.agents[agentID]
+	if ag == nil || ag.WorkspaceID != ra.wsID || ag.State == "deleting" {
+		s.mu.RUnlock()
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	if ag.State != "draft" {
+		s.mu.RUnlock()
+		writeError(w, http.StatusConflict, "already_finalized", "이미 저장된 에이전트예요.")
+		return
+	}
+	agCopy := cloneAgent(ag)
+	wc := cloneWorkingCopy(s.workingCopies[workingCopyKey(ra.wsID, agentID, ra.principal.AccountID)])
+	slotEd := s.slotTableEdition.Edition
+	if slotEd == 0 {
+		slotEd = manifest.DefaultSlotTableEdition().Edition
+	}
+	s.mu.RUnlock()
+
+	blocks := agCopy.Blocks
+	if len(req.Blocks) > 0 {
+		blocks = req.Blocks
+	} else if wc != nil && len(wc.Blocks) > 0 {
+		blocks = wc.Blocks
+	}
+	normBlocks, err := NormalizeAndValidateBlocks(blocks)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_assembly", err.Error())
+		return
+	}
+
+	var bContent brain.Content
+	if req.BrainContent != nil {
+		bContent = *req.BrainContent
+	} else if bwc, ok := s.brainStore.GetWorkingCopy(ra.wsID, agentID, ra.principal.AccountID); ok && bwc != nil {
+		bContent = bwc.Content
+	} else {
+		_, bContent = templateBlocksAndBrain(agCopy.TemplateID, agCopy.Name, agCopy.AutonomyLevel)
+	}
+	if !bContent.AutonomyLevel.Valid() {
+		bContent.AutonomyLevel = agCopy.AutonomyLevel
+	}
+
+	// F-101 AC-101-3: If Brain validation/save fails, keep agent in "draft" with ZERO revisions and working copies intact!
+	if err := validateAllowedDomainsF440(bContent.AllowedDomains); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_domain", err.Error())
+		return
+	}
+	if _, err := brain.ValidateContent(bContent, extractAssemblyToolBlockIDs(normBlocks)); err != nil {
+		writeError(w, http.StatusBadRequest, "brain_validation_failed", err.Error())
+		return
+	}
+	if gpStatus, gpCode, gpMsg := s.checkSaveTimeGP9(r.Context(), ra.wsID, brain.SerializeToText(bContent)); gpStatus != 0 {
+		writeError(w, gpStatus, gpCode, gpMsg)
+		return
+	}
+
+	actorDisp := s.resolveAccountDisplayName(ra.principal.AccountID, ra.principal.DisplayName)
+	bVer, _, err := s.brainStore.Save(brain.SaveInput{
+		AgentID:           agentID,
+		Content:           bContent,
+		Note:              "초안 확정",
+		HasReauth:         true,
+		AuthorAccountID:   ra.principal.AccountID,
+		AuthorDisplayName: actorDisp,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "brain_save_failed", err.Error())
+		return
+	}
+
+	now := s.clock().UTC()
+	nowStr := now.Format(time.RFC3339)
+	revID := newCoreID("rev")
+	rev := AgentRevision{
+		ID:                   revID,
+		WorkspaceID:          ra.wsID,
+		RevisionNumber:       1,
+		Label:                "live",
+		Labels:               []string{"live", "latest"},
+		BrainVersion:         bVer.VersionNumber,
+		BrainVersionID:       bVer.ID,
+		BrainHash:            bVer.SHA256,
+		SlotTableEdition:     slotEd,
+		Source:               "initial",
+		CreatedBy:            ra.principal.AccountID,
+		CreatedByDisplayName: actorDisp,
+		Blocks:               normBlocks,
+		CreatedAt:            nowStr,
+		Summary:              "초안 확정",
+	}
+	rev.ContentHash = ComputeFullRevisionHash(rev)
+
+	s.mu.Lock()
+	cur := s.agents[agentID]
+	if cur == nil || cur.WorkspaceID != ra.wsID {
+		s.mu.Unlock()
+		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
+		return
+	}
+	cur.State = "paused"
+	if req.NeedsConnection != nil {
+		cur.NeedsConnection = *req.NeedsConnection
+	}
+	cur.AutonomyLevel = bVer.AutonomyLevel
+	cur.Blocks = normBlocks
+	cur.Revisions = []AgentRevision{rev}
+	cur.LiveRevisionID = revID
+	cur.LiveRevisionNumber = 1
+	cur.LatestRevisionID = revID
+	cur.LiveBrainVersion = bVer.VersionNumber
+	cur.LabelMoves = append(cur.LabelMoves, RevisionLabelMove{
+		ID:               newCoreID("lmv"),
+		AgentID:          agentID,
+		Label:            "live",
+		ToRevisionID:     revID,
+		ToRevisionNum:    1,
+		ActorAccountID:   ra.principal.AccountID,
+		ActorDisplayName: actorDisp,
+		Reason:           "초안 확정",
+		MovedAt:          now,
+	})
+	cur.UpdatedAt = nowStr
+	delete(s.workingCopies, workingCopyKey(ra.wsID, agentID, ra.principal.AccountID))
+	s.syncAssemblyTriggerBlocksLocked(ra.wsID, agentID, normBlocks, now)
+	cp := cloneAgent(cur)
+	_ = s.saveSnapshotLocked()
+	s.mu.Unlock()
+
+	s.brainStore.DiscardWorkingCopy(ra.wsID, agentID, ra.principal.AccountID)
+	_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+		EventKind:      "agent_revision_created",
+		WorkspaceID:    ra.wsID,
+		ActorKind:      "person",
+		ActorAccountID: ra.principal.AccountID,
+		TargetRefs:     []string{"agent:" + agentID, "revision:" + revID},
+		Result:         "ok",
+	})
+
+	cp.Brain = bVer
+	cp.BrainVersions = []*brain.Version{bVer}
+	writeJSON(w, http.StatusOK, cp)
+}
+
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID string) {
 	var req struct {
-		Name          *string                 `json:"name"`
-		Description   *string                 `json:"description"`
-		State         *string                 `json:"state"`
-		AutonomyLevel *manifest.AutonomyLevel `json:"autonomy_level"`
-		ReauthToken   string                  `json:"reauth_token"`
+		Name                    *string                 `json:"name"`
+		Description             *string                 `json:"description"`
+		State                   *string                 `json:"state"`
+		AvatarID                *string                 `json:"avatar_id"`
+		ApprovalWaitSecs        *int                    `json:"approval_wait_secs"`
+		NeedsConnection         *bool                   `json:"needs_connection"`
+		MemoryAutoWrite         *bool                   `json:"memory_auto_write"`
+		ExcludeExternalMemories *bool                   `json:"exclude_external_memories"`
+		ExcludeSuspiciousDocs   *bool                   `json:"exclude_suspicious_docs"`
+		AutonomyLevel           *manifest.AutonomyLevel `json:"autonomy_level"`
+		ReauthToken             string                  `json:"reauth_token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -1756,13 +2382,28 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 	// F-104 MUST 5: Turning an agent OFF ("paused") is allowed for run-executors too;
 	// turning ON ("active") or editing settings requires PermAgentEdit.
 	onlyDisable := req.State != nil && strings.TrimSpace(*req.State) == "paused" &&
-		req.Name == nil && req.Description == nil && req.AutonomyLevel == nil
+		req.Name == nil && req.Description == nil && req.AutonomyLevel == nil &&
+		req.AvatarID == nil && req.ApprovalWaitSecs == nil && req.MemoryAutoWrite == nil &&
+		req.ExcludeExternalMemories == nil && req.ExcludeSuspiciousDocs == nil && req.NeedsConnection == nil
 	if onlyDisable {
 		if !s.checkPermission(w, r, ra, PermRunExecute) {
 			return
 		}
 	} else {
 		if !s.checkPermission(w, r, ra, PermAgentEdit) {
+			return
+		}
+	}
+
+	// OD-70 / F-906: In team workspaces, only owner/admin (PermMemberAdmin) may change memory_auto_write!
+	if req.MemoryAutoWrite != nil {
+		s.mu.RLock()
+		ws := s.workspaces[ra.wsID]
+		isTeam := ws != nil && ws.Kind == "team"
+		s.mu.RUnlock()
+		if isTeam && !Authorize(ra.role, PermMemberAdmin) {
+			s.recordAccessDenied(r.Context(), ra.wsID, ra.principal.AccountID, "agent:memory_auto_write:"+agentID)
+			writeError(w, http.StatusForbidden, "admin_required", "팀 작업 공간에서는 관리자나 소유자만 자동 기억 저장 설정을 바꿀 수 있어요.")
 			return
 		}
 	}
@@ -1794,11 +2435,16 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 	prevState := ag.State
 
 	// F-104 MUST 1 & MUST NOT 5 (OD-73): Never allow PATCH state="active" to unpause an
-	// emergency-stopped agent, and verify all enable preconditions before activating.
+	// emergency-stopped or draft agent, and verify all enable preconditions before activating.
 	if req.State != nil && strings.TrimSpace(*req.State) == "active" {
 		if ag.State == "stopped" {
 			s.mu.Unlock()
 			writeError(w, http.StatusConflict, "agent_paused", "비상 정지된 에이전트는 일반 켜기로 다시 켤 수 없어요. '일시 정지 풀기'를 사용해 주세요.")
+			return
+		}
+		if ag.State == "draft" {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "agent_draft", "초안 상태의 에이전트는 먼저 저장(확정)한 뒤 켤 수 있어요.")
 			return
 		}
 		if errCode, errMsg := s.checkAgentEnablePreconditionsLocked(ra.wsID, ag); errCode != "" {
@@ -1836,6 +2482,25 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request, ra re
 	}
 	if req.Description != nil {
 		ag.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.AvatarID != nil {
+		ag.AvatarID = strings.TrimSpace(*req.AvatarID)
+	}
+	if req.ApprovalWaitSecs != nil && *req.ApprovalWaitSecs >= 0 {
+		ag.ApprovalWaitSecs = *req.ApprovalWaitSecs
+	}
+	if req.NeedsConnection != nil {
+		ag.NeedsConnection = *req.NeedsConnection
+	}
+	if req.MemoryAutoWrite != nil {
+		v := *req.MemoryAutoWrite
+		ag.MemoryAutoWrite = &v
+	}
+	if req.ExcludeExternalMemories != nil {
+		ag.ExcludeExternalMemories = *req.ExcludeExternalMemories
+	}
+	if req.ExcludeSuspiciousDocs != nil {
+		ag.ExcludeSuspiciousDocs = *req.ExcludeSuspiciousDocs
 	}
 	if req.State != nil {
 		st := strings.TrimSpace(*req.State)
@@ -1948,9 +2613,20 @@ func (s *Server) checkAgentEnablePreconditionsLocked(wsID string, ag *Agent) (st
 		return "no_live_revision", "활성화된 조립 버전(live)이 없어 에이전트를 켤 수 없어요."
 	}
 	if rev.ContentHash != "" {
-		expected := ComputeRevisionHash(rev.RevisionNumber, rev.BrainHash, rev.Blocks)
-		if expected != "" && rev.ContentHash != expected {
+		if verifyRevisionIntegrity(rev) != "valid" {
 			return "revision_integrity_failed", "조립 버전의 무결성 해시가 일치하지 않아 안전을 위해 켤 수 없어요."
+		}
+	}
+	if ag.NeedsConnection {
+		hasConnected := false
+		for _, c := range s.connections {
+			if c != nil && c.WorkspaceID == wsID && c.Status == "connected" {
+				hasConnected = true
+				break
+			}
+		}
+		if !hasConnected {
+			return "connection_missing", "필요한 외부 서비스 연결을 먼저 완료해 주세요."
 		}
 	}
 	var bVer *brain.Version
@@ -2604,10 +3280,43 @@ func (s *Server) handleRollbackBrain(w http.ResponseWriter, r *http.Request, ra 
 	var req struct {
 		VersionNumber int    `json:"version_number"`
 		ReauthToken   string `json:"reauth_token"`
+		RequestID     string `json:"request_id,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
+	}
+
+	// F-222 AC-222-5: Idempotency via Idempotency-Key header or request_id JSON field.
+	reqID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if reqID == "" {
+		reqID = strings.TrimSpace(req.RequestID)
+	}
+	idemKey := ""
+	if reqID != "" {
+		idemKey = ra.wsID + ":" + agentID + ":rollback:" + reqID
+		s.mu.RLock()
+		prevVerNum, seen := s.brainSaveIdem[idemKey]
+		s.mu.RUnlock()
+		if seen && prevVerNum > 0 {
+			if existingVer, found := s.brainStore.GetVersion(agentID, strconv.Itoa(prevVerNum)); found && existingVer != nil {
+				var matchedRev AgentRevision
+				for _, rv := range ag.Revisions {
+					if rv.BrainVersionID == existingVer.ID || rv.BrainVersion == existingVer.VersionNumber {
+						matchedRev = rv
+						break
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"version":           existingVer,
+					"revision":          matchedRev,
+					"agent":             ag,
+					"active_run_count":  s.countActiveAgentRuns(ra.wsID, agentID),
+					"idempotent_replay": true,
+				})
+				return
+			}
+		}
 	}
 
 	targetVer, found := s.brainStore.GetVersion(agentID, fmt.Sprintf("v%d", req.VersionNumber))
@@ -2616,24 +3325,37 @@ func (s *Server) handleRollbackBrain(w http.ResponseWriter, r *http.Request, ra 
 		return
 	}
 
-	// OD-41: Check if rolling back relaxes security relative to current live version.
+	// OD-41 / F-215: Check if rolling back relaxes security relative to current live version.
 	hasReauth := false
-	if liveBefore, ok := s.brainStore.GetLive(agentID); ok {
+	prevLiveNum := 0
+	if liveBefore, ok := s.brainStore.GetLive(agentID); ok && liveBefore != nil {
+		prevLiveNum = liveBefore.VersionNumber
 		relax := brain.CheckStructuralRelaxation(liveBefore.ToContent(), targetVer.ToContent(), nil, nil)
 		if relax.RequiresReauth {
+			paramsDigest := brain.ComputeRelaxParamsDigest(targetVer.ToContent())
 			tok := extractReauthToken(r, req.ReauthToken)
 			if err := s.authSvc.ConsumeReauthToken(ra.principal.AccountID, ra.principal.SessionID, tok, &auth.BoundChange{
-				Kind:     "policy_relax",
-				TargetID: agentID,
+				Kind:         "policy_relax",
+				WorkspaceID:  ra.wsID,
+				TargetID:     agentID,
+				ParamsDigest: paramsDigest,
 			}); err != nil {
-				writeError(w, http.StatusForbidden, "reauth_required", relax.Summary)
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"code":          "reauth_required",
+					"error":         "reauth_required",
+					"params_digest": paramsDigest,
+					"relaxations":   relax.Findings,
+					"reason":        relax.Summary,
+					"message":       relax.Summary,
+				})
 				return
 			}
 			hasReauth = true
 		}
 	}
 
-	newVer, relax, err := s.brainStore.Rollback(agentID, req.VersionNumber, hasReauth)
+	authorDisplayName := s.resolveAccountDisplayName(ra.principal.AccountID, ra.principal.DisplayName)
+	newVer, relax, err := s.brainStore.RollbackWithMeta(agentID, req.VersionNumber, hasReauth, ra.principal.AccountID, authorDisplayName)
 	if err != nil {
 		if errors.Is(err, brain.ErrReauthRequired) {
 			writeError(w, http.StatusForbidden, "reauth_required", relax.Summary)
@@ -2641,6 +3363,25 @@ func (s *Server) handleRollbackBrain(w http.ResponseWriter, r *http.Request, ra 
 		}
 		writeError(w, http.StatusBadRequest, "rollback_failed", err.Error())
 		return
+	}
+
+	labelMove := s.brainStore.RecordLabelMove(brain.LabelMove{
+		AgentID:          agentID,
+		Label:            "live",
+		FromVersion:      prevLiveNum,
+		ToVersion:        newVer.VersionNumber,
+		ActorAccountID:   ra.principal.AccountID,
+		ActorDisplayName: authorDisplayName,
+		Reason:           fmt.Sprintf("v%d 되돌리기", req.VersionNumber),
+	})
+
+	if idemKey != "" {
+		s.mu.Lock()
+		if s.brainSaveIdem == nil {
+			s.brainSaveIdem = make(map[string]int)
+		}
+		s.brainSaveIdem[idemKey] = newVer.VersionNumber
+		s.mu.Unlock()
 	}
 
 	rev, updatedAgent := s.recordBrainRevision(agentID, newVer, false)
@@ -2654,6 +3395,7 @@ func (s *Server) handleRollbackBrain(w http.ResponseWriter, r *http.Request, ra 
 		Result:         "ok",
 	})
 	s.notifyRouter.Route(NotifyInput{
+		Ctx:          r.Context(),
 		WorkspaceID:  ra.wsID,
 		AccountID:    ra.principal.AccountID,
 		AgentID:      agentID,
@@ -2664,11 +3406,15 @@ func (s *Server) handleRollbackBrain(w http.ResponseWriter, r *http.Request, ra 
 		SSEEventType: "brain_updated",
 		Settings:     s.getUserSettings(ra.principal.AccountID),
 	})
+	s.persistState()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":  newVer,
-		"revision": rev,
-		"agent":    updatedAgent,
+		"version":                 newVer,
+		"revision":                rev,
+		"agent":                   updatedAgent,
+		"active_run_count":        s.countActiveAgentRuns(ra.wsID, agentID),
+		"previous_version_number": prevLiveNum,
+		"label_move":              labelMove,
 	})
 }
 
@@ -2732,11 +3478,15 @@ func (s *Server) handleGetChatHistory(w http.ResponseWriter, _ *http.Request, ra
 		writeError(w, http.StatusNotFound, "not_found", "에이전트를 찾을 수 없어요.")
 		return
 	}
+	now := s.clock().UTC()
 	s.mu.RLock()
 	rawMsgs := s.chatHistory[ra.wsID+":"+agentID]
 	msgs := make([]ChatMessageRecord, len(rawMsgs))
 	for i, m := range rawMsgs {
 		msgs[i] = m
+		if len(m.Attachments) > 0 {
+			msgs[i].Attachments = append([]ChatAttachmentRef(nil), m.Attachments...)
+		}
 		if m.Role == "assistant" && m.RunID != "" {
 			if rObj, ok := s.runs[m.RunID]; ok && rObj.WorkspaceID == ra.wsID {
 				msgs[i].Run = cloneRun(rObj)
@@ -2746,6 +3496,17 @@ func (s *Server) handleGetChatHistory(w http.ResponseWriter, _ *http.Request, ra
 	s.mu.RUnlock()
 	for i := range msgs {
 		msgs[i].Content = s.RenderC3Placeholders(ra.wsID, msgs[i].Content)
+		// F-722 AC-722-8: Verify each attachment doc; if missing or expired, hide filename and mark expired.
+		for j := range msgs[i].Attachments {
+			att := &msgs[i].Attachments[j]
+			doc, ok := s.knowledgeSvc.GetDocument(ra.wsID, att.DocID)
+			if !ok || doc == nil || (doc.Temporary && doc.ExpiresAt != nil && !now.Before(*doc.ExpiresAt)) {
+				att.Expired = true
+				att.Filename = ""
+			} else if doc.ExpiresAt != nil && !doc.ExpiresAt.IsZero() {
+				att.ExpiresAt = doc.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+		}
 		if msgs[i].Run != nil {
 			msgs[i].Run.InputText = s.RenderC3Placeholders(ra.wsID, msgs[i].Run.InputText)
 			msgs[i].Run.OutputText = s.RenderC3Placeholders(ra.wsID, msgs[i].Run.OutputText)
@@ -2872,13 +3633,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		return
 	}
 	var req struct {
-		Message              string `json:"message"`
-		IsTestRun            bool   `json:"is_test_run"`
-		ConversationID       string `json:"conversation_id"`
-		RequestID            string `json:"request_id"`
-		RevisionID           string `json:"revision_id"`
-		ChainDepth           int    `json:"chain_depth"`
-		DelegatedFromAgentID string `json:"delegated_from_agent_id"`
+		Message              string   `json:"message"`
+		IsTestRun            bool     `json:"is_test_run"`
+		ConversationID       string   `json:"conversation_id"`
+		RequestID            string   `json:"request_id"`
+		RevisionID           string   `json:"revision_id"`
+		AttachmentIDs        []string `json:"attachment_ids,omitempty"`
+		ChainDepth           int      `json:"chain_depth"`
+		DelegatedFromAgentID string   `json:"delegated_from_agent_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2893,9 +3655,42 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 	if requestID == "" {
 		requestID = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
+	convID := strings.TrimSpace(req.ConversationID)
+	if convID == "" {
+		convID = "default"
+	}
+
+	// F-722 / F-901: Validate chat attachment IDs and touch temporary attachments (+24h from last use).
+	var attachments []ChatAttachmentRef
+	for _, rawAttID := range req.AttachmentIDs {
+		docID := strings.TrimSpace(rawAttID)
+		if docID == "" {
+			continue
+		}
+		doc, found := s.knowledgeSvc.GetDocument(ra.wsID, docID)
+		if !found || doc == nil {
+			writeError(w, http.StatusNotFound, "attachment_not_found", "첨부한 자료를 찾을 수 없어요.")
+			return
+		}
+		if doc.Temporary {
+			if touched, tErr := s.knowledgeSvc.TouchTempAttachment(ra.wsID, docID); tErr == nil && touched != nil {
+				doc = touched
+			}
+		}
+		expStr := ""
+		if doc.ExpiresAt != nil && !doc.ExpiresAt.IsZero() {
+			expStr = doc.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		attachments = append(attachments, ChatAttachmentRef{
+			DocID:     doc.ID,
+			Filename:  doc.Filename,
+			Temporary: doc.Temporary,
+			ExpiresAt: expStr,
+		})
+	}
 
 	// F-301: Serialize Runs within the same conversation so concurrent turns never race.
-	convMu := s.acquireConversationLock(ra.wsID, agentID, req.ConversationID)
+	convMu := s.acquireConversationLock(ra.wsID, agentID, convID)
 	convMu.Lock()
 	defer convMu.Unlock()
 
@@ -2912,6 +3707,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		RequestedRevisionID:  strings.TrimSpace(req.RevisionID),
 		DelegatedFromAgentID: strings.TrimSpace(req.DelegatedFromAgentID),
 		InputText:            msg,
+		ActorAccountID:       ra.principal.AccountID,
+		ConversationID:       convID,
 	})
 	if !intakeDec.Accepted {
 		writeError(w, intakeDec.HTTPStatus, intakeDec.ErrorCode, intakeRejectionMessageKo(intakeDec.ErrorCode, intakeDec.Reason))
@@ -2947,111 +3744,62 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		}
 	}
 
-	// 1. Handle F-913 natural-language "잊어줘" / "forget" memory deletion!
+	// 1. Handle F-913 natural-language "잊어줘" / "forget" with mandatory 2-step confirmation card (ZERO immediate deletes!).
 	if knowledge.IsForgetRequest(msg) {
 		nowStr := s.clock().UTC().Format(time.RFC3339)
-		if req.IsTestRun {
-			// OD-43: Test Run MUST NOT physically delete real memories! Simulate safely.
-			reply := fmt.Sprintf("[시험 실행] 기억 삭제 요청을 시뮬레이션했어요. 실제 기억은 삭제되지 않았어요. %s", knowledge.RetainedAuditNoticeKo)
-			run := &Run{
-				ID:             newCoreID("run"),
-				WorkspaceID:    ra.wsID,
-				AgentID:        agentID,
-				AgentName:      ag.Name,
-				TriggerLabel:   "시험 실행",
-				InputText:      msg,
-				OutputText:     reply,
-				Status:         "completed",
-				IsTestRun:      true,
-				RevisionID:     ag.LiveRevisionID,
-				RevisionNumber: ag.LiveRevisionNumber,
-				BrainVersion:   ag.LiveBrainVersion,
-				DurationMs:     8,
-				StartedAt:      nowStr,
-				FinishedAt:     nowStr,
-				Steps: []RunStep{
-					{Stage: "trigger", Title: "시작", Status: "completed", Summary: "시험 실행: 기억 삭제 요청 접수"},
-					{Stage: "respond", Title: "답하기", Status: "completed", GuardVerdict: "allow", Summary: "시험 실행: 실제 기억 삭제 없이 시뮬레이션 완료 (OD-43)"},
-				},
-				ForgetReceipt: &ForgetReceiptDTO{
-					DeletedCount:   0,
-					RetainedNotice: knowledge.RetainedAuditNoticeKo,
-				},
-			}
-			s.bindIntakeRunID(intakeDec.Record.ID, run.ID)
-			s.recordRequestIDMapping(ra.wsID, agentID, requestID, run.ID)
-			s.recordRunAndChat(ra.wsID, agentID, msg, reply, run, true)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"reply":          reply,
-				"output_text":    reply,
-				"run":            run,
-				"forget_receipt": run.ForgetReceipt,
-			})
-			return
-		}
-
-		delIDs, err := s.knowledgeSvc.MatchMemoriesForForget(r.Context(), ra.wsID, agentID, msg)
+		card, err := s.createForgetCardForChat(r.Context(), ra, ag, convID, msg, req.IsTestRun)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "forget_failed", err.Error())
 			return
 		}
-		for _, delID := range delIDs {
-			if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
-				WorkspaceID: ra.wsID,
-				AssetKind:   "memory",
-				Table:       "app.agent_memory",
-				RecordID:    delID,
-			}); err != nil {
-				writeError(w, http.StatusInternalServerError, "forget_failed", err.Error())
-				return
-			}
+		trigLabel := "직접 대화"
+		prefix := ""
+		if req.IsTestRun {
+			trigLabel = "시험 실행"
+			prefix = "[시험 실행] "
 		}
-		receipt := knowledge.ForgetReceipt{
-			DeletedIDs:     delIDs,
-			DeletedCount:   len(delIDs),
-			RetainedNotice: knowledge.RetainedAuditNoticeKo,
+		var reply string
+		if card.RedirectToMemoryScreen {
+			reply = fmt.Sprintf("%s일치하는 항목이 %d건으로 많아요. 기억과 자료 관리 화면에서 항목을 확인한 뒤 한꺼번에 지워 주세요. %s", prefix, card.TotalMatched, knowledge.RetainedAuditNoticeKo)
+		} else if card.TotalMatched == 0 {
+			reply = fmt.Sprintf("%s지울 만한 기억이나 자료, 대화 내용을 찾지 못했어요. 기억과 자료 화면에서 직접 확인해 보세요. %s", prefix, knowledge.RetainedAuditNoticeKo)
+		} else {
+			reply = fmt.Sprintf("%s지울 후보 %d건(기억 %d · 자료 %d · 대화 %d)을 찾았어요. 아래 확인 카드에서 지울 항목을 고르고 확정해 주세요. 아직 아무것도 지워지지 않았어요.",
+				prefix, card.TotalMatched, len(card.Memories), len(card.Documents), len(card.Messages))
 		}
-		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
-			EventKind:      "memory_deleted",
-			WorkspaceID:    ra.wsID,
-			ActorKind:      "person",
-			ActorAccountID: ra.principal.AccountID,
-			TargetRefs:     []string{"agent:" + agentID},
-			Result:         "ok",
-		})
-		reply := fmt.Sprintf("요청하신 기억 %d건을 즉시 잊었어요. %s", receipt.DeletedCount, receipt.RetainedNotice)
 		run := &Run{
 			ID:             newCoreID("run"),
 			WorkspaceID:    ra.wsID,
 			AgentID:        agentID,
 			AgentName:      ag.Name,
-			TriggerLabel:   "직접 대화",
+			TriggerLabel:   trigLabel,
 			InputText:      msg,
 			OutputText:     reply,
 			Status:         "completed",
+			OverallStatus:  "completed",
+			IsTestRun:      req.IsTestRun,
 			RevisionID:     ag.LiveRevisionID,
 			RevisionNumber: ag.LiveRevisionNumber,
 			BrainVersion:   ag.LiveBrainVersion,
-			DurationMs:     12,
+			DurationMs:     10,
 			StartedAt:      nowStr,
 			FinishedAt:     nowStr,
 			Steps: []RunStep{
 				{Stage: "trigger", Title: "시작", Status: "completed", Summary: "기억 삭제 요청 접수"},
-				{Stage: "respond", Title: "답하기", Status: "completed", GuardVerdict: "allow", Summary: fmt.Sprintf("기억 %d건 즉시 삭제 완료", receipt.DeletedCount)},
+				{Stage: "respond", Title: "답하기", Status: "completed", GuardVerdict: "allow", Summary: fmt.Sprintf("삭제 확인 카드 생성 (후보 %d건 · 즉시 삭제 0건)", card.TotalMatched)},
 			},
-			ForgetReceipt: &ForgetReceiptDTO{
-				DeletedCount:   receipt.DeletedCount,
-				RetainedNotice: receipt.RetainedNotice,
-			},
+			ForgetCard: card,
 		}
 		s.bindIntakeRunID(intakeDec.Record.ID, run.ID)
 		s.recordRequestIDMapping(ra.wsID, agentID, requestID, run.ID)
-		s.recordRunAndChat(ra.wsID, agentID, msg, reply, run, false)
+		userMsgRec, asstMsgRec := s.recordRunAndChatDetailed(ra.wsID, agentID, convID, msg, reply, run, req.IsTestRun, false, attachments)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"reply":          reply,
-			"output_text":    reply,
-			"run":            run,
-			"forget_receipt": run.ForgetReceipt,
+			"reply":             reply,
+			"output_text":       reply,
+			"run":               run,
+			"forget_card":       card,
+			"user_message":      userMsgRec,
+			"assistant_message": asstMsgRec,
 		})
 		return
 	}
@@ -3067,7 +3815,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 			WorkspaceID:    ra.wsID,
 			AgentID:        agentID,
 			RevisionID:     spec.RevisionID,
-			ConversationID: req.ConversationID,
+			ConversationID: convID,
 			RequestID:      requestID,
 			ChainDepth:     req.ChainDepth,
 			TriggerKind:    "user_request",
@@ -3087,34 +3835,52 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 
 	endTime := s.clock().UTC()
 
-	// CP-35 / QA-12 / OD-134: Sanitize user message through GP-8 before persisting in run record,
-	// chat history, or auto-memory so D-C4 secrets/PII NEVER leak or poison subsequent runs.
+	// F-722 / CP-35 / QA-12 / OD-134: Prefer GP-1 SanitizedInput from engine, then enforce GP-8 static redaction
+	// before persisting user message in run record or chat history so raw D-C4 secrets/PII NEVER remain!
 	safeChatMsg := msg
 	safeMemMsg := msg
+	inputMasked := false
+	if trigResp != nil && strings.TrimSpace(trigResp.SanitizedInput) != "" && trigResp.SanitizedInput != msg {
+		safeChatMsg = trigResp.SanitizedInput
+		safeMemMsg = trigResp.SanitizedInput
+		inputMasked = true
+	}
 	allowAutoMem := true
 	if s.guardClient != nil {
-		if sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, msg); gErr != nil {
+		if sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, agentID, safeChatMsg); gErr != nil {
 			allowAutoMem = false
 		} else if !allowed {
 			allowAutoMem = false
+			inputMasked = true
 			if sanitized != "" {
 				safeChatMsg = sanitized
 			} else {
 				safeChatMsg = "[민감정보가 가려진 요청]"
 			}
 		} else if sanitized != "" {
+			if sanitized != safeChatMsg {
+				inputMasked = true
+			}
 			safeChatMsg = sanitized
 			safeMemMsg = sanitized
 		}
 	}
 
 	runObj := mapTriggerRespToRun(ra.wsID, ag, safeChatMsg, req.IsTestRun, startTime, endTime, trigResp)
+	if spec != nil {
+		if spec.RevisionNumber > 0 {
+			runObj.RevisionNumber = spec.RevisionNumber
+		}
+		if spec.BrainVersionNumber > 0 {
+			runObj.BrainVersion = spec.BrainVersionNumber
+		}
+	}
 	s.bindIntakeRunID(intakeDec.Record.ID, runObj.ID)
 	s.recordRequestIDMapping(ra.wsID, agentID, requestID, runObj.ID)
 
-	// Record any pending approval created by the Run.
+	// Record any pending approval created by the Run (NEVER on test runs per F-322!).
 	var storedAppr *Approval
-	if trigResp.PendingApproval != nil {
+	if !req.IsTestRun && trigResp.PendingApproval != nil {
 		storedAppr = approvalFromPendingRPC(ra.wsID, runObj.ID, agentID, ag.Name, trigResp.PendingApproval, s.clock().UTC())
 		runObj.PendingApprovalID = storedAppr.ID
 
@@ -3123,22 +3889,37 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 		s.mu.Unlock()
 
 		s.notifyRouter.Route(NotifyInput{
-			WorkspaceID:  ra.wsID,
-			AccountID:    ra.principal.AccountID,
-			AgentID:      agentID,
-			AgentName:    ag.Name,
-			EventKind:    "approval_request",
-			Title:        fmt.Sprintf("%s · 승인 요청", ag.Name),
-			Body:         fmt.Sprintf("%s 실행 전 확인이 필요해요.", storedAppr.ActionName),
-			TargetRef:    storedAppr.ID,
-			ApprovalID:   storedAppr.ID,
-			RunID:        runObj.ID,
-			SSEEventType: "approval_created",
-			Settings:     s.getUserSettings(ra.principal.AccountID),
+			WorkspaceID:     ra.wsID,
+			AccountID:       ra.principal.AccountID,
+			AgentID:         agentID,
+			AgentName:       ag.Name,
+			EventKind:       "approval_request",
+			Title:           fmt.Sprintf("%s · 승인 요청", ag.Name),
+			Body:            fmt.Sprintf("%s 실행 전 확인이 필요해요.", storedAppr.ActionName),
+			TargetRef:       storedAppr.ID,
+			ApprovalID:      storedAppr.ID,
+			RunID:           runObj.ID,
+			SSEEventType:    "approval_created",
+			RespondChannels: s.agentRespondChannels(ra.wsID, agentID),
+			Settings:        s.getUserSettings(ra.principal.AccountID),
 		})
 	}
 
-	s.recordRunAndChat(ra.wsID, agentID, safeChatMsg, runObj.OutputText, runObj, req.IsTestRun)
+	// F-906/F-907: Commit structured memory candidates BEFORE recording Run so SavedMemoryCount/Notice are included!
+	if !req.IsTestRun && runObj.Status == "completed" {
+		userFallback := ""
+		if allowAutoMem {
+			userFallback = safeMemMsg
+		}
+		_ = s.commitRunMemoryCandidates(r.Context(), ra.wsID, ag, runObj, trigResp, userFallback)
+	}
+
+	userMsgRec, asstMsgRec := s.recordRunAndChatDetailed(ra.wsID, agentID, convID, safeChatMsg, runObj.OutputText, runObj, req.IsTestRun, inputMasked, attachments)
+
+	// F-911: Build or roll over encrypted conversation summary on completed normal runs.
+	if !req.IsTestRun && runObj.Status == "completed" {
+		_, _ = s.maybeBuildConversationSummary(r.Context(), ra.wsID, agentID, convID)
+	}
 
 	// CP-12 Usage Metering & threshold notifications (80%/100%)
 	qVerdict, _, _ := s.usageMeter.RecordEvent(UsageEvent{
@@ -3167,37 +3948,42 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 			s.usageMeter.RecordPluginRun(ra.wsID, ra.principal.AccountID, pid, "")
 		}
 	}
-	if qVerdict.ThresholdHit == "80_pct" {
-		s.notifyRouter.Route(NotifyInput{
-			WorkspaceID: ra.wsID,
-			AccountID:   ra.principal.AccountID,
-			EventKind:   "quota_near_limit",
-			TargetRef:   "quota-80",
-			Settings:    s.getUserSettings(ra.principal.AccountID),
-		})
-	} else if qVerdict.ThresholdHit == "100_pct" {
-		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
-			EventKind:   "usage_limit_reached",
-			WorkspaceID: ra.wsID,
-			ActorKind:   "platform",
-			Result:      "ok",
-		})
-		s.notifyRouter.Route(NotifyInput{
-			WorkspaceID: ra.wsID,
-			AccountID:   ra.principal.AccountID,
-			EventKind:   "limit_reached_stopped",
-			TargetRef:   "quota-100",
-			Settings:    s.getUserSettings(ra.principal.AccountID),
-		})
-	}
-
-	// CP-35 Auto-remember on completed normal runs (NEVER on test runs, OD-43/OD-134, and NEVER raw secrets).
-	if !req.IsTestRun && runObj.Status == "completed" {
-		if allowAutoMem {
-			_, _ = s.knowledgeSvc.AutoRememberFromRun(r.Context(), ra.wsID, agentID, ag.Name, safeMemMsg, false)
+	if !req.IsTestRun {
+		if qVerdict.ThresholdHit == "80_pct" {
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID: ra.wsID,
+				AccountID:   ra.principal.AccountID,
+				EventKind:   "quota_near_limit",
+				TargetRef:   "quota-80",
+				Settings:    s.getUserSettings(ra.principal.AccountID),
+			})
+		} else if qVerdict.ThresholdHit == "100_pct" {
+			_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+				EventKind:   "usage_limit_reached",
+				WorkspaceID: ra.wsID,
+				ActorKind:   "platform",
+				Result:      "ok",
+			})
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID: ra.wsID,
+				AccountID:   ra.principal.AccountID,
+				EventKind:   "limit_reached_stopped",
+				TargetRef:   "quota-100",
+				Settings:    s.getUserSettings(ra.principal.AccountID),
+			})
 		}
-		for _, cand := range trigResp.MemoryCandidates {
-			_, _ = s.knowledgeSvc.AddMemory(r.Context(), ra.wsID, agentID, ag.Name, cand, manifest.ProvenanceModel, "self", "")
+		if runObj.TerminationReason == "사이트가 막음" {
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID:     ra.wsID,
+				AccountID:       ra.principal.AccountID,
+				AgentID:         agentID,
+				AgentName:       ag.Name,
+				EventKind:       "site_blocked_run_ended",
+				TargetRef:       runObj.ID,
+				RunID:           runObj.ID,
+				RespondChannels: s.agentRespondChannels(ra.wsID, agentID),
+				Settings:        s.getUserSettings(ra.principal.AccountID),
+			})
 		}
 	}
 	// Persist updated usage counters, notifications, and auto-remembered memories cleanly.
@@ -3210,9 +3996,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request, ra reqAuth, 
 	})
 
 	respMap := map[string]any{
-		"reply":       runObj.OutputText,
-		"output_text": runObj.OutputText,
-		"run":         runObj,
+		"reply":             runObj.OutputText,
+		"output_text":       runObj.OutputText,
+		"run":               runObj,
+		"user_message":      userMsgRec,
+		"assistant_message": asstMsgRec,
+		"sanitized_input":   safeChatMsg,
+		"input_masked":      inputMasked,
 	}
 	if storedAppr != nil {
 		respMap["pending_approval"] = storedAppr
@@ -3743,6 +4533,19 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ra
 
 	// F-313 MUST NOT 7: Never persist durable grants (Brain PolicyDo or site_grant audit) for test runs!
 	isTestRun := curRunCopy != nil && curRunCopy.IsTestRun
+	if !isTestRun && curRunCopy != nil && curRunCopy.Status == "completed" && resumeResp != nil {
+		if agObj, okAg := s.getWorkspaceAgent(ra.wsID, apprCopy.AgentID); okAg && agObj != nil {
+			if saved := s.commitRunMemoryCandidates(r.Context(), ra.wsID, agObj, curRunCopy, resumeResp, ""); saved > 0 {
+				s.mu.Lock()
+				if curRun := s.runs[curRunCopy.ID]; curRun != nil {
+					curRun.SavedMemoryCount = curRunCopy.SavedMemoryCount
+					curRun.SavedMemoryNotice = curRunCopy.SavedMemoryNotice
+				}
+				_ = s.saveSnapshotLocked()
+				s.mu.Unlock()
+			}
+		}
+	}
 	if !isTestRun && req.Decision == "approve" && req.Scope == "always" && !apprCopy.AlwaysApproveRequired && nextStatus == "approved" {
 		s.recordAlwaysGrantInBrain(r.Context(), ra, apprCopy)
 	}
@@ -4448,7 +5251,7 @@ func (s *Server) handleUpdateMemory(w http.ResponseWriter, r *http.Request, ra r
 	}
 	contentToSave := req.Content
 	if s.guardClient != nil && strings.TrimSpace(contentToSave) != "" {
-		sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, contentToSave)
+		sanitized, allowed, gErr := s.sanitizeForMemoryGP8(r.Context(), ra.wsID, "", contentToSave)
 		if gErr != nil {
 			writeError(w, http.StatusServiceUnavailable, "guard_unavailable", "기억 저장 안전 검사를 수행할 수 없어 저장을 막았어요.")
 			return
@@ -4536,7 +5339,71 @@ func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, ra r
 	})
 }
 
-// --- Notifications & Settings (CP-32) ---
+func (s *Server) handleBulkDeleteMemories(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	if !s.checkPermission(w, r, ra, PermAgentEdit) {
+		return
+	}
+	var req struct {
+		MemoryIDs []string `json:"memory_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if len(req.MemoryIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "empty_selection", "삭제할 기억을 하나 이상 선택해 주세요.")
+		return
+	}
+	items, err := s.knowledgeSvc.ListMemories(r.Context(), ra.wsID, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "memory_lookup_failed", err.Error())
+		return
+	}
+	owned := make(map[string]bool, len(items))
+	for _, it := range items {
+		owned[it.ID] = true
+	}
+	deletedIDs := make([]string, 0, len(req.MemoryIDs))
+	for _, rawID := range req.MemoryIDs {
+		mid := strings.TrimSpace(rawID)
+		if mid == "" || !owned[mid] {
+			continue
+		}
+		if err := s.retentionSvc.DeleteItem(r.Context(), retention.DeleteTarget{
+			WorkspaceID: ra.wsID,
+			AssetKind:   "memory",
+			Table:       "app.agent_memory",
+			RecordID:    mid,
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+			return
+		}
+		deletedIDs = append(deletedIDs, mid)
+	}
+	if len(deletedIDs) > 0 {
+		refs := make([]string, 0, len(deletedIDs))
+		for _, id := range deletedIDs {
+			refs = append(refs, "memory:"+id)
+		}
+		_, _ = s.auditSvc.Append(r.Context(), audit.AppendInput{
+			EventKind:      "memory_deleted",
+			WorkspaceID:    ra.wsID,
+			ActorKind:      "person",
+			ActorAccountID: ra.principal.AccountID,
+			TargetRefs:     refs,
+			Result:         "ok",
+		})
+		s.persistState()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":         true,
+		"deleted_count":   len(deletedIDs),
+		"deleted_ids":     deletedIDs,
+		"retained_notice": knowledge.RetainedAuditNoticeKo,
+	})
+}
+
+// --- Notifications & Settings (CP-32, F-702, F-723, F-727, F-731) ---
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
 	writeJSON(w, http.StatusOK, map[string]any{"notifications": s.notifyRouter.List(ra.wsID)})
@@ -4548,6 +5415,55 @@ func (s *Server) handleMarkNotificationsRead(w http.ResponseWriter, _ *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleDeleteNotification(w http.ResponseWriter, _ *http.Request, ra reqAuth, notifID string) {
+	notif, ok := s.notifyRouter.Get(ra.wsID, notifID)
+	if !ok || notif == nil {
+		writeError(w, http.StatusNotFound, "not_found", "알림을 찾을 수 없어요.")
+		return
+	}
+	// F-723 MUST NOT: Do not allow deleting a notification whose linked approval is still pending!
+	if notif.ApprovalID != "" {
+		s.mu.RLock()
+		appr := s.approvals[notif.ApprovalID]
+		pending := appr != nil && appr.WorkspaceID == ra.wsID && appr.Status == "pending"
+		s.mu.RUnlock()
+		if pending {
+			writeError(w, http.StatusConflict, "approval_pending", "아직 결정하지 않은 승인 요청 알림은 지울 수 없어요. 먼저 승인하거나 거절해 주세요.")
+			return
+		}
+	}
+	if _, deleted := s.notifyRouter.Delete(ra.wsID, notifID); !deleted {
+		writeError(w, http.StatusNotFound, "not_found", "알림을 찾을 수 없어요.")
+		return
+	}
+	s.persistState()
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": notifID})
+}
+
+func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request, ra reqAuth) {
+	validator := func(acctID, sessID, wsID string) bool {
+		if sessID != "" && !s.authSvc.IsSessionActive(acctID, sessID) {
+			return false
+		}
+		_, _, ok := s.resolveMembership(acctID, wsID)
+		return ok
+	}
+	s.notifyRouter.ServeStreamWithAuth(w, r, ra.principal.AccountID, ra.principal.SessionID, ra.wsID, validator, 5*time.Second)
+}
+
+func (s *Server) handleListWorkspaceTriggers(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
+	s.mu.RLock()
+	out := make([]*AgentTrigger, 0)
+	for _, tr := range s.triggers {
+		if tr != nil && tr.WorkspaceID == ra.wsID {
+			out = append(out, cloneTrigger(tr))
+		}
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	writeJSON(w, http.StatusOK, map[string]any{"triggers": out})
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request, ra reqAuth) {
 	writeJSON(w, http.StatusOK, s.getUserSettings(ra.principal.AccountID))
 }
@@ -4555,6 +5471,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request, ra re
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra reqAuth) {
 	var req struct {
 		Theme                   *string `json:"theme"`
+		FontSizeScale           *string `json:"font_size_scale"`
 		SoundEnabled            *bool   `json:"sound_enabled"`
 		QuietHoursEnabled       *bool   `json:"quiet_hours_enabled"`
 		QuietStart              *string `json:"quiet_start"`
@@ -4568,6 +5485,22 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	if req.Theme != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.Theme)) {
+		case "light", "dark", "system":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_theme", "테마는 light, dark 또는 system 중 하나여야 해요.")
+			return
+		}
+	}
+	if req.FontSizeScale != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.FontSizeScale)) {
+		case "normal", "large", "xlarge", "xxlarge":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_font_size", "글자 크기는 normal, large, xlarge, xxlarge 중 하나여야 해요.")
+			return
+		}
+	}
 	if req.Timezone != nil && strings.TrimSpace(*req.Timezone) != "" {
 		if _, err := ResolveTriggerLocation(*req.Timezone); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_timezone", err.Error())
@@ -4580,11 +5513,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra
 		cur = DefaultUserSettings()
 	}
 	if req.Theme != nil {
-		if *req.Theme == "dark" {
-			cur.Theme = "dark"
-		} else {
-			cur.Theme = "light"
-		}
+		cur.Theme = strings.ToLower(strings.TrimSpace(*req.Theme))
+	}
+	if req.FontSizeScale != nil {
+		cur.FontSizeScale = strings.ToLower(strings.TrimSpace(*req.FontSizeScale))
 	}
 	if req.SoundEnabled != nil {
 		cur.SoundEnabled = *req.SoundEnabled
@@ -4609,6 +5541,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, ra
 	}
 	if req.Timezone != nil {
 		cur.Timezone = strings.TrimSpace(*req.Timezone)
+	}
+	if cur.FontSizeScale == "" {
+		cur.FontSizeScale = "normal"
 	}
 	s.settingsByAcct[ra.principal.AccountID] = cur
 	_ = s.saveSnapshotLocked()
@@ -5334,10 +6269,89 @@ func (s *Server) getUserSettings(accountID string) *UserSettings {
 	st, ok := s.settingsByAcct[accountID]
 	s.mu.RUnlock()
 	if !ok || st.Theme == "" {
-		d := DefaultUserSettings()
-		return &d
+		st = DefaultUserSettings()
+	}
+	if st.FontSizeScale == "" {
+		st.FontSizeScale = "normal"
+	}
+	if strings.TrimSpace(st.Timezone) == "" {
+		if acct, okAcct := s.authSvc.GetAccount(accountID); okAcct && acct != nil && strings.TrimSpace(acct.Timezone) != "" {
+			st.Timezone = strings.TrimSpace(acct.Timezone)
+		} else {
+			st.Timezone = "Asia/Seoul"
+		}
 	}
 	return &st
+}
+
+func (s *Server) agentRespondChannels(wsID, agentID string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ag := s.agents[agentID]
+	if ag == nil || ag.WorkspaceID != wsID {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, b := range ag.Blocks {
+		if !b.Enabled || b.Kind != "channel" || b.Slot != "respond" {
+			continue
+		}
+		ch := strings.TrimSpace(b.BlockID)
+		if b.Config != nil {
+			if raw, ok := b.Config["channel"].(string); ok && strings.TrimSpace(raw) != "" {
+				ch = strings.TrimSpace(raw)
+			} else if raw, ok := b.Config["channel_kind"].(string); ok && strings.TrimSpace(raw) != "" {
+				ch = strings.TrimSpace(raw)
+			}
+		}
+		if ch == "" {
+			ch = strings.TrimSpace(b.PluginID)
+		}
+		if ch != "" && !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+func sanitizeDeviceLabel(ua string) string {
+	s := strings.TrimSpace(ua)
+	if s == "" {
+		return "웹 브라우저"
+	}
+	low := strings.ToLower(s)
+	browser := "웹 브라우저"
+	switch {
+	case strings.Contains(low, "edg/"):
+		browser = "Edge"
+	case strings.Contains(low, "chrome/") && !strings.Contains(low, "chromium"):
+		browser = "Chrome"
+	case strings.Contains(low, "safari/") && !strings.Contains(low, "chrome/"):
+		browser = "Safari"
+	case strings.Contains(low, "firefox/"):
+		browser = "Firefox"
+	case strings.Contains(low, "curl/"):
+		browser = "CLI/API"
+	}
+	osName := ""
+	switch {
+	case strings.Contains(low, "iphone") || strings.Contains(low, "ipad"):
+		osName = "iOS"
+	case strings.Contains(low, "android"):
+		osName = "Android"
+	case strings.Contains(low, "mac os x") || strings.Contains(low, "macintosh"):
+		osName = "macOS"
+	case strings.Contains(low, "windows"):
+		osName = "Windows"
+	case strings.Contains(low, "linux"):
+		osName = "Linux"
+	}
+	if osName != "" {
+		return browser + " (" + osName + ")"
+	}
+	return browser
 }
 
 func (s *Server) fetchSandboxStatus(ctx context.Context) SandboxStatusDTO {
@@ -5362,13 +6376,14 @@ func (s *Server) fetchSandboxStatus(ctx context.Context) SandboxStatusDTO {
 	}
 }
 
-func (s *Server) sanitizeForMemoryGP8(ctx context.Context, wsID, content string) (sanitized string, allowed bool, err error) {
+func (s *Server) sanitizeForMemoryGP8(ctx context.Context, wsID, agentID, content string) (sanitized string, allowed bool, err error) {
 	if s.guardClient == nil {
 		return content, true, nil
 	}
 	resp, err := s.callGuardCheck(ctx, rpc.GuardCheckReq{
 		GP:            rpc.GP8,
 		WorkspaceID:   wsID,
+		AgentID:       agentID,
 		Provenance:    manifest.ProvenanceOwner,
 		StorageTarget: "memory",
 		Content:       content,
@@ -5424,9 +6439,17 @@ func (s *Server) fetchGuardEvents(ctx context.Context, wsID string, limit int) [
 			s.mu.RLock()
 			out := make([]GuardEventDTO, 0, len(resp.Events))
 			for _, ev := range resp.Events {
+				agID := ev.AgentID
 				agName := ""
-				if ev.AgentID != "" {
-					if ag := s.agents[ev.AgentID]; ag != nil && ag.WorkspaceID == wsID {
+				// F-470: Resolve AgentID/AgentName from Run when Guard event only carries RunID!
+				if agID == "" && ev.RunID != "" {
+					if rObj := s.runs[ev.RunID]; rObj != nil && rObj.WorkspaceID == wsID {
+						agID = rObj.AgentID
+						agName = rObj.AgentName
+					}
+				}
+				if agID != "" && agName == "" {
+					if ag := s.agents[agID]; ag != nil && ag.WorkspaceID == wsID {
 						agName = ag.Name
 					}
 				}
@@ -5436,7 +6459,7 @@ func (s *Server) fetchGuardEvents(ctx context.Context, wsID string, limit int) [
 				}
 				out = append(out, GuardEventDTO{
 					ID:          ev.ID,
-					AgentID:     ev.AgentID,
+					AgentID:     agID,
 					AgentName:   agName,
 					RunID:       ev.RunID,
 					Stage:       string(ev.GP),
@@ -5539,6 +6562,10 @@ func validateAllowedDomainsF440(domains []string) error {
 }
 
 func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, revID, query string) (*rpc.AgentRuntimeSpec, error) {
+	return s.buildRuntimeSpecWithContext(ctx, wsID, ag, revID, query, "", "default")
+}
+
+func (s *Server) buildRuntimeSpecWithContext(ctx context.Context, wsID string, ag *Agent, revID, query, actorAccountID, conversationID string) (*rpc.AgentRuntimeSpec, error) {
 	rev, found := findRevision(ag.Revisions, revID)
 	if !found && len(ag.Revisions) > 0 {
 		rev = ag.Revisions[0]
@@ -5575,18 +6602,109 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 	history := append([]ChatMessageRecord(nil), s.chatHistory[wsID+":"+ag.ID]...)
 	wsConns := s.copyWorkspaceConnectionsLocked(wsID)
 	wsMPs := s.copyModelProvidersForWorkspaceLocked(wsID)
+	disableUserGuards := s.disableUserGuardBlocks
 	s.mu.RUnlock()
 
-	if len(history) > 12 {
-		history = history[len(history)-12:]
+	actorID := strings.TrimSpace(actorAccountID)
+	if actorID == "" {
+		actorID = strings.TrimSpace(ag.OwnerID)
+	}
+	if actorID == "" && ws != nil {
+		actorID = strings.TrimSpace(ws.OwnerID)
+	}
+	convID := strings.TrimSpace(conversationID)
+	if convID == "" {
+		convID = "default"
+	}
+
+	// Build rich ChatHistory for F-911 context assembly (including provenance, data_class, ExcludeFromContext, ExpiredAttachment).
+	if len(history) > 24 {
+		history = history[len(history)-24:]
 	}
 	chatMsgs := make([]rpc.ChatMessage, 0, len(history))
 	for _, h := range history {
-		chatMsgs = append(chatMsgs, rpc.ChatMessage{Role: h.Role, Content: h.Content})
+		if h.IsTestRun {
+			continue
+		}
+		expiredAtt := false
+		for _, att := range h.Attachments {
+			if att.Expired {
+				expiredAtt = true
+				break
+			}
+		}
+		prov := h.Provenance
+		if !prov.Valid() {
+			if h.Role == "user" {
+				prov = manifest.ProvenanceOwner
+			} else {
+				prov = manifest.ProvenanceModel
+			}
+		}
+		chatMsgs = append(chatMsgs, rpc.ChatMessage{
+			ID:                 h.ID,
+			Role:               h.Role,
+			Content:            h.Content,
+			Provenance:         prov,
+			DataClass:          h.DataClass,
+			ExcludeFromContext: h.ExcludeFromContext,
+			ExpiredAttachment:  expiredAtt,
+		})
 	}
 
-	// Retrieve top workspace knowledge snippets (always external provenance, OD-68).
-	kHits, _ := s.knowledgeSvc.SearchKnowledge(ctx, wsID, query, 4)
+	// F-911: Load prior encrypted conversation summary if available.
+	var priorSummary *rpc.ContextSnippet
+	if sum, okSum, sErr := s.knowledgeSvc.GetConversationSummary(ctx, wsID, convID); sErr == nil && okSum && sum != nil && strings.TrimSpace(sum.Text) != "" {
+		priorSummary = &rpc.ContextSnippet{
+			ID:         sum.ID,
+			Source:     "summary",
+			Text:       sum.Text,
+			Provenance: sum.Provenance,
+			DataClass:  sum.DataClass,
+		}
+	}
+
+	// F-124: Filter out disabled guard blocks, guard blocks in forbidden slots (context/think/act/record),
+	// and user guard blocks when OD-112 DisableUserGuardBlocks is active.
+	filteredBlocks := make([]RuntimeBlock, 0, len(rev.Blocks))
+	var allowedDocIDs []string
+	var allowedCollectionIDs []string
+	for _, b := range rev.Blocks {
+		if b.Kind == "guard" {
+			switch b.Slot {
+			case "context", "think", "act", "record":
+				continue
+			}
+			if disableUserGuards && !b.IsDefaultGuard {
+				continue
+			}
+		}
+		if b.Enabled && b.Kind == "knowledge" && b.Config != nil {
+			allowedDocIDs = append(allowedDocIDs, extractStringSlice(b.Config["doc_ids"])...)
+			allowedCollectionIDs = append(allowedCollectionIDs, extractStringSlice(b.Config["collection_ids"])...)
+			if singleDoc, ok := b.Config["doc_id"].(string); ok && strings.TrimSpace(singleDoc) != "" {
+				allowedDocIDs = append(allowedDocIDs, strings.TrimSpace(singleDoc))
+			}
+			if singleCol, ok := b.Config["collection_id"].(string); ok && strings.TrimSpace(singleCol) != "" {
+				allowedCollectionIDs = append(allowedCollectionIDs, strings.TrimSpace(singleCol))
+			}
+		}
+		filteredBlocks = append(filteredBlocks, b)
+	}
+
+	// F-904: Pre-rank permission-filtered knowledge search (actor + agent + collection + temp conv boundary!).
+	kHits, idxStateID, kErr := s.knowledgeSvc.SearchKnowledgeFiltered(ctx, knowledge.SearchFilter{
+		WorkspaceID:          wsID,
+		AgentID:              ag.ID,
+		ActorAccountID:       actorID,
+		ConversationID:       convID,
+		Query:                query,
+		AllowedDocIDs:        allowedDocIDs,
+		AllowedCollectionIDs: allowedCollectionIDs,
+		ExcludeSuspicious:    ag.ExcludeSuspiciousDocs,
+		TopK:                 10,
+	})
+	kSearchFailed := kErr != nil
 	kSnips := make([]rpc.ContextSnippet, 0, len(kHits))
 	for _, h := range kHits {
 		kSnips = append(kSnips, rpc.ContextSnippet{
@@ -5595,19 +6713,35 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 			Text:       h.Text,
 			Provenance: manifest.ProvenanceExternal,
 			DataClass:  h.DataClass,
+			Score:      h.Score,
 		})
 	}
 
-	// Retrieve unexpired agent memories.
-	mems, _ := s.knowledgeSvc.ListMemories(ctx, wsID, ag.ID)
-	mSnips := make([]rpc.ContextSnippet, 0, min(len(mems), 6))
-	for i := 0; i < len(mems) && i < 6; i++ {
+	// F-908 / F-914: Relevance-filtered active memories (enforcing third-party min relevance & agent exclusion flags).
+	memHits, _ := s.knowledgeSvc.SearchRelevantMemories(ctx, knowledge.MemorySearchFilter{
+		WorkspaceID:       wsID,
+		AgentID:           ag.ID,
+		QueryText:         query,
+		ExcludeExternal:   ag.ExcludeExternalMemories,
+		ExcludeSuspicious: ag.ExcludeSuspiciousDocs,
+		MaxResults:        8,
+	})
+	mSnips := make([]rpc.ContextSnippet, 0, len(memHits))
+	for _, mh := range memHits {
+		if mh.Item == nil {
+			continue
+		}
 		mSnips = append(mSnips, rpc.ContextSnippet{
-			ID:         mems[i].ID,
-			Source:     "memory",
-			Text:       mems[i].Content,
-			Provenance: mems[i].Provenance,
-			DataClass:  mems[i].DataClass,
+			ID:           mh.Item.ID,
+			Source:       "memory",
+			Text:         mh.Item.Content,
+			Provenance:   mh.Item.Provenance,
+			DataClass:    mh.Item.DataClass,
+			Usage:        mh.Item.Usage,
+			Subject:      mh.Item.Subject,
+			SubjectLabel: mh.Item.SubjectLabel,
+			Score:        mh.Score,
+			Suspicion:    mh.Item.Suspicion,
 		})
 	}
 
@@ -5625,18 +6759,22 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 	}
 
 	spec := &rpc.AgentRuntimeSpec{
-		AgentID:           ag.ID,
-		AgentName:         ag.Name,
-		RevisionID:        rev.ID,
-		RevisionNumber:    rev.RevisionNumber,
-		AutonomyLevel:     ag.AutonomyLevel,
-		WorkspaceCap:      wsCap,
-		Locale:            wsLocale,
-		Timezone:          wsTimezone,
-		Blocks:            blocksToRPC(wsID, ag.ID, rev.Blocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
-		KnowledgeSnippets: kSnips,
-		MemorySnippets:    mSnips,
-		ChatHistory:       chatMsgs,
+		AgentID:               ag.ID,
+		AgentName:             ag.Name,
+		RevisionID:            rev.ID,
+		RevisionNumber:        rev.RevisionNumber,
+		AutonomyLevel:         ag.AutonomyLevel,
+		WorkspaceCap:          wsCap,
+		Locale:                wsLocale,
+		Timezone:              wsTimezone,
+		ModelMaxInputTokens:   8192,
+		PriorSummary:          priorSummary,
+		KnowledgeIndexStateID: idxStateID,
+		KnowledgeSearchFailed: kSearchFailed,
+		Blocks:                blocksToRPC(wsID, ag.ID, filteredBlocks, s.marketSvc, wsConns, wsMPs, s.clock().UTC()),
+		KnowledgeSnippets:     kSnips,
+		MemorySnippets:        mSnips,
+		ChatHistory:           chatMsgs,
 	}
 	if bVer != nil {
 		spec.BrainVersionID = bVer.ID
@@ -5649,6 +6787,11 @@ func (s *Server) buildRuntimeSpec(ctx context.Context, wsID string, ag *Agent, r
 		spec.PolicyDont = append([]string(nil), bVer.PolicyDont...)
 		spec.PolicyAskFirst = append([]string(nil), bVer.PolicyAskFirst...)
 		spec.AllowedDomains = append([]string(nil), bVer.AllowedDomains...)
+		spec.UnparsedChunks = append([]string(nil), bVer.UnparsedChunks...)
+		if bVer.Budgets != nil {
+			budCopy := *bVer.Budgets
+			spec.Budgets = &budCopy
+		}
 	}
 	return spec, nil
 }
@@ -5721,41 +6864,53 @@ func (s *Server) runLocalFallback(ctx context.Context, wsID string, spec *rpc.Ag
 }
 
 func (s *Server) recordRunAndChat(wsID, agentID, userMsg, reply string, runObj *Run, isTest bool) {
+	_, _ = s.recordRunAndChatDetailed(wsID, agentID, "default", userMsg, reply, runObj, isTest, false, nil)
+}
+
+func (s *Server) recordRunAndChatDetailed(wsID, agentID, convID, userMsg, reply string, runObj *Run, isTest, inputMasked bool, attachments []ChatAttachmentRef) (ChatMessageRecord, ChatMessageRecord) {
 	nowStr := s.clock().UTC().Format(time.RFC3339)
 	key := wsID + ":" + agentID
 
+	userRec := ChatMessageRecord{
+		ID:             newCoreID("msg"),
+		ConversationID: convID,
+		Role:           "user",
+		Content:        userMsg,
+		Provenance:     manifest.ProvenanceOwner,
+		Timestamp:      nowStr,
+		IsTestRun:      isTest,
+		InputMasked:    inputMasked,
+		Attachments:    append([]ChatAttachmentRef(nil), attachments...),
+	}
+	asstRec := ChatMessageRecord{
+		ID:             newCoreID("msg"),
+		ConversationID: convID,
+		Role:           "assistant",
+		Content:        reply,
+		Provenance:     manifest.ProvenanceModel,
+		Timestamp:      nowStr,
+		RunID:          runObj.ID,
+		IsTestRun:      isTest,
+	}
+
 	s.mu.Lock()
 	s.runs[runObj.ID] = runObj
-	if ag := s.agents[agentID]; ag != nil {
-		ag.LastRunStatus = runObj.Status
-		ag.LastRunAt = nowStr
+	// F-322: Test runs NEVER mutate agent operational LastRunStatus/LastRunAt!
+	if !isTest {
+		if ag := s.agents[agentID]; ag != nil {
+			ag.LastRunStatus = runObj.Status
+			ag.LastRunAt = nowStr
+		}
 	}
 	hist := s.chatHistory[key]
-	hist = append(hist,
-		ChatMessageRecord{
-			ID:         newCoreID("msg"),
-			Role:       "user",
-			Content:    userMsg,
-			Provenance: manifest.ProvenanceOwner,
-			Timestamp:  nowStr,
-			IsTestRun:  isTest,
-		},
-		ChatMessageRecord{
-			ID:         newCoreID("msg"),
-			Role:       "assistant",
-			Content:    reply,
-			Provenance: manifest.ProvenanceModel,
-			Timestamp:  nowStr,
-			RunID:      runObj.ID,
-			IsTestRun:  isTest,
-		},
-	)
+	hist = append(hist, userRec, asstRec)
 	if len(hist) > 200 {
 		hist = hist[len(hist)-200:]
 	}
 	s.chatHistory[key] = hist
 	_ = s.saveSnapshotLocked()
 	s.mu.Unlock()
+	return userRec, asstRec
 }
 
 func mapTriggerRespToRun(wsID string, ag *Agent, input string, isTest bool, started, finished time.Time, resp *rpc.TriggerRunResp) *Run {
@@ -5772,22 +6927,33 @@ func mapTriggerRespToRun(wsID string, ag *Agent, input string, isTest bool, star
 		dur = max(1, finished.Sub(started).Milliseconds())
 	}
 	return &Run{
-		ID:             runID,
-		WorkspaceID:    wsID,
-		AgentID:        ag.ID,
-		AgentName:      ag.Name,
-		TriggerLabel:   trigLabel,
-		InputText:      input,
-		OutputText:     resp.ResponseText,
-		Status:         resp.Status,
-		IsTestRun:      isTest,
-		RevisionID:     resp.RevisionID,
-		RevisionNumber: ag.LiveRevisionNumber,
-		BrainVersion:   ag.LiveBrainVersion,
-		DurationMs:     dur,
-		StartedAt:      started.UTC().Format(time.RFC3339),
-		FinishedAt:     finished.UTC().Format(time.RFC3339),
-		Steps:          mapRPCSteps(resp.Steps),
+		ID:                    runID,
+		WorkspaceID:           wsID,
+		AgentID:               ag.ID,
+		AgentName:             ag.Name,
+		TriggerLabel:          trigLabel,
+		InputText:             input,
+		OutputText:            resp.ResponseText,
+		Status:                resp.Status,
+		OverallStatus:         resp.OverallStatus,
+		TerminationReason:     resp.TerminationReason,
+		ExternalReadMark:      resp.ExternalReadMark,
+		IsTestRun:             isTest,
+		RevisionID:            resp.RevisionID,
+		RevisionNumber:        ag.LiveRevisionNumber,
+		BrainVersion:          ag.LiveBrainVersion,
+		DurationMs:            dur,
+		PromptTokens:          resp.PromptTokens,
+		OutputTokens:          resp.OutputTokens,
+		GuardBlocks:           resp.GuardBlocks,
+		StartedAt:             started.UTC().Format(time.RFC3339),
+		FinishedAt:            finished.UTC().Format(time.RFC3339),
+		Steps:                 mapRPCSteps(resp.Steps),
+		SimulatedActions:      append([]rpc.SimulatedAction(nil), resp.SimulatedActions...),
+		WouldRequireApprovals: append([]rpc.WouldApproveRecord(nil), resp.WouldRequireApprovals...),
+		FilteredInstructions:  append([]rpc.FilteredInstruction(nil), resp.FilteredInstructions...),
+		ContextUsedItemIDs:    append([]string(nil), resp.ContextUsedItemIDs...),
+		ContextIndexStateID:   resp.ContextIndexStateID,
 	}
 }
 

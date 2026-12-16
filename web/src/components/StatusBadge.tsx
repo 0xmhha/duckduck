@@ -4,6 +4,7 @@ import {
   CheckCircleIcon,
   ClockIcon,
   HandIcon,
+  HelpCircleIcon,
   InfoIcon,
   LockIcon,
   ShieldIcon,
@@ -11,7 +12,17 @@ import {
 } from "./Icons";
 
 export type BadgeVariant = "neutral" | "attention" | "success" | "warning" | "danger" | "info";
-export type BadgeIconKind = "auto" | "shield" | "hand" | "lock" | "check" | "warn" | "danger" | "info" | "clock";
+export type BadgeIconKind =
+  | "auto"
+  | "shield"
+  | "hand"
+  | "lock"
+  | "check"
+  | "warn"
+  | "danger"
+  | "info"
+  | "clock"
+  | "question";
 
 export interface StatusBadgeProps {
   variant: BadgeVariant;
@@ -48,6 +59,7 @@ export function StatusBadge({ variant, label, icon = "auto" }: StatusBadgeProps)
       {resolvedIcon === "danger" && <XCircleIcon size={15} />}
       {resolvedIcon === "info" && <InfoIcon size={15} />}
       {resolvedIcon === "clock" && <ClockIcon size={15} />}
+      {resolvedIcon === "question" && <HelpCircleIcon size={15} />}
       <span>{label}</span>
     </span>
   );

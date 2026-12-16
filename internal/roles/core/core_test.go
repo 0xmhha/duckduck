@@ -487,10 +487,17 @@ func TestFullAgentBrainAssemblyLifecycle(t *testing.T) {
 		t.Fatalf("add connection expected 201, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// F-103 Agent Delete
+	// F-103 Agent Delete: soft-delete hides agent (404), then ?immediate=true runs physical cascade!
 	rec = cli.do(http.MethodDelete, "/api/v1/agents/"+ag.ID, nil, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("delete agent expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("soft-delete agent expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = cli.do(http.MethodGet, "/api/v1/agents/"+ag.ID, nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("deleting agent expected 404, got %d", rec.Code)
+	}
+	rec = cli.do(http.MethodDelete, "/api/v1/agents/"+ag.ID+"?immediate=true", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("immediate delete agent expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	// Agent must be gone (404), Brain versions gone, while workspace Knowledge & Connection remain!
 	if rec = cli.do(http.MethodGet, "/api/v1/agents/"+ag.ID, nil, nil); rec.Code != http.StatusNotFound {
@@ -929,12 +936,13 @@ func TestKnowledgeImmediateDeleteAndMemoryForget(t *testing.T) {
 		t.Fatalf("F-914 3rd-party PII promotion failed: %+v", thirdPartyMem)
 	}
 
-	// Natural-language "이거 잊어줘" Forget via Chat API (F-913, OD-69)
+	// Natural-language "이거 잊어줘" 2-step Forget via Chat API (F-913, OD-69)
 	rec = cli.do(http.MethodPost, "/api/v1/agents", map[string]any{
 		"name": "기억 도우미", "template_id": "blank", "autonomy_level": "L1",
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// Test Run MUST NOT auto-write memory (OD-43)
 	cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
@@ -956,23 +964,42 @@ func TestKnowledgeImmediateDeleteAndMemoryForget(t *testing.T) {
 		t.Fatal("OD-134 expected normal run to auto-write memory")
 	}
 
-	// Say "이거 잊어줘" -> erases memory & returns OD-69 retained audit notice!
+	// Say "이거 잊어줘" -> Step 1 creates ForgetCard with ZERO immediate deletions (F-913)!
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
 		"message": "이거 잊어줘",
 	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("forget chat expected 200, got %d", rec.Code)
+		t.Fatalf("forget chat expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var forgetResp struct {
-		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	var forgetCardResp struct {
+		ForgetCard *core.ForgetCard `json:"forget_card"`
 	}
-	decodeBody(t, rec, &forgetResp)
-	if forgetResp.ForgetReceipt == nil || forgetResp.ForgetReceipt.DeletedCount == 0 || !strings.Contains(forgetResp.ForgetReceipt.RetainedNotice, "감사 로그") {
-		t.Fatalf("F-913/OD-69 forget receipt missing or invalid: %+v", forgetResp.ForgetReceipt)
+	decodeBody(t, rec, &forgetCardResp)
+	if forgetCardResp.ForgetCard == nil || len(forgetCardResp.ForgetCard.Memories) == 0 {
+		t.Fatalf("F-913 expected forget_card with matched memories, got %+v", forgetCardResp.ForgetCard)
+	}
+	if stillPresent, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID); len(stillPresent) == 0 {
+		t.Fatal("F-913 violated: forget card MUST NOT delete memories before user confirmation!")
+	}
+	// Step 2: Confirm selected memory deletion via dedicated endpoint -> erases memory & returns OD-69 retained audit notice!
+	memIDsToDelete := make([]string, 0, len(forgetCardResp.ForgetCard.Memories))
+	for _, it := range forgetCardResp.ForgetCard.Memories {
+		memIDsToDelete = append(memIDsToDelete, it.ID)
+	}
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/forget/"+forgetCardResp.ForgetCard.ID+"/confirm", map[string]any{
+		"memory_ids": memIDsToDelete,
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm forget card expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var forgetReceipt core.ForgetReceiptDTO
+	decodeBody(t, rec, &forgetReceipt)
+	if forgetReceipt.DeletedCount == 0 || !strings.Contains(forgetReceipt.RetainedNotice, "감사 로그") {
+		t.Fatalf("F-913/OD-69 forget receipt missing or invalid: %+v", forgetReceipt)
 	}
 	memsAfterForget, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
 	if len(memsAfterForget) != 0 {
-		t.Fatalf("F-913 expected 0 remaining memories after forget, got %d", len(memsAfterForget))
+		t.Fatalf("F-913 expected 0 remaining memories after forget confirm, got %d", len(memsAfterForget))
 	}
 }
 
@@ -1685,6 +1712,7 @@ func TestRestartPersistenceAndExpiredLogout(t *testing.T) {
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// Upload knowledge doc, add memory, install & rate plugin, add OpenAI connection, update all 8 settings
 	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
@@ -1910,6 +1938,7 @@ func TestMemoryPatchNonDestructiveAndTestRunForget(t *testing.T) {
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	ctx := context.Background()
 	m1, err := srv.Knowledge().AddMemory(ctx, wsID, ag.ID, ag.Name, "나는 에스프레소를 좋아해", manifest.ProvenanceOwner, "self", "")
@@ -1941,7 +1970,7 @@ func TestMemoryPatchNonDestructiveAndTestRunForget(t *testing.T) {
 		t.Fatalf("missing memory update expected 404, got %d", r.Code)
 	}
 
-	// OD-43 Test-Run Forget Protection: is_test_run=true MUST NOT delete ANY real memory!
+	// OD-43 Test-Run Forget Protection: is_test_run=true creates simulated card & NEVER deletes ANY real memory!
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
 		"message":     "라떼 잊어줘",
 		"is_test_run": true,
@@ -1949,50 +1978,73 @@ func TestMemoryPatchNonDestructiveAndTestRunForget(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("test-run forget expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var testForgetResp struct {
-		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	var testCardResp struct {
+		ForgetCard *core.ForgetCard `json:"forget_card"`
 	}
-	decodeBody(t, rec, &testForgetResp)
-	if testForgetResp.ForgetReceipt == nil || testForgetResp.ForgetReceipt.DeletedCount != 0 {
-		t.Fatalf("OD-43 violated: test-run forget must report deleted_count=0, got %+v", testForgetResp.ForgetReceipt)
+	decodeBody(t, rec, &testCardResp)
+	if testCardResp.ForgetCard == nil || !testCardResp.ForgetCard.IsTestRun {
+		t.Fatalf("OD-43 expected test-run forget_card, got %+v", testCardResp.ForgetCard)
+	}
+	// Confirming a test-run forget card simulates deletion only (deleted_count=0, simulated=true)!
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/forget/"+testCardResp.ForgetCard.ID+"/confirm", map[string]any{
+		"memory_ids": []string{m1.ID},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm test-run forget expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var testForgetReceipt core.ForgetReceiptDTO
+	decodeBody(t, rec, &testForgetReceipt)
+	if testForgetReceipt.DeletedCount != 0 || !testForgetReceipt.Simulated {
+		t.Fatalf("OD-43 violated: test-run forget confirm must simulate with deleted_count=0, got %+v", testForgetReceipt)
 	}
 	memsAfterTest, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
 	if len(memsAfterTest) != 2 {
 		t.Fatalf("OD-43 violated: test-run forget deleted real memories! remaining=%d", len(memsAfterTest))
 	}
 
-	// Non-destructive Forget: unmatched specific keyword MUST delete 0 memories (never wipe unrelated!)
+	// Non-destructive Forget: unmatched specific keyword MUST match 0 memories (never wipe unrelated!)
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
 		"message": "우주선 잊어줘",
 	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("unmatched forget expected 200, got %d", rec.Code)
+		t.Fatalf("unmatched forget expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var unmatchedResp struct {
-		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+		ForgetCard *core.ForgetCard `json:"forget_card"`
 	}
 	decodeBody(t, rec, &unmatchedResp)
-	if unmatchedResp.ForgetReceipt == nil || unmatchedResp.ForgetReceipt.DeletedCount != 0 {
-		t.Fatalf("non-destructive forget expected deleted_count=0 for unmatched keyword, got %+v", unmatchedResp.ForgetReceipt)
+	if unmatchedResp.ForgetCard == nil || len(unmatchedResp.ForgetCard.Memories) != 0 {
+		t.Fatalf("non-destructive forget expected 0 matched memories for unmatched keyword, got %+v", unmatchedResp.ForgetCard)
 	}
 	memsAfterUnmatched, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
 	if len(memsAfterUnmatched) != 2 {
 		t.Fatalf("non-destructive forget wiped unrelated memories! remaining=%d", len(memsAfterUnmatched))
 	}
 
-	// Matched specific keyword deletes ONLY the matching memory (m1), preserving m2!
+	// Matched specific keyword surfaces ONLY m1 in ForgetCard, and confirming deletes ONLY m1, preserving m2!
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{
 		"message": "라떼 잊어줘",
 	}, nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("matched forget expected 200, got %d", rec.Code)
+		t.Fatalf("matched forget expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var matchedResp struct {
-		ForgetReceipt *core.ForgetReceiptDTO `json:"forget_receipt"`
+	var matchedCardResp struct {
+		ForgetCard *core.ForgetCard `json:"forget_card"`
 	}
-	decodeBody(t, rec, &matchedResp)
-	if matchedResp.ForgetReceipt == nil || matchedResp.ForgetReceipt.DeletedCount != 1 {
-		t.Fatalf("matched forget expected deleted_count=1, got %+v", matchedResp.ForgetReceipt)
+	decodeBody(t, rec, &matchedCardResp)
+	if matchedCardResp.ForgetCard == nil || len(matchedCardResp.ForgetCard.Memories) != 1 || matchedCardResp.ForgetCard.Memories[0].ID != m1.ID {
+		t.Fatalf("matched forget card expected only m1 (%s), got %+v", m1.ID, matchedCardResp.ForgetCard)
+	}
+	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/forget/"+matchedCardResp.ForgetCard.ID+"/confirm", map[string]any{
+		"memory_ids": []string{m1.ID},
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm matched forget expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var matchedReceipt core.ForgetReceiptDTO
+	decodeBody(t, rec, &matchedReceipt)
+	if matchedReceipt.DeletedCount != 1 {
+		t.Fatalf("matched forget confirm expected deleted_count=1, got %+v", matchedReceipt)
 	}
 	memsRemaining, _ := srv.Knowledge().ListMemories(ctx, wsID, ag.ID)
 	if len(memsRemaining) != 1 || memsRemaining[0].ID != m2.ID {
@@ -2085,6 +2137,7 @@ func TestPreviewRunAndScheduleWebhookTriggers(t *testing.T) {
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// 2. F-302 Schedule trigger: invalid cron rejected (400), valid cron created (201) and fires on due tick!
 	if r := cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/triggers", map[string]any{
@@ -2211,13 +2264,13 @@ func TestFailClosedKnowledgeUploadAndCompare(t *testing.T) {
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
 
-	// 1. Knowledge upload > 25 MiB rejected with 400 file_too_large (F-530 Step 1)!
+	// 1. Knowledge upload > 25 MiB rejected with 413 file_too_large (F-530 Step 1 / F-901)!
 	bigContent := strings.Repeat("a", (25<<20)+16)
 	rec = cli.do(http.MethodPost, "/api/v1/knowledge", map[string]any{
 		"filename": "huge.txt", "content": bigContent,
 	}, nil)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "file_too_large") {
-		t.Fatalf("oversized knowledge upload expected 400 file_too_large, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "file_too_large") {
+		t.Fatalf("oversized knowledge upload expected 413 file_too_large, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 2. Knowledge upload when sandboxd errors MUST fail closed with 503 sandbox_unavailable!
@@ -2353,6 +2406,7 @@ func TestDecideApprovalEditChainedAlwaysAndEngineHooks(t *testing.T) {
 	}, nil)
 	var ag core.Agent
 	decodeBody(t, rec, &ag)
+	cli.do(http.MethodPatch, "/api/v1/agents/"+ag.ID, map[string]any{"state": "active"}, nil)
 
 	// Trigger initial chat -> creates rich guard_block_choice approval "blk-1"
 	rec = cli.do(http.MethodPost, "/api/v1/agents/"+ag.ID+"/chat", map[string]any{

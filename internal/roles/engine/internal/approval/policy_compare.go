@@ -5,7 +5,9 @@
 package approval
 
 import (
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/0xmhha/duckduck/internal/contracts/rpc"
@@ -29,7 +31,20 @@ type PolicyRuleSet struct {
 	PolicyDont     []string               `json:"policy_dont,omitempty"`
 	PolicyAskFirst []string               `json:"policy_ask_first,omitempty"`
 	AllowedDomains []string               `json:"allowed_domains,omitempty"`
+	Budgets        *rpc.RunBudgetConfig   `json:"budgets,omitempty"`
 }
+
+// Canonical F-318 budget defaults used when one side omits a limit (0 = default).
+const (
+	defaultBudgetMaxSteps        = 50
+	defaultBudgetMaxActiveSec    = 600
+	defaultBudgetMaxWallClockSec = 86400
+	defaultBudgetMaxTokens       = 200_000
+	defaultBudgetMaxCostKRW      = 1000.0
+	defaultBudgetDailyRuns       = 200
+	defaultBudgetDailyCostKRW    = 10_000.0
+	defaultBudgetActionRate      = 60
+)
 
 // CompareWakeupPolicies compares pinned vs current live policies monotonically (OD-129, OD-137).
 //   - If current ONLY tightened (lower autonomy/cap, fewer allowed domains, added PolicyDont/PolicyAskFirst):
@@ -164,6 +179,21 @@ func CompareWakeupPolicies(pinned, current PolicyRuleSet) (WakeupPolicyVerdict, 
 		})
 	}
 
+	// 6. Budgets (F-215 5th structural condition: lowered limit tightens; raised/removed limit relaxes).
+	if pinned.Budgets != nil || current.Budgets != nil {
+		bTight, bRelax, bInvalid, bDiffs := compareBudgetConfigs(pinned.Budgets, current.Budgets)
+		diffs = append(diffs, bDiffs...)
+		if bInvalid {
+			return WakeupIncomparable, diffs
+		}
+		if bTight {
+			tightened = true
+		}
+		if bRelax {
+			relaxed = true
+		}
+	}
+
 	switch {
 	case tightened && relaxed:
 		return WakeupIncomparable, diffs
@@ -176,7 +206,8 @@ func CompareWakeupPolicies(pinned, current PolicyRuleSet) (WakeupPolicyVerdict, 
 
 // MergeIncomparablePolicies constructs the conservative fail-safe PolicyRuleSet applied when
 // a user explicitly chooses to continue a Run after an incomparable policy change (OD-139, TC-307-11):
-// effective autonomy drops to L0, prohibitions & ask-first rules are unioned, and allowed domains are intersected.
+// effective autonomy drops to L0, prohibitions & ask-first rules are unioned, allowed domains are intersected,
+// and budget limits take the elementwise minimum of positive limits.
 func MergeIncomparablePolicies(pinned, current PolicyRuleSet) PolicyRuleSet {
 	wsCap := pinned.WorkspaceCap
 	if pw, ok1 := autonomyRank(pinned.WorkspaceCap); ok1 {
@@ -191,6 +222,159 @@ func MergeIncomparablePolicies(pinned, current PolicyRuleSet) PolicyRuleSet {
 		PolicyDont:     unionCleanStrings(pinned.PolicyDont, current.PolicyDont),
 		PolicyAskFirst: unionCleanStrings(pinned.PolicyAskFirst, current.PolicyAskFirst),
 		AllowedDomains: intersectCleanStrings(pinned.AllowedDomains, current.AllowedDomains),
+		Budgets:        mergeBudgetConfigs(pinned.Budgets, current.Budgets),
+	}
+}
+
+// CloneBudgetConfig returns a deep copy of b (nil-safe).
+func CloneBudgetConfig(b *rpc.RunBudgetConfig) *rpc.RunBudgetConfig {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
+}
+
+func compareBudgetConfigs(pinned, current *rpc.RunBudgetConfig) (tightened, relaxed, invalid bool, diffs []rpc.PolicyDiffItem) {
+	var p, c rpc.RunBudgetConfig
+	if pinned != nil {
+		p = *pinned
+	}
+	if current != nil {
+		c = *current
+	}
+
+	compareInt := func(field string, pv, cv, def int) {
+		if pv < 0 || cv < 0 {
+			invalid = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.Itoa(pv),
+				Live:   strconv.Itoa(cv),
+			})
+			return
+		}
+		if pv == 0 && cv == 0 {
+			return
+		}
+		pe, ce := pv, cv
+		if pe == 0 {
+			pe = def
+		}
+		if ce == 0 {
+			ce = def
+		}
+		if ce < pe {
+			tightened = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.Itoa(pe),
+				Live:   strconv.Itoa(ce),
+			})
+		} else if ce > pe {
+			relaxed = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.Itoa(pe),
+				Live:   strconv.Itoa(ce),
+			})
+		}
+	}
+
+	compareFloat := func(field string, pv, cv, def float64) {
+		if math.IsNaN(pv) || math.IsInf(pv, 0) || pv < 0 || math.IsNaN(cv) || math.IsInf(cv, 0) || cv < 0 {
+			invalid = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.FormatFloat(pv, 'f', -1, 64),
+				Live:   strconv.FormatFloat(cv, 'f', -1, 64),
+			})
+			return
+		}
+		if pv == 0 && cv == 0 {
+			return
+		}
+		pe, ce := pv, cv
+		if pe == 0 {
+			pe = def
+		}
+		if ce == 0 {
+			ce = def
+		}
+		if ce < pe {
+			tightened = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.FormatFloat(pe, 'f', -1, 64),
+				Live:   strconv.FormatFloat(ce, 'f', -1, 64),
+			})
+		} else if ce > pe {
+			relaxed = true
+			diffs = append(diffs, rpc.PolicyDiffItem{
+				Field:  field,
+				Pinned: strconv.FormatFloat(pe, 'f', -1, 64),
+				Live:   strconv.FormatFloat(ce, 'f', -1, 64),
+			})
+		}
+	}
+
+	compareInt("budgets.max_steps", p.MaxSteps, c.MaxSteps, defaultBudgetMaxSteps)
+	compareInt("budgets.max_active_seconds", p.MaxActiveSeconds, c.MaxActiveSeconds, defaultBudgetMaxActiveSec)
+	compareInt("budgets.max_wall_clock_seconds", p.MaxWallClockSeconds, c.MaxWallClockSeconds, defaultBudgetMaxWallClockSec)
+	compareInt("budgets.max_tokens", p.MaxTokens, c.MaxTokens, defaultBudgetMaxTokens)
+	compareFloat("budgets.max_cost_krw", p.MaxCostKRW, c.MaxCostKRW, defaultBudgetMaxCostKRW)
+	compareInt("budgets.agent_daily_run_cap", p.AgentDailyRunCap, c.AgentDailyRunCap, defaultBudgetDailyRuns)
+	compareFloat("budgets.agent_daily_cost_krw", p.AgentDailyCostKRW, c.AgentDailyCostKRW, defaultBudgetDailyCostKRW)
+	compareInt("budgets.agent_action_rate_per_min", p.AgentActionRatePerMin, c.AgentActionRatePerMin, defaultBudgetActionRate)
+	return tightened, relaxed, invalid, diffs
+}
+
+func mergeBudgetConfigs(pinned, current *rpc.RunBudgetConfig) *rpc.RunBudgetConfig {
+	if pinned == nil && current == nil {
+		return nil
+	}
+	var p, c rpc.RunBudgetConfig
+	if pinned != nil {
+		p = *pinned
+	}
+	if current != nil {
+		c = *current
+	}
+	minPosInt := func(a, b, def int) int {
+		if a <= 0 && b <= 0 {
+			return 0
+		}
+		if a <= 0 {
+			return min(def, b)
+		}
+		if b <= 0 {
+			return min(a, def)
+		}
+		return min(a, b)
+	}
+	minPosFloat := func(a, b, def float64) float64 {
+		aValid := !math.IsNaN(a) && !math.IsInf(a, 0) && a > 0
+		bValid := !math.IsNaN(b) && !math.IsInf(b, 0) && b > 0
+		if !aValid && !bValid {
+			return 0
+		}
+		if !aValid {
+			return min(def, b)
+		}
+		if !bValid {
+			return min(a, def)
+		}
+		return min(a, b)
+	}
+	return &rpc.RunBudgetConfig{
+		MaxSteps:              minPosInt(p.MaxSteps, c.MaxSteps, defaultBudgetMaxSteps),
+		MaxActiveSeconds:      minPosInt(p.MaxActiveSeconds, c.MaxActiveSeconds, defaultBudgetMaxActiveSec),
+		MaxWallClockSeconds:   minPosInt(p.MaxWallClockSeconds, c.MaxWallClockSeconds, defaultBudgetMaxWallClockSec),
+		MaxTokens:             minPosInt(p.MaxTokens, c.MaxTokens, defaultBudgetMaxTokens),
+		MaxCostKRW:            minPosFloat(p.MaxCostKRW, c.MaxCostKRW, defaultBudgetMaxCostKRW),
+		AgentDailyRunCap:      minPosInt(p.AgentDailyRunCap, c.AgentDailyRunCap, defaultBudgetDailyRuns),
+		AgentDailyCostKRW:     minPosFloat(p.AgentDailyCostKRW, c.AgentDailyCostKRW, defaultBudgetDailyCostKRW),
+		AgentActionRatePerMin: minPosInt(p.AgentActionRatePerMin, c.AgentActionRatePerMin, defaultBudgetActionRate),
 	}
 }
 

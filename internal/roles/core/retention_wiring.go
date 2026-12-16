@@ -181,6 +181,37 @@ func (s *Server) registerRetentionHandlers() {
 				delete(s.compareBatches, id)
 			}
 		}
+		for k, wc := range s.workingCopies {
+			if wc != nil && wc.WorkspaceID == target.WorkspaceID && wc.AgentID == target.RecordID {
+				delete(s.workingCopies, k)
+			}
+		}
+		for id, fc := range s.forgetCards {
+			if fc != nil && fc.WorkspaceID == target.WorkspaceID && fc.AgentID == target.RecordID {
+				delete(s.forgetCards, id)
+			}
+		}
+		for id, ra := range s.relaxApprovals {
+			if ra != nil && ra.WorkspaceID == target.WorkspaceID && ra.AgentID == target.RecordID {
+				delete(s.relaxApprovals, id)
+			}
+		}
+		keptIntake := s.intakeRecords[:0]
+		for _, rec := range s.intakeRecords {
+			if rec.WorkspaceID == target.WorkspaceID && rec.AgentID == target.RecordID {
+				continue
+			}
+			keptIntake = append(keptIntake, rec)
+		}
+		s.intakeRecords = keptIntake
+		if reqMap := s.requestIDToRun[target.WorkspaceID]; reqMap != nil {
+			prefix := target.RecordID + ":"
+			for k := range reqMap {
+				if strings.HasPrefix(k, prefix) {
+					delete(reqMap, k)
+				}
+			}
+		}
 		for id, tr := range s.triggers {
 			if tr.WorkspaceID == target.WorkspaceID && tr.AgentID == target.RecordID {
 				if tr.SecretID != "" {
@@ -207,15 +238,58 @@ func (s *Server) registerRetentionHandlers() {
 				Scope:       "run",
 			})
 		}
+		// F-103: Agent-level sandboxd D-21 cascade cleanup (preserving other agents & public plugin_check).
+		_, _ = s.callSandboxCleanup(ctx, rpc.SandboxCleanupReq{
+			WorkspaceID: target.WorkspaceID,
+			TargetID:    target.RecordID,
+			Scope:       "agent",
+		})
+		s.brainStore.DeleteWorkingCopiesForAgent(target.RecordID)
+		s.brainStore.DeleteTestDataForAgent(target.RecordID)
 		s.brainStore.DeleteAgent(target.RecordID)
+		s.knowledgeSvc.UnbindAgentFromDocuments(target.WorkspaceID, target.RecordID)
 		s.knowledgeSvc.DeleteByAgent(target.WorkspaceID, target.RecordID)
 		s.marketSvc.DeleteAgentConsents(target.WorkspaceID, target.RecordID)
 		s.marketSvc.DeleteAgentSecretBindings(target.WorkspaceID, target.RecordID)
+		_, _ = s.callEnginePurgeAgent(ctx, target.WorkspaceID, target.RecordID)
 		_, _ = s.callEnginePurgePluginStorage(ctx, rpc.PluginStoragePurgeReq{
 			Scope:       "agent",
 			WorkspaceID: target.WorkspaceID,
 			AgentID:     target.RecordID,
 		})
+		return nil
+	})
+
+	s.retentionSvc.RegisterHandler("working_copy", func(_ context.Context, target retention.DeleteTarget) error {
+		s.mu.Lock()
+		for k, wc := range s.workingCopies {
+			if wc != nil && wc.WorkspaceID == target.WorkspaceID && (wc.ID == target.RecordID || k == target.RecordID) {
+				delete(s.workingCopies, k)
+			}
+		}
+		s.mu.Unlock()
+		return nil
+	})
+
+	s.retentionSvc.RegisterHandler("brain_working_copy", func(_ context.Context, target retention.DeleteTarget) error {
+		s.brainStore.DeleteWorkingCopyByID(target.RecordID)
+		return nil
+	})
+
+	s.retentionSvc.RegisterHandler("brain_test_snapshot", func(_ context.Context, _ retention.DeleteTarget) error {
+		s.brainStore.DeleteExpiredTestSnapshots(s.clock().UTC())
+		return nil
+	})
+
+	s.retentionSvc.RegisterHandler("brain_test_result", func(_ context.Context, _ retention.DeleteTarget) error {
+		s.brainStore.DeleteExpiredTestResults(s.clock().UTC())
+		return nil
+	})
+
+	s.retentionSvc.RegisterHandler("forget_card", func(_ context.Context, target retention.DeleteTarget) error {
+		s.mu.Lock()
+		delete(s.forgetCards, target.RecordID)
+		s.mu.Unlock()
 		return nil
 	})
 
@@ -492,6 +566,21 @@ func (s *Server) registerRetentionHandlers() {
 				delete(s.compareBatches, id)
 			}
 		}
+		for id, wc := range s.workingCopies {
+			if wc != nil && wc.WorkspaceID == wsID {
+				delete(s.workingCopies, id)
+			}
+		}
+		for id, tpl := range s.workspaceTemplates {
+			if tpl != nil && tpl.WorkspaceID == wsID {
+				delete(s.workspaceTemplates, id)
+			}
+		}
+		for id, fc := range s.forgetCards {
+			if fc != nil && fc.WorkspaceID == wsID {
+				delete(s.forgetCards, id)
+			}
+		}
 		for id, ra := range s.relaxApprovals {
 			if ra != nil && ra.WorkspaceID == wsID {
 				delete(s.relaxApprovals, id)
@@ -525,6 +614,8 @@ func (s *Server) registerRetentionHandlers() {
 		s.mu.Unlock()
 
 		for _, agID := range agentIDs {
+			s.brainStore.DeleteWorkingCopiesForAgent(agID)
+			s.brainStore.DeleteTestDataForAgent(agID)
 			s.brainStore.DeleteAgent(agID)
 			s.marketSvc.DeleteAgentConsents(wsID, agID)
 		}
@@ -670,12 +761,104 @@ func (s *Server) runF821ExpirySweep(ctx context.Context, now time.Time) (int, er
 		wsRetentionPolicies[wsID] = pol
 	}
 
-	// 4. 72h D-39 Relax Approval requests
+	// 4. 72h D-39 Relax Approval requests (clear frozen payloads on expiry!)
 	for _, ra := range s.relaxApprovals {
 		if ra != nil && ra.Status == "pending" && !ra.ExpiresAt.IsZero() && !now.Before(ra.ExpiresAt) {
 			ra.Status = "expired"
+			ra.FrozenBrain = nil
+			ra.FrozenBlocks = nil
 			expiredRelax = append(expiredRelax, *ra)
 			totalDeleted++
+		}
+	}
+
+	// 4b. F-101/F-103/F-140/F-913: Draft agents (23d warn / 30d purge), Deleting agents (30d cascade),
+	// Assembly working copies (23d warn / 30d purge), and 24h ForgetCards.
+	type warnNotice struct {
+		wsID      string
+		accountID string
+		agentID   string
+		agentName string
+		title     string
+		body      string
+		targetRef string
+	}
+	type dueAgentDelete struct {
+		wsID          string
+		agentID       string
+		stopConfirmed bool
+	}
+	var expiryWarnings []warnNotice
+	var expiredDraftAgents []wsItem
+	var dueDeletingAgents []dueAgentDelete
+	var expiredWorkingCopies []wsItem
+	var expiredForgetCards []wsItem
+
+	warnThreshold23d := now.Add(-23 * 24 * time.Hour)
+	purgeCutoff30d := now.Add(-30 * 24 * time.Hour)
+
+	for id, ag := range s.agents {
+		if ag == nil {
+			continue
+		}
+		if ag.State == "draft" {
+			tsStr := ag.UpdatedAt
+			if tsStr == "" {
+				tsStr = ag.CreatedAt
+			}
+			if ts, err := time.Parse(time.RFC3339, tsStr); err == nil {
+				if ts.Before(purgeCutoff30d) {
+					expiredDraftAgents = append(expiredDraftAgents, wsItem{wsID: ag.WorkspaceID, id: id})
+				} else if ts.Before(warnThreshold23d) && ag.DraftExpiryWarnedAt == nil {
+					t := now
+					ag.DraftExpiryWarnedAt = &t
+					expiryWarnings = append(expiryWarnings, warnNotice{
+						wsID:      ag.WorkspaceID,
+						accountID: ag.OwnerID,
+						agentID:   ag.ID,
+						agentName: ag.Name,
+						title:     fmt.Sprintf("\"%s\" 초안이 곧 자동 정리돼요", ag.Name),
+						body:      "30일 동안 저장하지 않은 에이전트 초안은 7일 뒤 자동으로 지워져요. 계속 만들려면 열어 저장해 주세요.",
+						targetRef: "draft:" + ag.ID,
+					})
+				}
+			}
+		} else if ag.State == "deleting" && ag.DeleteAfter != nil && !now.Before(*ag.DeleteAfter) {
+			dueDeletingAgents = append(dueDeletingAgents, dueAgentDelete{
+				wsID:          ag.WorkspaceID,
+				agentID:       id,
+				stopConfirmed: ag.DeleteStopConfirmed,
+			})
+		}
+	}
+	for k, wc := range s.workingCopies {
+		if wc == nil {
+			continue
+		}
+		if !wc.DeleteAfter.IsZero() && !now.Before(wc.DeleteAfter) {
+			expiredWorkingCopies = append(expiredWorkingCopies, wsItem{wsID: wc.WorkspaceID, id: wc.ID})
+			delete(s.workingCopies, k)
+		} else if !wc.LastTouchedAt.IsZero() && wc.LastTouchedAt.Before(warnThreshold23d) && wc.ExpiryWarnedAt == nil {
+			t := now
+			wc.ExpiryWarnedAt = &t
+			agName := ""
+			if ag := s.agents[wc.AgentID]; ag != nil {
+				agName = ag.Name
+			}
+			expiryWarnings = append(expiryWarnings, warnNotice{
+				wsID:      wc.WorkspaceID,
+				accountID: wc.EditorAccountID,
+				agentID:   wc.AgentID,
+				agentName: agName,
+				title:     "조립 작업 사본이 7일 뒤 자동 정리돼요",
+				body:      "30일 동안 손대지 않은 조립 작업 사본은 곧 지워져요. 적용하거나 다시 저장하면 기한이 늘어나요.",
+				targetRef: "working_copy:" + wc.ID,
+			})
+		}
+	}
+	for id, fc := range s.forgetCards {
+		if fc != nil && !fc.ExpiresAt.IsZero() && !now.Before(fc.ExpiresAt) {
+			expiredForgetCards = append(expiredForgetCards, wsItem{wsID: fc.WorkspaceID, id: id})
 		}
 	}
 
@@ -856,7 +1039,90 @@ func (s *Server) runF821ExpirySweep(ctx context.Context, now time.Time) (int, er
 		totalDeleted += nPlat
 	}
 
-	// 13. F-821 Auth & Setup lifecycle pruning (expired invites, ended sessions, expired reauth tokens, expired setup code).
+	// 13. F-821 Auth, Setup, Brain D-34/D-35/D-37, Draft/Deleting Agents, Working Copies, Summaries & ForgetCards.
+	for _, wn := range expiryWarnings {
+		s.notifyRouter.Route(NotifyInput{
+			WorkspaceID: wn.wsID,
+			AccountID:   wn.accountID,
+			AgentID:     wn.agentID,
+			AgentName:   wn.agentName,
+			EventKind:   "draft_expiring_soon",
+			Title:       wn.title,
+			Body:        wn.body,
+			TargetRef:   wn.targetRef,
+		})
+	}
+	for _, it := range expiredDraftAgents {
+		if err := s.retentionSvc.DeleteItem(ctx, retention.DeleteTarget{WorkspaceID: it.wsID, AssetKind: "agent", Table: "app.agent", RecordID: it.id}); err != nil {
+			errs = append(errs, err)
+		} else {
+			totalDeleted++
+		}
+	}
+	for _, dueAg := range dueDeletingAgents {
+		if !dueAg.stopConfirmed && s.engineClient != nil {
+			if _, err := s.callEngineEmergencyStop(ctx, rpc.EmergencyStopReq{
+				WorkspaceID: dueAg.wsID,
+				AgentID:     dueAg.agentID,
+				Reason:      "agent_delete_grace_elapsed",
+			}); err != nil {
+				// Fail-closed: keep in deleting state until stop succeeds!
+				errs = append(errs, err)
+				continue
+			}
+		}
+		if err := s.retentionSvc.DeleteItem(ctx, retention.DeleteTarget{WorkspaceID: dueAg.wsID, AssetKind: "agent", Table: "app.agent", RecordID: dueAg.agentID}); err != nil {
+			errs = append(errs, err)
+		} else {
+			_, _ = s.auditSvc.Append(ctx, audit.AppendInput{
+				EventKind:   "agent_deleted",
+				WorkspaceID: dueAg.wsID,
+				ActorKind:   "system",
+				TargetRefs:  []string{"agent:" + dueAg.agentID, "mode:grace_elapsed"},
+				Result:      "ok",
+				OccurredAt:  now,
+			})
+			totalDeleted++
+		}
+	}
+	for _, it := range expiredWorkingCopies {
+		if err := s.retentionSvc.DeleteItem(ctx, retention.DeleteTarget{WorkspaceID: it.wsID, AssetKind: "working_copy", Table: "app.assembly_working_copy", RecordID: it.id}); err != nil {
+			errs = append(errs, err)
+		} else {
+			totalDeleted++
+		}
+	}
+	for _, bwc := range s.brainStore.ListWarnableWorkingCopies(now) {
+		if s.brainStore.MarkWorkingCopyWarned(bwc.ID, now) {
+			s.notifyRouter.Route(NotifyInput{
+				WorkspaceID: bwc.WorkspaceID,
+				AccountID:   bwc.EditorAccountID,
+				AgentID:     bwc.AgentID,
+				EventKind:   "draft_expiring_soon",
+				Title:       "뇌 작업 사본이 7일 뒤 자동 정리돼요",
+				Body:        "30일 동안 저장하지 않은 뇌 작업 사본은 곧 자동 정리돼요.",
+				TargetRef:   "brain_working_copy:" + bwc.ID,
+			})
+		}
+	}
+	for _, bwc := range s.brainStore.ListExpiredWorkingCopies(now) {
+		if err := s.retentionSvc.DeleteItem(ctx, retention.DeleteTarget{WorkspaceID: bwc.WorkspaceID, AssetKind: "brain_working_copy", Table: "app.brain_working_copy", RecordID: bwc.ID}); err != nil {
+			errs = append(errs, err)
+		} else {
+			totalDeleted++
+		}
+	}
+	totalDeleted += s.brainStore.DeleteExpiredTestSnapshots(now)
+	totalDeleted += s.brainStore.DeleteExpiredTestResults(now)
+	for _, it := range expiredForgetCards {
+		if err := s.retentionSvc.DeleteItem(ctx, retention.DeleteTarget{WorkspaceID: it.wsID, AssetKind: "forget_card", Table: "app.forget_card", RecordID: it.id}); err != nil {
+			errs = append(errs, err)
+		} else {
+			totalDeleted++
+		}
+	}
+	totalDeleted += len(s.knowledgeSvc.PruneExpiredSummaries(now))
+
 	totalDeleted += s.authSvc.PruneExpiredInvites(now)
 	totalDeleted += s.authSvc.PruneEndedSessions(now)
 	totalDeleted += s.authSvc.PruneExpiredReauthTokens(now)
@@ -879,6 +1145,12 @@ func (s *Server) scrubTempAttachmentInChat(wsID, docID string) {
 		for i := range msgs {
 			if strings.Contains(msgs[i].Content, docID) {
 				msgs[i].Content = strings.ReplaceAll(msgs[i].Content, docID, DeletedTempAttachmentNoticeKo)
+			}
+			for j := range msgs[i].Attachments {
+				if msgs[i].Attachments[j].DocID == docID {
+					msgs[i].Attachments[j].Expired = true
+					msgs[i].Attachments[j].Filename = ""
+				}
 			}
 		}
 		s.chatHistory[k] = msgs
@@ -1254,8 +1526,13 @@ func (s *Server) handleDeleteChatMessage(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
 		return
 	}
+	s.knowledgeSvc.InvalidateSummariesForMessages(ra.wsID, []string{msgID})
 	s.persistState()
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "message_id": msgID})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":         true,
+		"message_id":      msgID,
+		"retained_notice": knowledge.RetainedAuditNoticeKo,
+	})
 }
 
 func (s *Server) handleEraseBrainVersion(w http.ResponseWriter, r *http.Request, ra reqAuth, agentID, verStr string) {

@@ -1,5 +1,124 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { BootstrapResponse, RuntimeBlock, MarketPlugin } from "./types";
+import type {
+  BootstrapResponse,
+  LockedAlwaysApproveRule,
+  MarketPlugin,
+  PlatformTemplate,
+  RuntimeBlock,
+  SlotTableEdition,
+} from "./types";
+
+export const DEFAULT_SLOT_TABLE: SlotTableEdition = {
+  edition: 1,
+  guard_blocks_enabled: true,
+  slots: [
+    {
+      slot: "trigger",
+      title_ko: "시작",
+      allowed_kinds: ["trigger"],
+      execution_rule: "Trigger마다 따로 Run을 시작해요.",
+      priority_meaning: "한 사건에 여러 시작 블록이 걸리면 1번부터 처리 순서와 중복 제거 기준으로 삼아요.",
+    },
+    {
+      slot: "intake_guard",
+      title_ko: "들어오는 내용 검사",
+      allowed_kinds: ["guard"],
+      execution_rule: "모두 실행해요. 가림은 차례로(waterfall), 판정은 엄격한 쪽으로 합쳐요(merge).",
+      priority_meaning: "검사 순서예요. 순위가 낮아도 건너뛰지 않아요.",
+      platform_guard_position: "GP-1 뒤",
+    },
+    {
+      slot: "context",
+      title_ko: "기억과 자료",
+      allowed_kinds: ["knowledge"],
+      execution_rule: "검색 결과를 함께 묶어 넣어요(merge).",
+      priority_meaning: "문맥 예산이 모자랄 때 남길 순서예요.",
+      platform_guard_position: "GP-2 검사",
+    },
+    {
+      slot: "think",
+      title_ko: "생각",
+      allowed_kinds: ["model"],
+      execution_rule: "1번 모델이 주 모델, 나머지는 장애 때 대체 순서예요(exclusive).",
+      priority_meaning: "1번이 주 모델이고 장애가 나면 2번부터 차례로 대체해요.",
+      platform_guard_position: "GP-3 앞",
+    },
+    {
+      slot: "action_guard",
+      title_ko: "행동 전 검사",
+      allowed_kinds: ["guard"],
+      execution_rule: "모두 실행하고 판정은 엄격한 쪽으로 합쳐요(merge).",
+      priority_meaning: "검사 순서예요.",
+      platform_guard_position: "GP-4 앞",
+    },
+    {
+      slot: "act",
+      title_ko: "행동",
+      allowed_kinds: ["tool"],
+      execution_rule: "Plugin별로 이름공간을 나눠 모두 노출해요.",
+      priority_meaning: "같은 기능을 가진 도구 사이의 선호 순서예요.",
+      platform_guard_position: "GP-5 앞",
+    },
+    {
+      slot: "result",
+      title_ko: "결과",
+      allowed_kinds: ["guard"],
+      execution_rule: "차례로 검사해요(waterfall).",
+      priority_meaning: "결과 검사 순서예요.",
+      platform_guard_position: "GP-6 뒤",
+    },
+    {
+      slot: "respond_guard",
+      title_ko: "답하기 전 검사",
+      allowed_kinds: ["guard"],
+      execution_rule: "모두 실행하고 판정은 엄격한 쪽으로 합쳐요(merge).",
+      priority_meaning: "답하기 전 검사 순서예요.",
+      platform_guard_position: "GP-7 앞",
+    },
+    {
+      slot: "respond",
+      title_ko: "답하기",
+      allowed_kinds: ["channel", "guard"],
+      execution_rule: "채널은 실패 시 대체 순서로, 여러 채널 선택 시 함께 보내요. 가드는 모두 실행해요.",
+      priority_meaning: "채널은 실패할 때 대체 순서, 가드는 검사 순서예요.",
+      platform_guard_position: "GP-7 앞",
+    },
+    {
+      slot: "record",
+      title_ko: "기록",
+      allowed_kinds: [],
+      execution_rule: "플랫폼 전용 단계예요(OD-36).",
+      priority_meaning: "바꿀 수 없어요.",
+      platform_guard_position: "GP-8",
+      locked: true,
+    },
+  ],
+};
+
+export const DEFAULT_LOCKED_D93_RULES: LockedAlwaysApproveRule[] = [
+  { id: "d93-payment", label: "결제 · 송금 · 구매 확정", description: "자율 수준과 상관없이 매번 승인을 받아요." },
+  { id: "d93-plan", label: "요금제 변경 · 구독 해지 · 환불 요청", description: "금전·계약 변경은 항상 먼저 물어봐요." },
+  { id: "d93-account", label: "계정 권한 · 보안 설정 변경", description: "외부 계정 권한이나 보안 정책을 바꾸지 않아요." },
+  { id: "d93-delete", label: "외부 데이터 영구 삭제 · 대량 발송", description: "되돌리기 어려운 외부 삭제·대량 전송은 매번 물어요." },
+];
+
+export function templatesFromDefault(): PlatformTemplate[] {
+  return AGENT_TEMPLATES.map((t) => ({
+    id: t.id,
+    name: t.name,
+    description: t.description,
+    flow_summary: t.flowSummary,
+    default_autonomy: t.defaultAutonomy,
+    default_blocks: t.defaultBlocks,
+    is_condition_watch: t.id === "web-research",
+    watch_notice:
+      t.id === "web-research"
+        ? "조건 감시 템플릿이에요. 감시 기간·확인 간격·비용 상한 3가지를 정해야 적용돼요 (R-19, OD-26)."
+        : undefined,
+    needs_connection: t.id === "mail-schedule",
+    required_connections: t.id === "mail-schedule" ? ["외부 메일 계정"] : undefined,
+  }));
+}
 
 /**
  * Starter templates for UX-S-02 (4-step Agent Creation Wizard)

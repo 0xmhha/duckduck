@@ -11,21 +11,37 @@ import {
 } from "../components/Icons";
 import { OD121_PREVIEW_ACK_COPY } from "../components/SetupWizard";
 import { StatusBadge, type BadgeVariant } from "../components/StatusBadge";
-import { ReauthCancelledError } from "../lib/api";
+import { ApiError, ReauthCancelledError } from "../lib/api";
 import { formatGuardVerdict, formatSandboxMode, formatTime } from "../lib/format";
 import type {
+  Agent,
+  Approval,
   AuditStatus,
   Connection,
   ConnectionDeleteResult,
+  ConnectionDisconnectPreview,
   ConnectionTestResult,
   GuardEvent,
   KnowledgeDoc,
+  MarketPlugin,
   MemoryItem,
+  SandboxRecord,
   SandboxStatus,
   User,
 } from "../lib/types";
 
-const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_DOC_BYTES = 25 * 1024 * 1024; // 25 MiB (F-901)
+const BINARY_DOC_EXTS = [".pdf", ".docx", ".xlsx"];
+
+function bufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 const CONNECTION_SCOPE_OPTIONS: Array<{
   id: "read_only" | "write" | "act_on_behalf";
@@ -109,55 +125,123 @@ export interface AddConnectionInput {
   preview_ack?: boolean;
 }
 
+export interface UploadKnowledgeInput {
+  filename: string;
+  content?: string;
+  content_base64?: string;
+  agent_ids?: string[];
+  confirm_dc3?: boolean;
+}
+
 export interface SecurityCenterScreenProps {
   user?: User;
+  agents?: Agent[];
+  pendingApprovals?: Approval[];
+  installedPlugins?: MarketPlugin[];
   sandboxStatus: SandboxStatus;
+  sandboxRecords?: SandboxRecord[];
   auditStatus: AuditStatus;
   guardEvents: GuardEvent[];
   connections: Connection[];
   knowledge: KnowledgeDoc[];
   memories: MemoryItem[];
   onGoSettings?: () => void;
+  onGoApprovals?: () => void;
+  onOpenRunTimeline?: (agentId?: string, runId?: string) => void;
   onVerifyAudit: () => Promise<AuditStatus>;
+  onRecheckSandbox?: () => Promise<SandboxStatus>;
+  onLoadSandboxRecords?: () => Promise<SandboxRecord[]>;
+  onRevokePluginConsent?: (agentId: string, pluginId: string) => Promise<void>;
   onAddConnection: (input: AddConnectionInput) => Promise<void>;
   onTestConnection?: (connectionId: string) => Promise<ConnectionTestResult>;
   onUpdateConnection?: (
     connectionId: string,
     input: { selected_scopes?: string[]; resume?: boolean; isWidening?: boolean }
   ) => Promise<Connection | void>;
+  onGetConnectionDisconnectPreview?: (connectionId: string) => Promise<ConnectionDisconnectPreview>;
   onDeleteConnection: (connectionId: string, deleteMemories: boolean) => Promise<ConnectionDeleteResult | void>;
-  onUploadKnowledge: (input: { filename: string; content: string }) => Promise<void>;
-  onDeleteKnowledge: (docId: string) => Promise<void>;
+  onUploadKnowledge: (input: UploadKnowledgeInput) => Promise<void>;
+  onGetKnowledgeDoc?: (docId: string) => Promise<KnowledgeDoc>;
+  onReplaceKnowledgeDoc?: (
+    docId: string,
+    req: { filename?: string; content?: string; content_base64?: string; confirm_dc3?: boolean }
+  ) => Promise<KnowledgeDoc | void>;
+  onUpdateKnowledgeDoc?: (
+    docId: string,
+    req: { agent_ids?: string[]; status?: string }
+  ) => Promise<KnowledgeDoc | void>;
+  onDeleteKnowledge: (docId: string, deleteDerived?: boolean) => Promise<void>;
+  onReindexKnowledge?: () => Promise<void>;
+  onAddMemory?: (req: {
+    agent_id?: string;
+    content: string;
+    subject?: "self" | "third_party";
+    subject_label?: string;
+    usage?: string;
+  }) => Promise<void>;
   onUpdateMemory?: (memoryId: string, content: string) => Promise<void>;
+  onConfirmMemory?: (memoryId: string) => Promise<void>;
+  onExtendMemory?: (memoryId: string, pin?: boolean) => Promise<void>;
+  onHoldMemory?: (memoryId: string, hold: boolean) => Promise<void>;
+  onPromoteMemoryToBrain?: (memoryId: string) => Promise<void>;
   onDeleteMemory: (memoryId: string) => Promise<void>;
+  onDeleteMemoriesBySubject?: (subjectLabel: string) => Promise<void>;
+  onDeleteAgentMemories?: (agentId: string, confirmText: string) => Promise<void>;
 }
 
 /**
- * UX-S-08 — Security Center (F-813, F-502, QA-17, QA-18, F-913/F-914)
+ * UX-S-08 / F-470 / F-813 / F-502 / F-551 / F-901..F-914 — Security Center
  */
+const EMPTY_SANDBOX_RECORDS: SandboxRecord[] = [];
+
 export function SecurityCenterScreen({
   user,
+  agents = [],
+  pendingApprovals = [],
+  installedPlugins = [],
   sandboxStatus,
+  sandboxRecords: sandboxRecordsProp = EMPTY_SANDBOX_RECORDS,
   auditStatus,
   guardEvents,
   connections,
   knowledge,
   memories,
   onGoSettings,
+  onGoApprovals,
+  onOpenRunTimeline,
   onVerifyAudit,
+  onRecheckSandbox,
+  onLoadSandboxRecords,
+  onRevokePluginConsent,
   onAddConnection,
   onTestConnection,
   onUpdateConnection,
+  onGetConnectionDisconnectPreview,
   onDeleteConnection,
   onUploadKnowledge,
+  onGetKnowledgeDoc,
+  onReplaceKnowledgeDoc,
+  onUpdateKnowledgeDoc,
   onDeleteKnowledge,
+  onReindexKnowledge,
+  onAddMemory,
   onUpdateMemory,
+  onConfirmMemory,
+  onExtendMemory,
+  onHoldMemory,
+  onPromoteMemoryToBrain,
   onDeleteMemory,
+  onDeleteMemoriesBySubject,
+  onDeleteAgentMemories,
 }: SecurityCenterScreenProps) {
   const [verifyingAudit, setVerifyingAudit] = useState(false);
+  const [recheckingSandbox, setRecheckingSandbox] = useState(false);
+  const [localSandboxRecords, setLocalSandboxRecords] = useState<SandboxRecord[]>(sandboxRecordsProp);
   const [sectionError, setSectionError] = useState<string | null>(null);
+  const [sectionNotice, setSectionNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [deleteDerivedMemories, setDeleteDerivedMemories] = useState(true);
 
   // F-813 New Connection modal state
   const [connOpen, setConnOpen] = useState(false);
@@ -176,21 +260,68 @@ export function SecurityCenterScreen({
   const [editingScopeConnId, setEditingScopeConnId] = useState<string | null>(null);
   const [draftScopes, setDraftScopes] = useState<string[]>(["read_only"]);
   const [disconnectModalConn, setDisconnectModalConn] = useState<Connection | null>(null);
+  const [disconnectPreview, setDisconnectPreview] = useState<ConnectionDisconnectPreview | null>(null);
   const [cascadeDeleteMem, setCascadeDeleteMem] = useState(false);
   const [disconnectSummary, setDisconnectSummary] = useState<{
     serviceName: string;
     result: ConnectionDeleteResult;
   } | null>(null);
 
-  // Knowledge upload state
+  // F-901 / F-903 / F-905 / F-912 Knowledge state
   const [docFilename, setDocFilename] = useState("");
   const [docContent, setDocContent] = useState("");
+  const [docBase64, setDocBase64] = useState<string | undefined>(undefined);
+  const [docAgentIds, setDocAgentIds] = useState<string[]>([]);
+  const [dc3ConfirmPending, setDc3ConfirmPending] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [detailDoc, setDetailDoc] = useState<KnowledgeDoc | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [replaceContent, setReplaceContent] = useState("");
+  const [replaceFilename, setReplaceFilename] = useState("");
+  const [replaceBase64, setReplaceBase64] = useState<string | undefined>(undefined);
+  const [detailAgentIds, setDetailAgentIds] = useState<string[]>([]);
 
-  // Memory filter & inline edit state (F-913 / F-914 / P1-15)
-  const [memoryFilter, setMemoryFilter] = useState<"all" | "third_party">("all");
+  // F-909 / F-912 / F-914 Memory state
+  type MemoryFilterTab = "all" | "external" | "third_party" | "expiring" | "held" | "disconnected";
+  const [memoryFilter, setMemoryFilter] = useState<MemoryFilterTab>("all");
+  const [subjectLabelFilter, setSubjectLabelFilter] = useState("");
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [editMemoryContent, setEditMemoryContent] = useState("");
+
+  // Manual Add Memory form state
+  const [addMemOpen, setAddMemOpen] = useState(false);
+  const [newMemAgentId, setNewMemAgentId] = useState(agents[0]?.id ?? "");
+  const [newMemContent, setNewMemContent] = useState("");
+  const [newMemSubject, setNewMemSubject] = useState<"self" | "third_party">("self");
+  const [newMemSubjectLabel, setNewMemSubjectLabel] = useState("");
+
+  // Wipe Agent Memories modal state
+  const [wipeOpen, setWipeOpen] = useState(false);
+  const [wipeAgentId, setWipeAgentId] = useState(agents[0]?.id ?? "");
+  const [wipeConfirmText, setWipeConfirmText] = useState("");
+
+  useEffect(() => {
+    setLocalSandboxRecords(sandboxRecordsProp);
+  }, [sandboxRecordsProp]);
+
+  useEffect(() => {
+    if (!disconnectModalConn || !onGetConnectionDisconnectPreview) {
+      setDisconnectPreview(null);
+      return;
+    }
+    let cancelled = false;
+    onGetConnectionDisconnectPreview(disconnectModalConn.id)
+      .then((res) => {
+        if (!cancelled) setDisconnectPreview(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDisconnectPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [disconnectModalConn, onGetConnectionDisconnectPreview]);
 
   const sandbox = formatSandboxMode(sandboxStatus.mode);
   const isNoIsolation =
@@ -348,18 +479,57 @@ export function SecurityCenterScreen({
     }
   }
 
+  async function handleRecheckSandbox() {
+    if (!onRecheckSandbox) return;
+    setRecheckingSandbox(true);
+    setSectionError(null);
+    try {
+      await onRecheckSandbox();
+      setSectionNotice("격리 환경 재검사를 완료했어요.");
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "격리 환경 재검사에 실패했어요.");
+    } finally {
+      setRecheckingSandbox(false);
+    }
+  }
+
+  async function handleRefreshSandboxRecords() {
+    if (!onLoadSandboxRecords) return;
+    setBusyId("sandbox-records");
+    setSectionError(null);
+    try {
+      const list = await onLoadSandboxRecords();
+      setLocalSandboxRecords(list);
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "격리 검사 기록을 불러오지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleDocFilePick(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
     setSectionError(null);
+    setDc3ConfirmPending(false);
     try {
       if (file.size > MAX_DOC_BYTES) {
-        setSectionError("자료 파일은 10 MiB 이하만 올릴 수 있어요.");
+        setSectionError("자료 파일은 25 MiB 이하만 올릴 수 있어요.");
         return;
       }
-      const text = await file.text();
-      setDocFilename(file.name);
-      setDocContent(text);
+      const lower = file.name.toLowerCase();
+      const isBinary = BINARY_DOC_EXTS.some((ext) => lower.endsWith(ext));
+      if (isBinary) {
+        const buf = await file.arrayBuffer();
+        setDocFilename(file.name);
+        setDocBase64(bufferToBase64(buf));
+        setDocContent(`[바이너리 파일 준비됨: ${file.name} (${file.size} bytes)]`);
+      } else {
+        const text = await file.text();
+        setDocFilename(file.name);
+        setDocBase64(undefined);
+        setDocContent(text);
+      }
     } catch (err) {
       setSectionError(err instanceof Error ? err.message : "파일을 읽지 못했어요.");
     } finally {
@@ -367,19 +537,121 @@ export function SecurityCenterScreen({
     }
   }
 
-  async function handleUploadDoc(e: FormEvent) {
+  async function handleUploadDoc(e: FormEvent, confirmDc3 = false) {
     e.preventDefault();
-    if (!docFilename.trim() || !docContent.trim()) return;
+    if (!docFilename.trim() || (!docContent.trim() && !docBase64)) return;
     setUploadingDoc(true);
     setSectionError(null);
     try {
-      await onUploadKnowledge({ filename: docFilename.trim(), content: docContent });
+      await onUploadKnowledge({
+        filename: docFilename.trim(),
+        content: docBase64 ? undefined : docContent,
+        content_base64: docBase64,
+        agent_ids: docAgentIds.length > 0 ? docAgentIds : undefined,
+        confirm_dc3: confirmDc3 || undefined,
+      });
       setDocFilename("");
       setDocContent("");
+      setDocBase64(undefined);
+      setDocAgentIds([]);
+      setDc3ConfirmPending(false);
     } catch (err) {
-      setSectionError(err instanceof Error ? err.message : "자료를 올리지 못했어요.");
+      if (err instanceof ApiError && (err.code === "dc3_confirmation_required" || err.status === 428)) {
+        setDc3ConfirmPending(true);
+      } else {
+        setSectionError(err instanceof Error ? err.message : "자료를 올리지 못했어요.");
+      }
     } finally {
       setUploadingDoc(false);
+    }
+  }
+
+  async function handleOpenDocDetail(doc: KnowledgeDoc) {
+    setDetailDoc(doc);
+    setDetailAgentIds(doc.agent_ids ?? []);
+    setReplaceFilename(doc.filename);
+    setReplaceContent(doc.content ?? "");
+    setReplaceBase64(undefined);
+    if (!onGetKnowledgeDoc) return;
+    setDetailLoading(true);
+    try {
+      const full = await onGetKnowledgeDoc(doc.id);
+      setDetailDoc(full);
+      setDetailAgentIds(full.agent_ids ?? []);
+      setReplaceFilename(full.filename);
+      setReplaceContent(full.content ?? "");
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "문서 상세를 불러오지 못했어요.");
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  async function handleToggleDocHold(doc: KnowledgeDoc) {
+    if (!onUpdateKnowledgeDoc) return;
+    const nextStatus = doc.status === "held" || doc.status === "quarantined" ? "active" : "held";
+    setBusyId(`doc-hold:${doc.id}`);
+    try {
+      const updated = await onUpdateKnowledgeDoc(doc.id, { status: nextStatus });
+      if (updated && detailDoc?.id === doc.id) {
+        setDetailDoc(updated);
+      } else if (detailDoc?.id === doc.id) {
+        setDetailDoc({ ...detailDoc, status: nextStatus });
+      }
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "자료 격리 상태를 바꾸지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSaveDocAgents(doc: KnowledgeDoc) {
+    if (!onUpdateKnowledgeDoc) return;
+    setBusyId(`doc-agents:${doc.id}`);
+    try {
+      const updated = await onUpdateKnowledgeDoc(doc.id, { agent_ids: detailAgentIds });
+      if (updated) setDetailDoc(updated);
+      setSectionNotice("자료를 읽을 수 있는 에이전트 범위를 저장했어요.");
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "에이전트 연결을 저장하지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleReplaceDocFilePick(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (BINARY_DOC_EXTS.some((ext) => lower.endsWith(ext))) {
+      const buf = await file.arrayBuffer();
+      setReplaceFilename(file.name);
+      setReplaceBase64(bufferToBase64(buf));
+      setReplaceContent(`[바이너리 교체 준비: ${file.name}]`);
+    } else {
+      const text = await file.text();
+      setReplaceFilename(file.name);
+      setReplaceBase64(undefined);
+      setReplaceContent(text);
+    }
+    e.target.value = "";
+  }
+
+  async function handleReplaceDocSubmit(doc: KnowledgeDoc) {
+    if (!onReplaceKnowledgeDoc) return;
+    setBusyId(`doc-replace:${doc.id}`);
+    try {
+      const updated = await onReplaceKnowledgeDoc(doc.id, {
+        filename: replaceFilename.trim() || doc.filename,
+        content: replaceBase64 ? undefined : replaceContent,
+        content_base64: replaceBase64,
+      });
+      if (updated) setDetailDoc(updated);
+      setSectionNotice("자료 내용을 새 버전으로 교체했어요.");
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "자료를 교체하지 못했어요.");
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -387,10 +659,65 @@ export function SecurityCenterScreen({
     setBusyId(`doc:${docId}`);
     setSectionError(null);
     try {
-      await onDeleteKnowledge(docId);
+      await onDeleteKnowledge(docId, deleteDerivedMemories);
       setConfirmDeleteKey(null);
+      if (detailDoc?.id === docId) setDetailDoc(null);
     } catch (err) {
       setSectionError(err instanceof Error ? err.message : "자료를 삭제하지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleReindexDocs() {
+    if (!onReindexKnowledge) return;
+    setReindexing(true);
+    setSectionError(null);
+    try {
+      await onReindexKnowledge();
+      setSectionNotice("자료실 색인을 다시 만들었어요.");
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "색인을 다시 만들지 못했어요.");
+    } finally {
+      setReindexing(false);
+    }
+  }
+
+  async function handleAddMemorySubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!onAddMemory || !newMemContent.trim()) return;
+    setBusyId("add-memory");
+    setSectionError(null);
+    try {
+      await onAddMemory({
+        agent_id: newMemAgentId || agents[0]?.id,
+        content: newMemContent.trim(),
+        subject: newMemSubject,
+        subject_label: newMemSubject === "third_party" ? newMemSubjectLabel.trim() || undefined : undefined,
+      });
+      setNewMemContent("");
+      setNewMemSubjectLabel("");
+      setAddMemOpen(false);
+    } catch (err) {
+      setSectionError(err instanceof Error ? err.message : "기억을 추가하지 못했어요.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleWipeAgentMemories(e: FormEvent) {
+    e.preventDefault();
+    if (!onDeleteAgentMemories || !wipeAgentId || !wipeConfirmText.trim()) return;
+    setBusyId("wipe-agent-memories");
+    setSectionError(null);
+    try {
+      await onDeleteAgentMemories(wipeAgentId, wipeConfirmText.trim());
+      setWipeConfirmText("");
+      setWipeOpen(false);
+    } catch (err) {
+      if (!(err instanceof ReauthCancelledError)) {
+        setSectionError(err instanceof Error ? err.message : "에이전트 기억을 모두 지우지 못했어요.");
+      }
     } finally {
       setBusyId(null);
     }
@@ -424,8 +751,50 @@ export function SecurityCenterScreen({
     }
   }
 
-  const visibleMemories =
-    memoryFilter === "third_party" ? memories.filter((m) => m.subject === "third_party") : memories;
+  const agentNameById = new Map(agents.map((a) => [a.id, a.name]));
+
+  const activePluginConsents = installedPlugins.flatMap((plugin) => {
+    const map = plugin.consents_by_agent ?? {};
+    return Object.entries(map).map(([agentId, consent]) => ({
+      pluginId: plugin.id,
+      pluginName: plugin.name,
+      version: consent.version || plugin.version,
+      agentId,
+      agentName: agentNameById.get(agentId) || agentId,
+      grantedOptionalPerms: consent.granted_optional_perms ?? [],
+      consentedAt: consent.consented_at,
+    }));
+  });
+
+  const pendingApprovalCount = pendingApprovals.filter((a) => a.status === "pending").length;
+
+  const uniqueSubjectLabels = Array.from(
+    new Set(memories.map((m) => m.subject_label).filter((s): s is string => Boolean(s && s.trim())))
+  );
+
+  const visibleMemories = memories.filter((m) => {
+    if (subjectLabelFilter.trim() && (m.subject_label ?? "") !== subjectLabelFilter.trim()) {
+      return false;
+    }
+    switch (memoryFilter) {
+      case "external":
+        return m.provenance === "external";
+      case "third_party":
+        return m.subject === "third_party";
+      case "expiring": {
+        if (m.expiring_soon) return true;
+        if (!m.expires_at) return false;
+        const diffMs = new Date(m.expires_at).getTime() - Date.now();
+        return diffMs > 0 && diffMs <= 7 * 24 * 60 * 60 * 1000;
+      }
+      case "held":
+        return m.status === "held";
+      case "disconnected":
+        return Boolean(m.connection_disconnected);
+      default:
+        return true;
+    }
+  });
 
   return (
     <div className="dd-stack dd-stack--lg">
@@ -511,6 +880,38 @@ export function SecurityCenterScreen({
         <StatusBadge variant={sandbox.variant} label={`샌드박스: ${sandbox.label}`} icon="shield" />
       </section>
 
+      {sectionNotice && (
+        <div
+          role="status"
+          className="dd-card dd-row dd-row--between"
+          style={{ padding: "var(--space-3) var(--space-4)", background: "var(--bg-selected)", fontWeight: 600 }}
+        >
+          <span>{sectionNotice}</span>
+          <button type="button" className="dd-btn dd-btn--ghost dd-btn--sm" onClick={() => setSectionNotice(null)}>
+            닫기
+          </button>
+        </div>
+      )}
+
+      {/* Pending Approvals Summary Card (F-470) */}
+      {pendingApprovalCount > 0 && (
+        <section
+          data-testid="security-pending-approvals-summary"
+          className="dd-card dd-card--attention dd-row dd-row--between"
+          style={{ padding: "var(--space-4)" }}
+        >
+          <div className="dd-row" style={{ gap: 8 }}>
+            <StatusBadge variant="attention" label={`승인 대기 ${pendingApprovalCount}건`} icon="hand" />
+            <strong>지금 확인을 기다리는 승인 요청이 {pendingApprovalCount}건 있어요.</strong>
+          </div>
+          {onGoApprovals && (
+            <button type="button" className="dd-btn dd-btn--primary dd-btn--sm" onClick={onGoApprovals}>
+              승인함 열기
+            </button>
+          )}
+        </section>
+      )}
+
       {/* Sandbox + Hash-Chain Audit Cards */}
       <div className="dd-grid dd-grid--2">
         <section className="dd-card dd-stack dd-stack--sm">
@@ -520,6 +921,18 @@ export function SecurityCenterScreen({
           </div>
           <p className="dd-card__desc">{sandboxStatus.detail || sandbox.description}</p>
           <div className="dd-help dd-mono">mode: {sandboxStatus.mode}</div>
+          {user?.is_inst_admin && onRecheckSandbox && (
+            <div className="dd-row" style={{ marginTop: 4 }}>
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary dd-btn--sm"
+                onClick={() => void handleRecheckSandbox()}
+                disabled={recheckingSandbox}
+              >
+                {recheckingSandbox ? "격리 환경 검사 중..." : "격리 환경 재검사"}
+              </button>
+            </div>
+          )}
         </section>
 
         <section className="dd-card dd-stack dd-stack--sm">
@@ -549,7 +962,133 @@ export function SecurityCenterScreen({
         </section>
       </div>
 
-      {/* Guard Block / Mask Events */}
+      {/* F-551 Sandbox Inspection Records List */}
+      <section className="dd-card dd-stack" aria-labelledby="sandbox-records-heading">
+        <div className="dd-row dd-row--between">
+          <div>
+            <h2 id="sandbox-records-heading" style={{ margin: 0, fontSize: 19 }}>
+              격리 검사 기록 (F-551 · {localSandboxRecords.length}건)
+            </h2>
+            <p className="dd-help" style={{ margin: "2px 0 0" }}>
+              웹 읽기, 파일 검사, 플러그인 격리 실행의 판정과 에이전트 전달 여부를 기록해요.
+            </p>
+          </div>
+          {onLoadSandboxRecords && (
+            <button
+              type="button"
+              className="dd-btn dd-btn--secondary dd-btn--sm"
+              onClick={() => void handleRefreshSandboxRecords()}
+              disabled={busyId === "sandbox-records"}
+            >
+              {busyId === "sandbox-records" ? "불러오는 중..." : "기록 새로고침"}
+            </button>
+          )}
+        </div>
+        {localSandboxRecords.length === 0 ? (
+          <p className="dd-card__desc">최근 격리 검사 기록이 없어요.</p>
+        ) : (
+          <div className="dd-stack dd-stack--sm">
+            {localSandboxRecords.map((rec) => (
+              <div
+                key={rec.id}
+                data-testid={`sandbox-record-${rec.id}`}
+                className="dd-row dd-row--between"
+                style={{
+                  padding: "var(--space-3) var(--space-4)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-sunken)",
+                }}
+              >
+                <div className="dd-stack" style={{ gap: 2 }}>
+                  <div className="dd-row" style={{ gap: 8 }}>
+                    <span className="dd-pill-mini">{rec.profile}</span>
+                    <StatusBadge
+                      variant={
+                        rec.verdict === "dangerous" || rec.verdict === "blocked"
+                          ? "danger"
+                          : rec.verdict === "inconclusive"
+                            ? "warning"
+                            : "success"
+                      }
+                      label={rec.verdict}
+                      icon="shield"
+                    />
+                    <StatusBadge
+                      variant={rec.passed_to_agent ? "info" : "neutral"}
+                      label={rec.passed_to_agent ? "에이전트 전달됨" : "전달 차단"}
+                    />
+                  </div>
+                  <div style={{ fontSize: 14 }}>{rec.summary}</div>
+                </div>
+                <span className="dd-help">{formatTime(rec.created_at)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Active Plugin Consents (F-470 / F-651) */}
+      <section className="dd-card dd-stack" aria-labelledby="active-consents-heading">
+        <div>
+          <h2 id="active-consents-heading" style={{ margin: 0, fontSize: 19 }}>
+            활성 Plugin 권한 동의 ({activePluginConsents.length}건)
+          </h2>
+          <p className="dd-help" style={{ margin: "2px 0 0" }}>
+            에이전트별로 허용한 Plugin 권한을 확인하고, 제거하지 않고도 권한만 즉시 철회할 수 있어요.
+          </p>
+        </div>
+        {activePluginConsents.length === 0 ? (
+          <p className="dd-card__desc">현재 에이전트에 부여된 Plugin 권한 동의가 없어요.</p>
+        ) : (
+          <div className="dd-stack dd-stack--sm">
+            {activePluginConsents.map((item) => (
+              <div
+                key={`${item.agentId}:${item.pluginId}`}
+                data-testid={`security-consent-${item.agentId}-${item.pluginId}`}
+                className="dd-row dd-row--between"
+                style={{
+                  padding: "var(--space-3) var(--space-4)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-sunken)",
+                }}
+              >
+                <div className="dd-stack" style={{ gap: 2 }}>
+                  <div className="dd-row" style={{ gap: 8 }}>
+                    <strong>{item.pluginName}</strong>
+                    <span className="dd-pill-mini">v{item.version}</span>
+                    <span>에이전트: <strong>{item.agentName}</strong></span>
+                  </div>
+                  <div className="dd-help">
+                    선택 권한:{" "}
+                    {item.grantedOptionalPerms.length > 0
+                      ? item.grantedOptionalPerms.join(", ")
+                      : "필수 권한만 허용"}
+                  </div>
+                </div>
+                {onRevokePluginConsent && (
+                  <button
+                    type="button"
+                    className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                    disabled={busyId === `revoke:${item.agentId}:${item.pluginId}`}
+                    onClick={async () => {
+                      setBusyId(`revoke:${item.agentId}:${item.pluginId}`);
+                      try {
+                        await onRevokePluginConsent(item.agentId, item.pluginId);
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
+                  >
+                    권한 철회
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Guard Block / Mask Events (F-470 resolved agent_name + timeline deep-link) */}
       <section className="dd-card dd-stack">
         <h2 style={{ margin: 0, fontSize: 19 }}>가드가 막거나 가린 일 ({guardEvents.length}건)</h2>
         {guardEvents.length === 0 ? (
@@ -558,6 +1097,8 @@ export function SecurityCenterScreen({
           <div className="dd-stack dd-stack--sm">
             {guardEvents.map((ev) => {
               const gv = formatGuardVerdict(ev.verdict);
+              const resolvedAgentName =
+                ev.agent_name || (ev.agent_id ? agentNameById.get(ev.agent_id) : undefined) || "에이전트";
               return (
                 <div
                   key={ev.id}
@@ -575,7 +1116,7 @@ export function SecurityCenterScreen({
                         label={ev.verdict === "block" ? "차단됨" : ev.verdict === "mask" ? "가림 처리" : gv.label}
                         icon="shield"
                       />
-                      <strong>{ev.agent_name || "에이전트"}</strong>
+                      <strong>{resolvedAgentName}</strong>
                       <span className="dd-help">
                         {ev.stage} · {ev.rule}
                       </span>
@@ -583,7 +1124,18 @@ export function SecurityCenterScreen({
                     <div style={{ fontSize: 14 }}>{ev.summary}</div>
                     {ev.destination && <div className="dd-help">대상: {ev.destination}</div>}
                   </div>
-                  <span className="dd-help">{formatTime(ev.created_at)}</span>
+                  <div className="dd-row" style={{ gap: 8 }}>
+                    <span className="dd-help">{formatTime(ev.created_at)}</span>
+                    {ev.run_id && onOpenRunTimeline && (
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--secondary dd-btn--sm"
+                        onClick={() => onOpenRunTimeline(ev.agent_id, ev.run_id)}
+                      >
+                        타임라인 보기
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -868,16 +1420,28 @@ export function SecurityCenterScreen({
         )}
       </section>
 
-      {/* Knowledge Documents (QA-18 Immediate Physical Delete) */}
+      {/* Knowledge Documents (F-901, F-903, F-905, F-912, QA-18) */}
       <section className="dd-card dd-stack">
-        <div>
-          <h2 style={{ margin: 0, fontSize: 19 }}>자료실 ({knowledge.length})</h2>
-          <p className="dd-help" style={{ margin: "2px 0 0" }}>
-            올린 자료는 항상 &quot;외부 자료(external)&quot;로 표시되어 지시 권한을 갖지 않아요. 삭제하면 색인까지 즉시 완전히 지워져요.
-          </p>
+        <div className="dd-row dd-row--between">
+          <div>
+            <h2 style={{ margin: 0, fontSize: 19 }}>자료실 ({knowledge.length})</h2>
+            <p className="dd-help" style={{ margin: "2px 0 0" }}>
+              올린 자료는 항상 &quot;외부 자료(external)&quot;로 표시되어 지시 권한을 갖지 않아요. PDF·DOCX·XLSX·텍스트를 지원해요.
+            </p>
+          </div>
+          {onReindexKnowledge && (
+            <button
+              type="button"
+              className="dd-btn dd-btn--secondary dd-btn--sm"
+              onClick={() => void handleReindexDocs()}
+              disabled={reindexing}
+            >
+              {reindexing ? "색인 생성 중..." : "색인 다시 만들기"}
+            </button>
+          )}
         </div>
 
-        <form onSubmit={handleUploadDoc} className="dd-stack dd-stack--sm">
+        <form onSubmit={(e) => void handleUploadDoc(e, false)} className="dd-stack dd-stack--sm">
           <div className="dd-row">
             <input
               type="text"
@@ -892,7 +1456,7 @@ export function SecurityCenterScreen({
               파일에서 불러오기
               <input
                 type="file"
-                accept=".txt,.md,.csv,.json"
+                accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.json"
                 onChange={(e) => void handleDocFilePick(e)}
                 style={{ display: "none" }}
               />
@@ -900,7 +1464,7 @@ export function SecurityCenterScreen({
             <button
               type="submit"
               className="dd-btn dd-btn--secondary"
-              disabled={uploadingDoc || !docFilename.trim() || !docContent.trim()}
+              disabled={uploadingDoc || !docFilename.trim() || (!docContent.trim() && !docBase64)}
             >
               {uploadingDoc ? "올리는 중..." : "자료 올리기"}
             </button>
@@ -908,11 +1472,68 @@ export function SecurityCenterScreen({
           <textarea
             className="dd-textarea"
             style={{ minHeight: 80 }}
-            placeholder="에이전트가 참고할 자료 본문을 붙여 넣거나 위에서 파일을 선택하세요"
+            placeholder="에이전트가 참고할 자료 본문을 붙여 넣거나 위에서 파일(.pdf, .docx, .xlsx, .txt, .md, .csv, .json)을 선택하세요"
             aria-label="자료 내용"
             value={docContent}
-            onChange={(e) => setDocContent(e.target.value)}
+            onChange={(e) => {
+              setDocBase64(undefined);
+              setDocContent(e.target.value);
+            }}
           />
+          {agents.length > 0 && (
+            <div className="dd-row" style={{ gap: 10 }}>
+              <span className="dd-help" style={{ fontWeight: 600 }}>읽을 에이전트 제한 (선택):</span>
+              {agents.map((ag) => {
+                const checked = docAgentIds.includes(ag.id);
+                return (
+                  <label key={ag.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setDocAgentIds((prev) =>
+                          prev.includes(ag.id) ? prev.filter((id) => id !== ag.id) : [...prev, ag.id]
+                        )
+                      }
+                    />
+                    <span>{ag.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+          {dc3ConfirmPending && (
+            <div
+              role="alert"
+              data-testid="dc3-confirm-prompt"
+              className="dd-card dd-row dd-row--between"
+              style={{
+                padding: "var(--space-3) var(--space-4)",
+                background: "var(--status-warning-bg-subtle)",
+                color: "var(--status-warning-text)",
+              }}
+            >
+              <span style={{ fontSize: 14, fontWeight: 600 }}>
+                민감정보(D-C3)로 보이는 내용이 감지됐어요. 정말로 자료실에 올릴까요?
+              </span>
+              <div className="dd-row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--ghost dd-btn--sm"
+                  onClick={() => setDc3ConfirmPending(false)}
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--primary dd-btn--sm"
+                  onClick={(ev) => void handleUploadDoc(ev as unknown as FormEvent, true)}
+                >
+                  확인하고 올리기
+                </button>
+              </div>
+            </div>
+          )}
         </form>
 
         {knowledge.length > 0 && (
@@ -920,54 +1541,90 @@ export function SecurityCenterScreen({
             {knowledge.map((doc) => {
               const delKey = `doc:${doc.id}`;
               const confirming = confirmDeleteKey === delKey;
+              const isHeld = doc.status === "held" || doc.status === "quarantined";
               return (
                 <div
                   key={doc.id}
-                  className="dd-row dd-row--between"
-                  style={{
-                    padding: "var(--space-3) var(--space-4)",
-                    borderRadius: "var(--radius-md)",
-                    background: "var(--bg-sunken)",
-                  }}
+                  className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+                  style={{ padding: "var(--space-3) var(--space-4)" }}
                 >
-                  <div>
-                    <div className="dd-row" style={{ gap: 8 }}>
-                      <strong>{doc.filename}</strong>
-                      <StatusBadge variant="neutral" label={`출처: ${doc.provenance || "external"}`} icon="lock" />
+                  <div className="dd-row dd-row--between">
+                    <div>
+                      <div className="dd-row" style={{ gap: 8 }}>
+                        <strong>{doc.filename}</strong>
+                        {doc.version && <span className="dd-pill-mini">v{doc.version}</span>}
+                        <StatusBadge variant="neutral" label={`출처: ${doc.provenance || "external"}`} icon="lock" />
+                        {isHeld && <StatusBadge variant="warning" label="격리 보관 중" icon="shield" />}
+                        {doc.hidden_segments && doc.hidden_segments.length > 0 && (
+                          <StatusBadge variant="warning" label="에이전트가 읽지 않는 숨긴 글" icon="warn" />
+                        )}
+                      </div>
+                      <div className="dd-help">
+                        올린 시각: {formatTime(doc.created_at)}
+                        {doc.chunk_count ? ` · 색인 조각 ${doc.chunk_count}개` : ""}
+                        {doc.agent_ids && doc.agent_ids.length > 0
+                          ? ` · 연결 에이전트: ${doc.agent_ids.map((id) => agentNameById.get(id) ?? id).join(", ")}`
+                          : ""}
+                      </div>
                     </div>
-                    <div className="dd-help">
-                      올린 시각: {formatTime(doc.created_at)}
-                      {doc.chunk_count ? ` · 색인 조각 ${doc.chunk_count}개` : ""}
-                    </div>
-                  </div>
-                  {confirming ? (
                     <div className="dd-row" style={{ gap: 6 }}>
                       <button
                         type="button"
-                        className="dd-btn dd-btn--ghost dd-btn--sm"
-                        onClick={() => setConfirmDeleteKey(null)}
-                        disabled={busyId === delKey}
+                        className="dd-btn dd-btn--secondary dd-btn--sm"
+                        onClick={() => void handleOpenDocDetail(doc)}
                       >
-                        취소
+                        자세히 보기
                       </button>
-                      <button
-                        type="button"
-                        className="dd-btn dd-btn--danger dd-btn--sm"
-                        onClick={() => void handleConfirmDeleteDoc(doc.id)}
-                        disabled={busyId === delKey}
-                      >
-                        {busyId === delKey ? "삭제 중..." : "완전 삭제 확인"}
-                      </button>
+                      {!confirming && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                          onClick={() => {
+                            setDeleteDerivedMemories(true);
+                            setConfirmDeleteKey(delKey);
+                          }}
+                          disabled={busyId !== null}
+                        >
+                          <TrashIcon size={15} /> 즉시 삭제
+                        </button>
+                      )}
                     </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="dd-btn dd-btn--danger-outline dd-btn--sm"
-                      onClick={() => setConfirmDeleteKey(delKey)}
-                      disabled={busyId !== null}
+                  </div>
+                  {confirming && (
+                    <div
+                      className="dd-card dd-stack dd-stack--sm"
+                      style={{ padding: "var(--space-3)", background: "var(--bg-surface)" }}
                     >
-                      <TrashIcon size={15} /> 즉시 삭제
-                    </button>
+                      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={deleteDerivedMemories}
+                          onChange={(e) => setDeleteDerivedMemories(e.target.checked)}
+                        />
+                        <span>이 문서에서 나온 기억도 함께 지우기</span>
+                      </label>
+                      <div className="dd-help">
+                        삭제하면 원문과 색인이 즉시 지워지지만, 이미 모델에 전달된 응답은 바꿀 수 없어요.
+                      </div>
+                      <div className="dd-row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => setConfirmDeleteKey(null)}
+                          disabled={busyId === delKey}
+                        >
+                          취소
+                        </button>
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--danger dd-btn--sm"
+                          onClick={() => void handleConfirmDeleteDoc(doc.id)}
+                          disabled={busyId === delKey}
+                        >
+                          {busyId === delKey ? "삭제 중..." : "완전 삭제 확인"}
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
               );
@@ -976,31 +1633,183 @@ export function SecurityCenterScreen({
         )}
       </section>
 
-      {/* Agent Memories (F-913, F-914 + Inline Memory Edit P1-15) */}
+      {/* Agent Memories (F-909, F-912, F-913, F-914 — ZERO bulk confirm!) */}
       <section className="dd-card dd-stack">
         <div className="dd-row dd-row--between">
           <div>
             <h2 style={{ margin: 0, fontSize: 19 }}>에이전트 기억 ({memories.length})</h2>
             <p className="dd-help" style={{ margin: "2px 0 0" }}>
-              대화에서 &quot;이거 잊어줘&quot;라고 말하거나 여기서 직접 고치고 바로 잊게 할 수 있어요.
+              대화에서 &quot;이거 잊어줘&quot;라고 말하거나 여기서 직접 추가·확인·연장·보류·뇌로 승격할 수 있어요.
             </p>
           </div>
-          <div className="dd-row">
-            <button
-              type="button"
-              className={`dd-btn ${memoryFilter === "all" ? "dd-btn--secondary" : "dd-btn--ghost"} dd-btn--sm`}
-              onClick={() => setMemoryFilter("all")}
-            >
-              전체
-            </button>
-            <button
-              type="button"
-              className={`dd-btn ${memoryFilter === "third_party" ? "dd-btn--secondary" : "dd-btn--ghost"} dd-btn--sm`}
-              onClick={() => setMemoryFilter("third_party")}
-            >
-              제3자 개인정보만
-            </button>
+          <div className="dd-row" style={{ gap: 6 }}>
+            {onAddMemory && (
+              <button
+                type="button"
+                className="dd-btn dd-btn--secondary dd-btn--sm"
+                onClick={() => setAddMemOpen((v) => !v)}
+              >
+                <PlusIcon size={15} /> 기억 직접 추가
+              </button>
+            )}
+            {onDeleteAgentMemories && agents.length > 0 && (
+              <button
+                type="button"
+                className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                onClick={() => {
+                  setWipeAgentId(agents[0]?.id ?? "");
+                  setWipeConfirmText("");
+                  setWipeOpen(true);
+                }}
+              >
+                에이전트 기억 모두 지우기
+              </button>
+            )}
           </div>
+        </div>
+
+        {/* Manual Add Memory Form */}
+        {addMemOpen && onAddMemory && (
+          <form
+            onSubmit={handleAddMemorySubmit}
+            className="dd-card dd-card--sunken dd-stack dd-stack--sm"
+            style={{ padding: "var(--space-4)" }}
+          >
+            <strong style={{ fontSize: 15 }}>새 기억 직접 추가 (출처: owner)</strong>
+            <div className="dd-grid dd-grid--2">
+              {agents.length > 0 && (
+                <div className="dd-field">
+                  <label htmlFor="add-mem-agent" className="dd-label">
+                    에이전트
+                  </label>
+                  <select
+                    id="add-mem-agent"
+                    className="dd-select"
+                    value={newMemAgentId || agents[0]?.id || ""}
+                    onChange={(e) => setNewMemAgentId(e.target.value)}
+                  >
+                    {agents.map((ag) => (
+                      <option key={ag.id} value={ag.id}>
+                        {ag.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="dd-field">
+                <label htmlFor="add-mem-subject" className="dd-label">
+                  대상 구분
+                </label>
+                <select
+                  id="add-mem-subject"
+                  className="dd-select"
+                  value={newMemSubject}
+                  onChange={(e) => setNewMemSubject(e.target.value as "self" | "third_party")}
+                >
+                  <option value="self">내 정보·취향 (self)</option>
+                  <option value="third_party">제3자 개인정보 (third_party)</option>
+                </select>
+              </div>
+            </div>
+            {newMemSubject === "third_party" && (
+              <div className="dd-field">
+                <label htmlFor="add-mem-subject-label" className="dd-label">
+                  인물 이름표 (subject_label)
+                </label>
+                <input
+                  id="add-mem-subject-label"
+                  type="text"
+                  className="dd-input"
+                  placeholder="예: 김거래처"
+                  value={newMemSubjectLabel}
+                  onChange={(e) => setNewMemSubjectLabel(e.target.value)}
+                />
+              </div>
+            )}
+            <div className="dd-field">
+              <label htmlFor="add-mem-content" className="dd-label">
+                기억 내용
+              </label>
+              <input
+                id="add-mem-content"
+                type="text"
+                className="dd-input"
+                placeholder="예: 매주 월요일 보고서는 오전 9시 전에 정리해 줘"
+                value={newMemContent}
+                onChange={(e) => setNewMemContent(e.target.value)}
+                required
+              />
+            </div>
+            <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+              <button type="button" className="dd-btn dd-btn--ghost dd-btn--sm" onClick={() => setAddMemOpen(false)}>
+                취소
+              </button>
+              <button type="submit" className="dd-btn dd-btn--primary dd-btn--sm" disabled={busyId === "add-memory"}>
+                {busyId === "add-memory" ? "저장 중..." : "기억 저장"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Memory Filter Tabs (6 filters + person subject_label filter) */}
+        <div className="dd-row dd-row--between" style={{ gap: 8 }}>
+          <div className="dd-row" style={{ gap: 6 }} role="tablist" aria-label="기억 필터">
+            {(
+              [
+                { id: "all", label: "전체" },
+                { id: "external", label: "외부 출처" },
+                { id: "third_party", label: "제3자 개인정보" },
+                { id: "expiring", label: "곧 잊어요" },
+                { id: "held", label: "보류됨" },
+                { id: "disconnected", label: "끊은 연결" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={`dd-btn ${memoryFilter === tab.id ? "dd-btn--secondary" : "dd-btn--ghost"} dd-btn--sm`}
+                onClick={() => setMemoryFilter(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {uniqueSubjectLabels.length > 0 && (
+            <div className="dd-row" style={{ gap: 6 }}>
+              <select
+                aria-label="인물별 필터"
+                className="dd-select"
+                style={{ width: "auto" }}
+                value={subjectLabelFilter}
+                onChange={(e) => setSubjectLabelFilter(e.target.value)}
+              >
+                <option value="">전체 인물</option>
+                {uniqueSubjectLabels.map((lbl) => (
+                  <option key={lbl} value={lbl}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+              {subjectLabelFilter && onDeleteMemoriesBySubject && (
+                <button
+                  type="button"
+                  className="dd-btn dd-btn--danger-outline dd-btn--sm"
+                  onClick={async () => {
+                    setBusyId(`del-subj:${subjectLabelFilter}`);
+                    try {
+                      await onDeleteMemoriesBySubject(subjectLabelFilter);
+                      setSubjectLabelFilter("");
+                    } finally {
+                      setBusyId(null);
+                    }
+                  }}
+                >
+                  이 사람에 대한 기억 모두 지우기
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {visibleMemories.length === 0 ? (
@@ -1012,10 +1821,12 @@ export function SecurityCenterScreen({
               const editKey = `mem-edit:${mem.id}`;
               const isEditing = editingMemoryId === mem.id;
               const confirming = confirmDeleteKey === delKey;
+              const isHeld = mem.status === "held";
 
               return (
                 <div
                   key={mem.id}
+                  data-testid={`memory-item-${mem.id}`}
                   className="dd-row dd-row--between"
                   style={{
                     padding: "var(--space-3) var(--space-4)",
@@ -1028,9 +1839,19 @@ export function SecurityCenterScreen({
                     <div className="dd-row" style={{ gap: 6 }}>
                       {mem.agent_name && <strong>{mem.agent_name}</strong>}
                       {mem.subject === "third_party" && (
-                        <StatusBadge variant="warning" label="제3자 개인정보" icon="shield" />
+                        <StatusBadge
+                          variant="warning"
+                          label={`제3자 개인정보${mem.subject_label ? ` · ${mem.subject_label}` : ""}`}
+                          icon="shield"
+                        />
                       )}
                       <StatusBadge variant="neutral" label={`출처: ${mem.provenance || "owner"}`} />
+                      {mem.pinned && <StatusBadge variant="info" label="계속 기억" icon="lock" />}
+                      {isHeld && <StatusBadge variant="warning" label="보류됨" icon="warn" />}
+                      {mem.expiring_soon && <StatusBadge variant="attention" label="곧 잊어요" icon="clock" />}
+                      {mem.connection_disconnected && (
+                        <StatusBadge variant="neutral" label="끊은 연결" icon="info" />
+                      )}
                     </div>
                     {isEditing ? (
                       <div className="dd-row" style={{ gap: 8 }}>
@@ -1068,10 +1889,61 @@ export function SecurityCenterScreen({
                     <div className="dd-help">
                       기록 시각: {formatTime(mem.created_at)}
                       {mem.expires_at ? ` · 만료 예정: ${formatTime(mem.expires_at)}` : ""}
+                      {mem.source_detail ? ` · 출처 상세: ${mem.source_detail}` : ""}
                     </div>
                   </div>
                   {!isEditing && (
                     <div className="dd-row" style={{ gap: 6 }}>
+                      {mem.provenance !== "owner" && onConfirmMemory && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--secondary dd-btn--sm"
+                          onClick={() => void onConfirmMemory(mem.id)}
+                          disabled={busyId !== null}
+                        >
+                          맞아요(내 기억으로 확인)
+                        </button>
+                      )}
+                      {onExtendMemory && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void onExtendMemory(mem.id, true)}
+                          disabled={busyId !== null}
+                        >
+                          계속 기억
+                        </button>
+                      )}
+                      {onHoldMemory && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void onHoldMemory(mem.id, !isHeld)}
+                          disabled={busyId !== null}
+                        >
+                          {isHeld ? "재개" : "보류"}
+                        </button>
+                      )}
+                      {onPromoteMemoryToBrain && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void onPromoteMemoryToBrain(mem.id)}
+                          disabled={busyId !== null}
+                        >
+                          뇌에 적기
+                        </button>
+                      )}
+                      {mem.subject_label && onDeleteMemoriesBySubject && (
+                        <button
+                          type="button"
+                          className="dd-btn dd-btn--ghost dd-btn--sm"
+                          onClick={() => void onDeleteMemoriesBySubject(mem.subject_label!)}
+                          disabled={busyId !== null}
+                        >
+                          이 사람에 대한 기억 모두 지우기
+                        </button>
+                      )}
                       {onUpdateMemory && (
                         <button
                           type="button"
@@ -1123,6 +1995,215 @@ export function SecurityCenterScreen({
           </div>
         )}
       </section>
+
+      {/* Knowledge Document Detail Drawer / Modal (F-905) */}
+      {detailDoc && (
+        <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="doc-detail-title">
+          <div className="dd-modal dd-modal--wide dd-stack" data-testid="knowledge-detail-modal">
+            <div className="dd-row dd-row--between">
+              <div className="dd-row" style={{ gap: 8 }}>
+                <h2 id="doc-detail-title" style={{ margin: 0, fontSize: 20 }}>
+                  {detailDoc.filename}
+                </h2>
+                {detailDoc.version && <span className="dd-pill-mini">v{detailDoc.version}</span>}
+                <StatusBadge
+                  variant={detailDoc.status === "held" || detailDoc.status === "quarantined" ? "warning" : "success"}
+                  label={detailDoc.status === "held" || detailDoc.status === "quarantined" ? "격리 보관 중" : "활성"}
+                />
+              </div>
+              <button type="button" className="dd-btn dd-btn--ghost" onClick={() => setDetailDoc(null)}>
+                닫기
+              </button>
+            </div>
+
+            {detailLoading ? (
+              <p className="dd-help">문서 본문을 불러오고 있어요...</p>
+            ) : (
+              <>
+                {detailDoc.inspection_summary && (
+                  <div className="dd-help">격리 파일 검사 요약: {detailDoc.inspection_summary}</div>
+                )}
+
+                {detailDoc.hidden_segments && detailDoc.hidden_segments.length > 0 && (
+                  <div
+                    data-testid="doc-hidden-segments"
+                    className="dd-card dd-stack dd-stack--sm"
+                    style={{
+                      padding: "var(--space-3) var(--space-4)",
+                      background: "var(--status-warning-bg-subtle)",
+                      color: "var(--status-warning-text)",
+                    }}
+                  >
+                    <div className="dd-row" style={{ gap: 6 }}>
+                      <StatusBadge variant="warning" label="에이전트가 읽지 않는 숨긴 글" icon="shield" />
+                      <strong>문서에서 분리된 숨은 글 ({detailDoc.hidden_segments.length}건)</strong>
+                    </div>
+                    {detailDoc.hidden_segments.map((seg, idx) => (
+                      <pre key={idx} style={{ margin: 0, whiteSpace: "pre-wrap", fontSize: 13 }}>
+                        {seg}
+                      </pre>
+                    ))}
+                  </div>
+                )}
+
+                <div className="dd-field">
+                  <label className="dd-label">문서 본문 (외부 출처 · 지시로 쓰이지 않음)</label>
+                  <pre
+                    className="dd-card dd-card--sunken"
+                    style={{
+                      margin: 0,
+                      padding: "var(--space-3)",
+                      maxHeight: 220,
+                      overflowY: "auto",
+                      whiteSpace: "pre-wrap",
+                      fontSize: 13,
+                    }}
+                  >
+                    {detailDoc.content || "(본문 미리보기 없음)"}
+                  </pre>
+                </div>
+
+                {/* Agent Bindings & Hold/Quarantine Controls */}
+                <div className="dd-row dd-row--between">
+                  {onUpdateKnowledgeDoc && (
+                    <button
+                      type="button"
+                      className="dd-btn dd-btn--secondary dd-btn--sm"
+                      onClick={() => void handleToggleDocHold(detailDoc)}
+                      disabled={busyId === `doc-hold:${detailDoc.id}`}
+                    >
+                      {detailDoc.status === "held" || detailDoc.status === "quarantined"
+                        ? "격리 해제(다시 사용)"
+                        : "격리 보관(보류)"}
+                    </button>
+                  )}
+                  {agents.length > 0 && onUpdateKnowledgeDoc && (
+                    <div className="dd-row" style={{ gap: 8 }}>
+                      {agents.map((ag) => (
+                        <label key={ag.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}>
+                          <input
+                            type="checkbox"
+                            checked={detailAgentIds.includes(ag.id)}
+                            onChange={() =>
+                              setDetailAgentIds((prev) =>
+                                prev.includes(ag.id) ? prev.filter((id) => id !== ag.id) : [...prev, ag.id]
+                              )
+                            }
+                          />
+                          <span>{ag.name}</span>
+                        </label>
+                      ))}
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--secondary dd-btn--sm"
+                        onClick={() => void handleSaveDocAgents(detailDoc)}
+                      >
+                        에이전트 범위 저장
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Replace Document File (PUT /knowledge/{id}) */}
+                {onReplaceKnowledgeDoc && (
+                  <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-3)" }}>
+                    <div className="dd-row dd-row--between">
+                      <strong style={{ fontSize: 14 }}>파일 바꾸기 (새 버전으로 교체)</strong>
+                      <label className="dd-btn dd-btn--secondary dd-btn--sm" style={{ cursor: "pointer" }}>
+                        새 파일 고르기
+                        <input
+                          type="file"
+                          accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.json"
+                          onChange={(e) => void handleReplaceDocFilePick(e)}
+                          style={{ display: "none" }}
+                        />
+                      </label>
+                    </div>
+                    <textarea
+                      className="dd-textarea"
+                      style={{ minHeight: 72 }}
+                      value={replaceContent}
+                      onChange={(e) => {
+                        setReplaceBase64(undefined);
+                        setReplaceContent(e.target.value);
+                      }}
+                    />
+                    <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="dd-btn dd-btn--primary dd-btn--sm"
+                        onClick={() => void handleReplaceDocSubmit(detailDoc)}
+                        disabled={busyId === `doc-replace:${detailDoc.id}`}
+                      >
+                        {busyId === `doc-replace:${detailDoc.id}` ? "교체 중..." : "문서 교체 저장"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Wipe Agent Memories Confirmation Modal (F-909) */}
+      {wipeOpen && onDeleteAgentMemories && (
+        <div className="dd-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="wipe-mem-title">
+          <div className="dd-modal dd-stack">
+            <h2 id="wipe-mem-title" style={{ margin: 0, fontSize: 20 }}>
+              에이전트 기억 모두 지우기
+            </h2>
+            <p className="dd-help" style={{ margin: 0 }}>
+              선택한 에이전트의 모든 기억이 즉시 삭제되며 본인 재확인을 거쳐요. 실행 기록과 감사 로그는 보안 보관 규칙에 따라 남아요.
+            </p>
+            <form onSubmit={handleWipeAgentMemories} className="dd-stack">
+              <div className="dd-field">
+                <label htmlFor="wipe-agent-select" className="dd-label">
+                  대상 에이전트
+                </label>
+                <select
+                  id="wipe-agent-select"
+                  className="dd-select"
+                  value={wipeAgentId}
+                  onChange={(e) => setWipeAgentId(e.target.value)}
+                >
+                  {agents.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="dd-field">
+                <label htmlFor="wipe-confirm-input" className="dd-label">
+                  확인 문구 입력 (&quot;모두 지우기&quot;)
+                </label>
+                <input
+                  id="wipe-confirm-input"
+                  type="text"
+                  className="dd-input"
+                  placeholder="모두 지우기"
+                  value={wipeConfirmText}
+                  onChange={(e) => setWipeConfirmText(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="dd-row" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="dd-btn dd-btn--secondary" onClick={() => setWipeOpen(false)}>
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="dd-btn dd-btn--danger"
+                  disabled={busyId === "wipe-agent-memories" || wipeConfirmText.trim() !== "모두 지우기"}
+                >
+                  {busyId === "wipe-agent-memories" ? "지우는 중..." : "본인 확인하고 모두 지우기"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Add External Connection Modal (F-813) */}
       {connOpen && (
@@ -1289,6 +2370,15 @@ export function SecurityCenterScreen({
             </h2>
 
             <div className="dd-card dd-card--sunken dd-stack dd-stack--sm" style={{ padding: "var(--space-4)" }}>
+              {disconnectPreview && (
+                <div className="dd-help" data-testid="connection-disconnect-preview" style={{ fontWeight: 600 }}>
+                  영향 미리보기: 동기화된 자료 {disconnectPreview.doc_count ?? 0}건 · 연결 기억{" "}
+                  {disconnectPreview.memory_count ?? 0}건
+                  {disconnectPreview.affected_agents && disconnectPreview.affected_agents.length > 0
+                    ? ` · 사용 에이전트: ${disconnectPreview.affected_agents.map((a) => a.name).join(", ")}`
+                    : ""}
+                </div>
+              )}
               <div style={{ fontSize: 14 }}>
                 <strong>자동으로 지워지는 항목</strong>
                 <div className="dd-help" style={{ marginTop: 2 }}>

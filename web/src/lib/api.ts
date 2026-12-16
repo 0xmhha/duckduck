@@ -1,42 +1,60 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {
   Agent,
+  AgentDeleteImpact,
+  AgentRevision,
   AgentTrigger,
   Approval,
   ApprovalDecideResponse,
   ApprovalDecision,
   ApprovalScope,
+  AssemblyValidationReport,
+  AssemblyWorkingCopy,
   AuditStatus,
   AutonomyLevel,
   BootstrapResponse,
   BrainData,
   BrainDiffLine,
   BrainDiffResponse,
+  BrainLabelMove,
+  BrainRunLimits,
+  BrainTestRunResponse,
   BrainVersion,
+  BrainWorkingCopy,
   ChatMessage,
   CompareBatch,
+  CompareBatchV2,
+  CompareChoice,
   Connection,
   ConnectionDeleteResult,
+  ConnectionDisconnectPreview,
   ConnectionTestResult,
   CreateModelProviderInput,
   CustomMarket,
+  ForgetReceipt,
   GuardEvent,
   InviteInfo,
   InviteRecord,
   KnowledgeDoc,
+  LockedAlwaysApproveRule,
   MarketPlugin,
   MarketSettings,
   MemoryItem,
   ModelProvider,
   ModelProviderTestResult,
   Notification,
+  PlatformTemplate,
   PreviewRunResponse,
   RatingEligibility,
+  RevisionDiffResponse,
+  RevisionLabelMove,
   Run,
   RuntimeBlock,
+  SandboxRecord,
   SandboxStatus,
   SessionInfo,
   SetupResponse,
+  SlotTableEdition,
   UninstallImpact,
   UninstallPluginResult,
   UsageLimits,
@@ -93,9 +111,20 @@ export function isMfaRequiredError(err: unknown): boolean {
 }
 
 export class ReauthRequiredError extends ApiError {
-  constructor(reason: string) {
-    super(403, "reauth_required", reason || "보안을 완화하는 변경에는 본인 재확인이 필요해요.", reason);
+  public readonly params_digest?: string;
+  public readonly relaxations?: string[];
+
+  constructor(reason: string, paramsDigest?: string, relaxations?: string[], data?: Record<string, unknown>) {
+    super(
+      403,
+      "reauth_required",
+      reason || "보안을 완화하는 변경에는 본인 재확인이 필요해요.",
+      reason,
+      data
+    );
     this.name = "ReauthRequiredError";
+    this.params_digest = paramsDigest;
+    this.relaxations = relaxations;
   }
 }
 
@@ -210,7 +239,27 @@ async function request<T>(
     const code = String(obj.code ?? obj.error ?? `http_${res.status}`);
     const reason = String(obj.reason ?? obj.message ?? obj.detail ?? "");
     if (res.status === 403 && code === "reauth_required") {
-      throw new ReauthRequiredError(reason || "보호를 줄이는 변경에는 본인 재확인이 필요해요.");
+      const paramsDigest =
+        typeof obj.params_digest === "string" && obj.params_digest.trim()
+          ? obj.params_digest.trim()
+          : undefined;
+      const relaxations = Array.isArray(obj.relaxations)
+        ? obj.relaxations.map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object") {
+              const r = item as Record<string, unknown>;
+              if (typeof r.reason === "string" && r.reason.trim()) return r.reason.trim();
+              return String(r.field ?? r.category ?? "보안 완화");
+            }
+            return String(item);
+          })
+        : undefined;
+      throw new ReauthRequiredError(
+        reason || "보호를 줄이는 변경에는 본인 재확인이 필요해요.",
+        paramsDigest,
+        relaxations,
+        obj
+      );
     }
     throw new ApiError(res.status, code, reason || `요청 처리에 실패했어요 (${res.status})`, reason, obj);
   }
@@ -249,6 +298,24 @@ export function normalizeBrainVersion(raw: Record<string, unknown>): BrainVersio
     allowed_domains: asStringArray(raw.allowed_domains),
     autonomy_level: (raw.autonomy_level as AutonomyLevel | undefined) ?? undefined,
     raw_text: raw.raw_text !== undefined ? String(raw.raw_text) : undefined,
+    unparsed_chunks: Array.isArray(raw.unparsed_chunks) ? asStringArray(raw.unparsed_chunks) : undefined,
+    run_limits:
+      raw.run_limits && typeof raw.run_limits === "object"
+        ? (raw.run_limits as BrainRunLimits)
+        : undefined,
+    origin: raw.origin ? String(raw.origin) : undefined,
+    author: raw.author ? String(raw.author) : undefined,
+    author_name: raw.author_name ? String(raw.author_name) : undefined,
+    changed_fields: Array.isArray(raw.changed_fields) ? asStringArray(raw.changed_fields) : undefined,
+    hidden: typeof raw.hidden === "boolean" ? raw.hidden : undefined,
+    metrics:
+      raw.metrics && typeof raw.metrics === "object"
+        ? (raw.metrics as BrainVersion["metrics"])
+        : undefined,
+    locked_always_approve: Array.isArray(raw.locked_always_approve)
+      ? (raw.locked_always_approve as LockedAlwaysApproveRule[])
+      : undefined,
+    assembled_text: raw.assembled_text ? String(raw.assembled_text) : undefined,
     created_at: String(raw.created_at ?? new Date().toISOString()),
     note: raw.note ? String(raw.note) : undefined,
   };
@@ -501,6 +568,16 @@ export const api = {
     });
   },
 
+  // Templates & Slot Table (F-110, F-120)
+  async getTemplates(): Promise<PlatformTemplate[]> {
+    const raw = await request<PlatformTemplate[] | { templates?: PlatformTemplate[] }>("/templates");
+    return Array.isArray(raw) ? raw : raw.templates ?? [];
+  },
+
+  getSlotTable(): Promise<SlotTableEdition> {
+    return request<SlotTableEdition>("/slot-table");
+  },
+
   listAgents(): Promise<{ agents?: Agent[] } | Agent[]> {
     return request<{ agents?: Agent[] } | Agent[]>("/agents");
   },
@@ -510,6 +587,9 @@ export const api = {
     description: string;
     template_id?: string;
     autonomy_level: AutonomyLevel;
+    state?: string;
+    needs_connection?: boolean;
+    connect_later?: boolean;
   }): Promise<Agent> {
     return request<Agent>("/agents", { method: "POST", body: input });
   },
@@ -531,6 +611,9 @@ export const api = {
       description?: string;
       state?: string;
       autonomy_level?: AutonomyLevel;
+      memory_auto_write?: boolean;
+      exclude_external_memories?: boolean;
+      exclude_suspicious_docs?: boolean;
       reauth_token?: string;
     }
   ): Promise<Agent> {
@@ -541,21 +624,112 @@ export const api = {
     });
   },
 
+  getAgentDeleteImpact(agentId: string): Promise<AgentDeleteImpact> {
+    return request<AgentDeleteImpact>(`/agents/${encodeURIComponent(agentId)}/delete-impact`);
+  },
+
   deleteAgent(agentId: string): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}`, {
       method: "DELETE",
     });
   },
 
+  restoreAgent(agentId: string): Promise<Agent> {
+    return request<Agent>(`/agents/${encodeURIComponent(agentId)}/restore`, {
+      method: "POST",
+    });
+  },
+
+  // Assembly Working Copy, Validate, Apply, Revisions, Diff, Pin, Test-Run (F-125..F-151)
+  getWorkingCopy(agentId: string): Promise<AssemblyWorkingCopy> {
+    return request<AssemblyWorkingCopy>(`/agents/${encodeURIComponent(agentId)}/working-copy`);
+  },
+
+  saveWorkingCopy(
+    agentId: string,
+    input: { blocks: RuntimeBlock[]; base_revision_id?: string }
+  ): Promise<AssemblyWorkingCopy> {
+    return request<AssemblyWorkingCopy>(`/agents/${encodeURIComponent(agentId)}/working-copy`, {
+      method: "PUT",
+      body: input,
+    });
+  },
+
+  discardWorkingCopy(agentId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/agents/${encodeURIComponent(agentId)}/working-copy`,
+      { method: "DELETE" }
+    );
+  },
+
+  applyWorkingCopy(
+    agentId: string,
+    input: {
+      blocks?: RuntimeBlock[];
+      base_revision_id?: string;
+      save_as_candidate?: boolean;
+      change_reason?: string;
+      reauth_token?: string;
+    }
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/working-copy/apply`, {
+      method: "POST",
+      body: input,
+      reauthToken: input.reauth_token,
+    });
+  },
+
+  validateAssembly(
+    agentId: string,
+    input?: { blocks?: RuntimeBlock[] }
+  ): Promise<AssemblyValidationReport> {
+    return request<AssemblyValidationReport>(`/agents/${encodeURIComponent(agentId)}/assembly/validate`, {
+      method: "POST",
+      body: input ?? {},
+    });
+  },
+
   updateAssembly(
     agentId: string,
-    input: { blocks: RuntimeBlock[]; save_as_candidate?: boolean; reauth_token?: string }
+    input: {
+      blocks: RuntimeBlock[];
+      save_as_candidate?: boolean;
+      change_reason?: string;
+      reauth_token?: string;
+    }
   ): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/assembly`, {
       method: "PUT",
       body: input,
       reauthToken: input.reauth_token,
     });
+  },
+
+  async listRevisions(agentId: string): Promise<AgentRevision[]> {
+    const raw = await request<AgentRevision[] | { revisions?: AgentRevision[] }>(
+      `/agents/${encodeURIComponent(agentId)}/revisions`
+    );
+    return Array.isArray(raw) ? raw : raw.revisions ?? [];
+  },
+
+  diffRevisions(agentId: string, fromId: string, toId: string): Promise<RevisionDiffResponse> {
+    return request<RevisionDiffResponse>(
+      `/agents/${encodeURIComponent(agentId)}/revisions/diff?from=${encodeURIComponent(fromId)}&to=${encodeURIComponent(toId)}`
+    );
+  },
+
+  discardCandidateRevision(agentId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/agents/${encodeURIComponent(agentId)}/revisions/candidate`,
+      { method: "DELETE" }
+    );
+  },
+
+  async listLabelMoves(agentId: string): Promise<RevisionLabelMove[]> {
+    const raw = await request<RevisionLabelMove[] | { moves?: RevisionLabelMove[]; label_moves?: RevisionLabelMove[] }>(
+      `/agents/${encodeURIComponent(agentId)}/label-moves`
+    );
+    return Array.isArray(raw) ? raw : raw.moves ?? raw.label_moves ?? [];
   },
 
   promoteRevision(
@@ -576,14 +750,36 @@ export const api = {
   rollbackRevision(
     agentId: string,
     targetRevisionId: string,
-    reauthToken?: string
+    reauthToken?: string,
+    assemblyOnly?: boolean
   ): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = { target_revision_id: targetRevisionId };
     if (reauthToken) body.reauth_token = reauthToken;
+    if (assemblyOnly) body.assembly_only = true;
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/revisions/rollback`, {
       method: "POST",
       body,
       reauthToken,
+    });
+  },
+
+  estimateTestRun(
+    agentId: string,
+    input: { message: string; target?: "candidate" | "live" | string; revision_id?: string }
+  ): Promise<{ estimated_tokens?: number; estimated_cost_krw?: number; simulated_tools?: string[] }> {
+    return request(`/agents/${encodeURIComponent(agentId)}/test-run/estimate`, {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  runTestRun(
+    agentId: string,
+    input: { message: string; target?: "candidate" | "live" | string; revision_id?: string }
+  ): Promise<{ reply?: string; output_text?: string; run?: Run }> {
+    return request(`/agents/${encodeURIComponent(agentId)}/test-run`, {
+      method: "POST",
+      body: input,
     });
   },
 
@@ -594,9 +790,25 @@ export const api = {
     return Array.isArray(raw) ? raw : raw.triggers ?? [];
   },
 
+  async listAllTriggers(): Promise<AgentTrigger[]> {
+    const raw = await request<AgentTrigger[] | { triggers?: AgentTrigger[] }>("/triggers");
+    return Array.isArray(raw) ? raw : raw.triggers ?? [];
+  },
+
   createTrigger(
     agentId: string,
-    input: { kind: "schedule" | "webhook"; name?: string; cron_expr?: string; prompt?: string }
+    input: {
+      kind: "schedule" | "webhook" | "condition_watch";
+      name?: string;
+      cron_expr?: string;
+      timezone?: string;
+      prompt?: string;
+      watch_target?: string;
+      condition_expr?: string;
+      check_interval_secs?: number;
+      max_duration_secs?: number;
+      max_cost_krw?: number;
+    }
   ): Promise<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }> {
     return request<{ trigger: AgentTrigger; webhook_url?: string; webhook_secret?: string }>(
       `/agents/${encodeURIComponent(agentId)}/triggers`,
@@ -611,7 +823,44 @@ export const api = {
     );
   },
 
-  async getBrain(agentId: string): Promise<{ current?: BrainVersion; versions: BrainVersion[] }> {
+  pauseTrigger(agentId: string, triggerId: string): Promise<AgentTrigger | Record<string, unknown>> {
+    return request(
+      `/agents/${encodeURIComponent(agentId)}/triggers/${encodeURIComponent(triggerId)}/pause`,
+      { method: "POST" }
+    );
+  },
+
+  resumeTrigger(agentId: string, triggerId: string): Promise<AgentTrigger | Record<string, unknown>> {
+    return request(
+      `/agents/${encodeURIComponent(agentId)}/triggers/${encodeURIComponent(triggerId)}/resume`,
+      { method: "POST" }
+    );
+  },
+
+  pinTrigger(
+    agentId: string,
+    triggerId: string,
+    revisionId: string
+  ): Promise<AgentTrigger | Record<string, unknown>> {
+    return request(
+      `/agents/${encodeURIComponent(agentId)}/triggers/${encodeURIComponent(triggerId)}/pin`,
+      { method: "PUT", body: { revision_id: revisionId } }
+    );
+  },
+
+  unpinTrigger(agentId: string, triggerId: string): Promise<AgentTrigger | Record<string, unknown>> {
+    return request(
+      `/agents/${encodeURIComponent(agentId)}/triggers/${encodeURIComponent(triggerId)}/pin`,
+      { method: "DELETE" }
+    );
+  },
+
+  async getBrain(agentId: string): Promise<{
+    current?: BrainVersion;
+    versions: BrainVersion[];
+    label_moves?: BrainLabelMove[];
+    locked_always_approve?: LockedAlwaysApproveRule[];
+  }> {
     const raw = await request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/brain`);
     const rawVersions = Array.isArray(raw.versions)
       ? raw.versions
@@ -623,7 +872,66 @@ export const api = {
       | Record<string, unknown>
       | undefined;
     const current = currentRaw ? normalizeBrainVersion(currentRaw) : versions[0];
-    return { current, versions };
+    const labelMoves = Array.isArray(raw.label_moves) ? (raw.label_moves as BrainLabelMove[]) : undefined;
+    const locked = Array.isArray(raw.locked_always_approve)
+      ? (raw.locked_always_approve as LockedAlwaysApproveRule[])
+      : undefined;
+    return { current, versions, label_moves: labelMoves, locked_always_approve: locked };
+  },
+
+  async getBrainDraft(agentId: string): Promise<BrainWorkingCopy | null> {
+    const raw = await request<Record<string, unknown> | null>(
+      `/agents/${encodeURIComponent(agentId)}/brain/draft`
+    );
+    if (!raw || typeof raw !== "object") return null;
+    const inner = (raw.draft && typeof raw.draft === "object" ? raw.draft : raw) as Record<string, unknown>;
+    const payload = (inner.data ?? inner.content) as BrainData | undefined;
+    if (!payload) return null;
+    return {
+      agent_id: String(inner.agent_id ?? agentId),
+      base_version_number:
+        inner.base_version_number !== undefined ? Number(inner.base_version_number) : undefined,
+      data: payload,
+      updated_at: String(inner.updated_at ?? inner.last_touched_at ?? new Date().toISOString()),
+      note: inner.note ? String(inner.note) : undefined,
+    };
+  },
+
+  saveBrainDraft(
+    agentId: string,
+    input: { data: BrainData; base_version_number?: number; note?: string }
+  ): Promise<BrainWorkingCopy> {
+    return request<BrainWorkingCopy>(`/agents/${encodeURIComponent(agentId)}/brain/draft`, {
+      method: "PUT",
+      body: input,
+    });
+  },
+
+  discardBrainDraft(agentId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/brain/draft`, {
+      method: "DELETE",
+    });
+  },
+
+  setBrainVersionHidden(
+    agentId: string,
+    versionNumber: number,
+    hidden: boolean
+  ): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/agents/${encodeURIComponent(agentId)}/brain/${encodeURIComponent(String(versionNumber))}/visibility`,
+      { method: "PATCH", body: { hidden } }
+    );
+  },
+
+  testBrain(
+    agentId: string,
+    req: { input_text: string; draft: BrainData }
+  ): Promise<BrainTestRunResponse> {
+    return request<BrainTestRunResponse>(`/agents/${encodeURIComponent(agentId)}/brain/test-run`, {
+      method: "POST",
+      body: req,
+    });
   },
 
   saveBrain(
@@ -641,9 +949,16 @@ export const api = {
     });
   },
 
-  async diffBrain(agentId: string, fromVer: string, toVer: string): Promise<BrainDiffResponse> {
+  async diffBrain(
+    agentId: string,
+    fromVer: string,
+    toVer: string,
+    mode?: "fields" | "assembled"
+  ): Promise<BrainDiffResponse> {
+    const qs = new URLSearchParams({ from: fromVer, to: toVer });
+    if (mode) qs.set("mode", mode);
     const raw = await request<Record<string, unknown>>(
-      `/agents/${encodeURIComponent(agentId)}/brain/diff?from=${encodeURIComponent(fromVer)}&to=${encodeURIComponent(toVer)}`
+      `/agents/${encodeURIComponent(agentId)}/brain/diff?${qs.toString()}`
     );
     const lines: BrainDiffLine[] = [];
     if (Array.isArray(raw.lines)) {
@@ -700,6 +1015,7 @@ export const api = {
       to_version: String(raw.to ?? raw.to_version ?? toVer),
       from_hash: raw.from_hash ? String(raw.from_hash) : undefined,
       to_hash: raw.to_hash ? String(raw.to_hash) : undefined,
+      mode: raw.mode ? String(raw.mode) : mode,
       has_relaxation: Boolean(raw.has_relaxation),
       relaxations: formattedRelaxations,
       lines,
@@ -725,27 +1041,83 @@ export const api = {
     return Array.isArray(raw) ? raw : raw.messages ?? [];
   },
 
-  chat(agentId: string, input: { message: string; is_test_run?: boolean }): Promise<Record<string, unknown>> {
+  chat(
+    agentId: string,
+    input: { message: string; is_test_run?: boolean; attachment_ids?: string[] }
+  ): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/agents/${encodeURIComponent(agentId)}/chat`, {
       method: "POST",
       body: input,
     });
   },
 
+  deleteChatMessage(agentId: string, msgId: string): Promise<{ deleted: boolean; message_id?: string }> {
+    return request<{ deleted: boolean; message_id?: string }>(
+      `/agents/${encodeURIComponent(agentId)}/chat/${encodeURIComponent(msgId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  confirmForgetCard(
+    agentId: string,
+    cardId: string,
+    payload: { selected_ids: string[]; cancel?: boolean }
+  ): Promise<ForgetReceipt> {
+    return request<ForgetReceipt>(
+      `/agents/${encodeURIComponent(agentId)}/forget/${encodeURIComponent(cardId)}/confirm`,
+      { method: "POST", body: payload }
+    );
+  },
+
   compare(
     agentId: string,
-    input: { input_text: string; revision_a_id: string; revision_b_id: string }
-  ): Promise<CompareBatch> {
-    return request<CompareBatch>(`/agents/${encodeURIComponent(agentId)}/compare`, {
-      method: "POST",
-      body: input,
-    });
+    input: {
+      input_text?: string;
+      inputs?: string[];
+      revision_a_id: string;
+      revision_b_id: string;
+    }
+  ): Promise<CompareBatch & Partial<CompareBatchV2>> {
+    return request<CompareBatch & Partial<CompareBatchV2>>(
+      `/agents/${encodeURIComponent(agentId)}/compare`,
+      {
+        method: "POST",
+        body: input,
+      }
+    );
+  },
+
+  async listCompareBatches(agentId: string): Promise<CompareBatchV2[]> {
+    const raw = await request<CompareBatchV2[] | { batches?: CompareBatchV2[] }>(
+      `/agents/${encodeURIComponent(agentId)}/compare`
+    );
+    return Array.isArray(raw) ? raw : raw.batches ?? [];
+  },
+
+  getCompareBatch(agentId: string, batchId: string): Promise<CompareBatchV2> {
+    return request<CompareBatchV2>(
+      `/agents/${encodeURIComponent(agentId)}/compare/${encodeURIComponent(batchId)}`
+    );
+  },
+
+  submitCompareChoices(
+    agentId: string,
+    batchId: string,
+    choices: Array<{ index: number; choice: CompareChoice }>
+  ): Promise<CompareBatchV2> {
+    return request<CompareBatchV2>(
+      `/agents/${encodeURIComponent(agentId)}/compare/${encodeURIComponent(batchId)}/choices`,
+      {
+        method: "POST",
+        body: { choices },
+      }
+    );
   },
 
   pickCompareWinner(
     agentId: string,
     batchId: string,
-    winner: "A" | "B"
+    winner: "A" | "B" | CompareChoice
   ): Promise<CompareBatch> {
     return request<CompareBatch>(
       `/agents/${encodeURIComponent(agentId)}/compare/${encodeURIComponent(batchId)}/pick`,
@@ -1041,9 +1413,26 @@ export const api = {
     return request<AuditStatus>("/security/audit/verify", { method: "POST" });
   },
 
+  recheckSandbox(): Promise<SandboxStatus> {
+    return request<SandboxStatus>("/security/sandbox/recheck", { method: "POST" });
+  },
+
+  async getSandboxRecords(limit = 50): Promise<SandboxRecord[]> {
+    const raw = await request<SandboxRecord[] | { records?: SandboxRecord[] }>(
+      `/security/sandbox/records?limit=${encodeURIComponent(String(limit))}`
+    );
+    return Array.isArray(raw) ? raw : raw.records ?? [];
+  },
+
   async listConnections(): Promise<Connection[]> {
     const raw = await request<Connection[] | { connections?: Connection[] }>("/connections");
     return Array.isArray(raw) ? raw : raw.connections ?? [];
+  },
+
+  getConnectionDisconnectPreview(connectionId: string): Promise<ConnectionDisconnectPreview> {
+    return request<ConnectionDisconnectPreview>(
+      `/connections/${encodeURIComponent(connectionId)}/disconnect-preview`
+    );
   },
 
   addConnection(input: {
@@ -1094,18 +1483,96 @@ export const api = {
     return Array.isArray(raw) ? raw : raw.knowledge ?? raw.documents ?? [];
   },
 
-  uploadKnowledge(input: { filename: string; content: string }): Promise<KnowledgeDoc> {
+  uploadKnowledge(input: {
+    filename: string;
+    content?: string;
+    content_base64?: string;
+    agent_ids?: string[];
+    temporary?: boolean;
+    conversation_id?: string;
+    confirm_dc3?: boolean;
+  }): Promise<KnowledgeDoc> {
     return request<KnowledgeDoc>("/knowledge", { method: "POST", body: input });
   },
 
-  deleteKnowledge(docId: string): Promise<Record<string, unknown>> {
-    return request<Record<string, unknown>>(`/knowledge/${encodeURIComponent(docId)}`, {
-      method: "DELETE",
+  getKnowledgeDoc(docId: string): Promise<KnowledgeDoc> {
+    return request<KnowledgeDoc>(`/knowledge/${encodeURIComponent(docId)}`);
+  },
+
+  replaceKnowledgeDoc(
+    docId: string,
+    req: { filename?: string; content?: string; content_base64?: string; confirm_dc3?: boolean }
+  ): Promise<KnowledgeDoc> {
+    return request<KnowledgeDoc>(`/knowledge/${encodeURIComponent(docId)}`, {
+      method: "PUT",
+      body: req,
     });
   },
 
-  async listMemories(): Promise<MemoryItem[]> {
-    const raw = await request<MemoryItem[] | { memories?: MemoryItem[] }>("/memories");
+  updateKnowledgeDoc(
+    docId: string,
+    req: { agent_ids?: string[]; status?: "active" | "held" | "quarantined" | string }
+  ): Promise<KnowledgeDoc> {
+    return request<KnowledgeDoc>(`/knowledge/${encodeURIComponent(docId)}`, {
+      method: "PATCH",
+      body: req,
+    });
+  },
+
+  deleteKnowledgeDoc(docId: string, deleteDerived = true): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/knowledge/${encodeURIComponent(docId)}?delete_derived=${deleteDerived ? "true" : "false"}`,
+      { method: "DELETE" }
+    );
+  },
+
+  deleteKnowledge(docId: string, deleteDerived = true): Promise<Record<string, unknown>> {
+    return this.deleteKnowledgeDoc(docId, deleteDerived);
+  },
+
+  promoteTempDoc(docId: string): Promise<KnowledgeDoc> {
+    return request<KnowledgeDoc>(`/knowledge/${encodeURIComponent(docId)}/promote`, {
+      method: "POST",
+    });
+  },
+
+  reindexKnowledge(): Promise<{ reindexed?: number; status?: string }> {
+    return request<{ reindexed?: number; status?: string }>("/knowledge/reindex", {
+      method: "POST",
+    });
+  },
+
+  addMemory(req: {
+    agent_id?: string;
+    content: string;
+    subject?: "self" | "third_party";
+    subject_label?: string;
+    usage?: string;
+  }): Promise<MemoryItem> {
+    return request<MemoryItem>("/memories", { method: "POST", body: req });
+  },
+
+  async listMemories(filters?: {
+    agent_id?: string;
+    provenance?: string;
+    subject?: string;
+    subject_label?: string;
+    status?: string;
+    expiring_soon?: boolean;
+    connection_disconnected?: boolean;
+  }): Promise<MemoryItem[]> {
+    const qs = new URLSearchParams();
+    if (filters) {
+      if (filters.agent_id) qs.set("agent_id", filters.agent_id);
+      if (filters.provenance) qs.set("provenance", filters.provenance);
+      if (filters.subject) qs.set("subject", filters.subject);
+      if (filters.subject_label) qs.set("subject_label", filters.subject_label);
+      if (filters.status) qs.set("status", filters.status);
+      if (filters.expiring_soon) qs.set("expiring_soon", "true");
+      if (filters.connection_disconnected) qs.set("connection_disconnected", "true");
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const raw = await request<MemoryItem[] | { memories?: MemoryItem[] }>(`/memories${suffix}`);
     return Array.isArray(raw) ? raw : raw.memories ?? [];
   },
 
@@ -1116,10 +1583,59 @@ export const api = {
     });
   },
 
+  confirmMemory(memoryId: string): Promise<MemoryItem> {
+    return request<MemoryItem>(`/memories/${encodeURIComponent(memoryId)}/confirm`, {
+      method: "POST",
+    });
+  },
+
+  extendMemory(memoryId: string, pin = true): Promise<MemoryItem> {
+    return request<MemoryItem>(`/memories/${encodeURIComponent(memoryId)}/extend`, {
+      method: "POST",
+      body: { pin },
+    });
+  },
+
+  holdMemory(memoryId: string, hold: boolean): Promise<MemoryItem> {
+    return request<MemoryItem>(`/memories/${encodeURIComponent(memoryId)}/hold`, {
+      method: "POST",
+      body: { hold },
+    });
+  },
+
+  promoteMemoryToBrain(memoryId: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(
+      `/memories/${encodeURIComponent(memoryId)}/promote-to-brain`,
+      { method: "POST" }
+    );
+  },
+
   deleteMemory(memoryId: string): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>(`/memories/${encodeURIComponent(memoryId)}`, {
       method: "DELETE",
     });
+  },
+
+  deleteMemoriesBySubject(subjectLabel: string): Promise<{ deleted_count?: number }> {
+    return request<{ deleted_count?: number }>(
+      `/memories/by-subject?subject_label=${encodeURIComponent(subjectLabel)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  deleteAgentMemories(
+    agentId: string,
+    confirmText: string,
+    reauthToken: string
+  ): Promise<{ deleted_count?: number }> {
+    return request<{ deleted_count?: number }>(
+      `/agents/${encodeURIComponent(agentId)}/memories`,
+      {
+        method: "DELETE",
+        body: { confirm_text: confirmText, reauth_token: reauthToken },
+        reauthToken,
+      }
+    );
   },
 
   async listNotifications(): Promise<Notification[]> {
@@ -1131,11 +1647,19 @@ export const api = {
     return request<Record<string, unknown>>("/notifications/read-all", { method: "POST" });
   },
 
+  deleteNotification(id: string): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>(`/notifications/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
   updateSettings(input: UserSettings): Promise<UserSettings> {
     return request<UserSettings>("/settings", {
       method: "PUT",
       body: {
         theme: input.theme,
+        font_size_scale: input.font_size_scale ?? "normal",
+        timezone: input.timezone,
         sound_enabled: input.sound_enabled,
         quiet_hours_enabled: input.quiet_hours_enabled,
         quiet_start: input.quiet_start,
@@ -1180,6 +1704,7 @@ export const api = {
       "assembly_updated",
       "agent_updated",
       "resync_required",
+      "session_ended",
     ];
     for (const evName of knownEvents) {
       source.addEventListener(evName, parseAndEmit(evName) as EventListener);
